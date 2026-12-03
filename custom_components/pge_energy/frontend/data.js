@@ -1896,7 +1896,7 @@ export const PANEL_TAB_ICONS = {
   programs: "mdi:leaf",
 };
 
-const SYNC_ISSUE_REPO = "https://github.com/spencerthayer/homeassistant-pge";
+const SYNC_ISSUE_REPO = "https://github.com/ascasso/homeassistant-pge";
 
 /** Strip emails and long digit runs before they land in a public issue. */
 export function redactSyncText(value) {

@@ -24,7 +24,7 @@ describe("sync issue url", () => {
         },
       }),
     );
-    assert.equal(url.origin + url.pathname, "https://github.com/spencerthayer/homeassistant-pge/issues/new");
+    assert.equal(url.origin + url.pathname, "https://github.com/ascasso/homeassistant-pge/issues/new");
     assert.equal(url.searchParams.get("template"), "bug_report.md");
     assert.match(url.searchParams.get("title"), /^\[Bug\] Sync error/);
     const body = url.searchParams.get("body");
