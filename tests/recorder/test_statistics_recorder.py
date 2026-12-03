@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from homeassistant.components.recorder.statistics import (
@@ -17,10 +18,14 @@ from homeassistant.components.recorder.statistics import (
 )
 from homeassistant.setup import async_setup_component
 
+from custom_components.pge_energy import backfill
+from custom_components.pge_energy import coordinator as coordinator_mod
+from custom_components.pge_energy import statistics as stats_mod
 from custom_components.pge_energy.const import (
     STATISTIC_ID_SUFFIX_CONSUMPTION,
     STATISTIC_ID_SUFFIX_COST,
 )
+from custom_components.pge_energy.coordinator import PGECoordinator
 from custom_components.pge_energy.day_validation import validate_hourly_day
 from custom_components.pge_energy.models import UsageInterval, UsageResolution
 from custom_components.pge_energy.statistics import (
@@ -532,3 +537,81 @@ async def test_monthly_total_over_a_month_of_daily_totals_is_kept_out(recorder_m
     rows = (await _read_rows(hass, sid, first, october))[sid]
     assert sum(float(row["state"]) for row in rows) == pytest.approx(600.0)
     assert store.coarse_kwh_dates == {day.isoformat(): "daily" for day in days}
+
+
+@pytest.mark.asyncio
+async def test_partial_hours_wait_for_the_record_when_its_first_read_fails(recorder_mock, hass, monkeypatch):
+    """Review finding on PR 71: a failed migration read must not let partial hours add to a DAILY total.
+
+    Drives a backfill batch through a real coordinator, so the gate, the
+    retried migration, and the import all run against the real recorder.
+    """
+    assert await async_setup_component(hass, "homeassistant", {})
+    await hass.async_block_till_done()
+
+    account_key = "recorderpr71gate"
+    day = date(2025, 7, 2)
+    day_start, day_end = local_day_bounds(day)
+    sid = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_CONSUMPTION)
+    # A DAILY total stored by an older version: one 30 kWh row at midnight, no record of it.
+    async_add_external_statistics(hass, _build_consumption_metadata(account_key), [_stat_row(day_start, 30.0, 30.0)])
+    assert len(await _wait_for_rows(hass, sid, day_start, day_end, 1)) == 1
+
+    entry = MagicMock()
+    entry.entry_id = "entry-pr71"
+    entry.data = {"account_id": "acct", "account_key": account_key}
+    entry.options = {"include_cost": False}
+    coord = PGECoordinator(hass, entry, MagicMock(account_key=account_key), MagicMock())
+    coord.async_refresh_lifetime_totals = AsyncMock()
+    store = coord.import_store
+    store.completed_local_dates = [day.isoformat()]  # the DAILY backfill closed the day
+    assert store.coarse_provenance_migration_done is False
+
+    # The migration's first recorder read fails; the import's own reads and
+    # every later read work (the upgrade case in the finding).
+    real_read = stats_mod._async_get_stats_map
+    real_migrate = coordinator_mod.async_migrate_coarse_provenance
+    migrations = {"count": 0}
+
+    async def _failing_read(*args, **kwargs):  # noqa: ARG001
+        raise RuntimeError("recorder read failed")
+
+    async def _migrate(*args, **kwargs):
+        migrations["count"] += 1
+        if migrations["count"] > 1:
+            return await real_migrate(*args, **kwargs)
+        monkeypatch.setattr(stats_mod, "_async_get_stats_map", _failing_read)
+        try:
+            return await real_migrate(*args, **kwargs)
+        finally:
+            monkeypatch.setattr(stats_mod, "_async_get_stats_map", real_read)
+
+    monkeypatch.setattr(coordinator_mod, "async_migrate_coarse_provenance", _migrate)
+    monkeypatch.setattr(stats_mod, "async_save_import_state", AsyncMock())
+    monkeypatch.setattr(backfill, "async_save_import_state", AsyncMock())
+
+    partial = [_row(account_key, day_start + timedelta(hours=5), 2.0)]
+
+    async def _day_states() -> list[float]:
+        await async_wait_recorder_queue(hass)
+        rows = (await _read_rows(hass, sid, day_start, day_end)).get(sid) or []
+        return [float(row["state"]) for row in rows]
+
+    # The read fails: the batch is deferred and nothing is written (without
+    # the gate the hour lands on top of the total: [30.0, 2.0]).
+    result = await backfill._async_import_batch(hass, entry.entry_id, coord, partial)
+    assert await _day_states() == [30.0]
+    assert result == backfill.BATCH_DEFERRED
+    assert migrations["count"] == 1
+    assert store.coarse_provenance_migration_done is False
+    assert store.dirty_from is None
+
+    # The read works: the record is built first, then the partial hour defers to the total.
+    assert await backfill._async_import_batch(hass, entry.entry_id, coord, partial) == backfill.BATCH_OK
+    assert migrations["count"] == 2
+    assert store.coarse_provenance_migration_done is True
+    assert store.coarse_kwh_dates == {day.isoformat(): "daily"}
+    states = await _day_states()
+    assert sum(states) == pytest.approx(30.0)
+    rows = (await _read_rows(hass, sid, day_start, day_end))[sid]
+    assert float(rows[-1]["sum"]) == pytest.approx(30.0)

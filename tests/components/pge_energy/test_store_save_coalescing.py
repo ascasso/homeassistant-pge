@@ -151,7 +151,7 @@ async def test_dirty_checkpoint_persisted_before_recorder_import(monkeypatch):
     """Backfill batch order: checkpoint save → recorder import → completion save."""
     order: list[str] = []
     coord = SimpleNamespace(
-        import_store=ImportStoreData(account_key="k"),
+        import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
         account_id="aid",
@@ -178,7 +178,7 @@ async def test_dirty_checkpoint_persisted_before_recorder_import(monkeypatch):
 async def test_batch_deferred_when_preimport_checkpoint_times_out(monkeypatch):
     """A timed-out pre-import checkpoint defers the batch — recorder untouched."""
     coord = SimpleNamespace(
-        import_store=ImportStoreData(account_key="k"),
+        import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
         account_id="aid",
@@ -204,7 +204,7 @@ async def test_batch_deferred_when_preimport_checkpoint_times_out(monkeypatch):
 
 async def test_deferred_batch_progress_save_does_not_persist_phantom_dirty(monkeypatch):
     """Hourly caller progress save after DEFERRED must not write dirty_from."""
-    store = ImportStoreData(account_key="k")
+    store = ImportStoreData(account_key="k", coarse_provenance_migration_done=True)
     coord = SimpleNamespace(
         import_store=store,
         import_lock=asyncio.Lock(),
@@ -362,7 +362,7 @@ async def test_postimport_checkpoint_is_enqueued_not_inline(monkeypatch):
     """Post-import saves ride the debounced writer instead of blocking the tier."""
     calls: list[str] = []
     coord = SimpleNamespace(
-        import_store=ImportStoreData(account_key="k"),
+        import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
         account_id="aid",
