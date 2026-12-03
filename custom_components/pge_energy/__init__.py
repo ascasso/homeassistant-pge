@@ -880,8 +880,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool
         if tariff_coord is not None:
             await tariff_coord.async_stop(entry)
         with contextlib.suppress(Exception):
-            # Land any coalesced write before the store cache is dropped.
-            await async_flush_import_state(hass, entry.entry_id)
+            # Land any coalesced write before the store cache is dropped. The
+            # coordinator is already retired, so name its store object as the
+            # one this flush may still write.
+            await async_flush_import_state(
+                hass,
+                entry.entry_id,
+                retiring=coordinator.import_store if coordinator is not None else None,
+            )
         discard_store_cache(entry.entry_id)
         forget_resolver(entry.entry_id)
         hass.data[DOMAIN].pop(entry.entry_id, None)

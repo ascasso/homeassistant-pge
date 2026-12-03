@@ -11,6 +11,7 @@ Covers the slow-storage resilience layer in ``store.py``:
 from __future__ import annotations
 
 import asyncio
+import gc
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1471,3 +1472,79 @@ async def test_storage_cooldown_survives_reload(monkeypatch):
         await follow
         assert held.calls == 2
         assert held.saves[-1]["sync_done"] == 2
+
+
+async def test_unload_flush_lands_pending_save_of_retiring_object(patched_store):
+    """Unload retires the store object first; its own final flush must still land."""
+    hass = _FakeHass()
+    data = ImportStoreData(account_key="k")
+    store_mod.bind_import_state_object(hass, "entry1", data)
+    data.completed_local_dates.append("2026-01-01")
+    await async_save_import_state(hass, "entry1", data, critical=False)
+    assert patched_store.calls == 0  # still inside the debounce window
+
+    # Same order as async_unload_entry: retire before the first await, flush later.
+    store_mod.invalidate_import_state_object("entry1", data)
+    assert await async_flush_import_state(hass, "entry1", retiring=data) is True
+    assert patched_store.calls == 1
+    assert patched_store.saves[-1]["completed_local_dates"] == ["2026-01-01"]
+
+    # A late task of the retired coordinator is still rejected, before and
+    # after the store cache is dropped.
+    data.completed_local_dates.append("2026-01-02")
+    assert await async_save_import_state(hass, "entry1", data, critical=True) is False
+    assert await async_flush_import_state(hass, "entry1") is False
+    discard_store_cache("entry1")
+    assert await async_save_import_state(hass, "entry1", data, critical=True) is False
+    assert patched_store.calls == 1
+
+
+async def test_flush_naming_another_object_does_not_bypass_retirement(patched_store):
+    """``retiring`` applies only when it is the cached flush target."""
+    hass = _FakeHass()
+    data = ImportStoreData(account_key="k")
+    store_mod.bind_import_state_object(hass, "entry1", data)
+    data.completed_local_dates.append("2026-01-01")
+    await async_save_import_state(hass, "entry1", data, critical=False)
+    store_mod.invalidate_import_state_object("entry1", data)
+
+    other = ImportStoreData(account_key="k")
+    assert await async_flush_import_state(hass, "entry1", retiring=other) is False
+    assert patched_store.calls == 0
+
+
+async def test_retired_marker_does_not_reject_a_later_store_object(patched_store):
+    """A freed retired object must not make a later live object look retired.
+
+    CPython reuses the address of a freed object, so a marker kept as ``id()``
+    matches a new store object allocated at that address and discards every
+    save it makes. Allocate enough objects that one lands on the old address.
+    """
+    hass = _FakeHass()
+    old = ImportStoreData(account_key="k")
+    store_mod.bind_import_state_object(hass, "entry1", old)
+    store_mod.invalidate_import_state_object("entry1", old)
+    discard_store_cache("entry1")
+    del old
+    gc.collect()
+
+    later = [ImportStoreData(account_key="k") for _ in range(256)]
+    for index, candidate in enumerate(later):
+        store_mod.bind_import_state_object(hass, "entry1", candidate)
+        candidate.completed_local_dates.append(f"day-{index}")
+        assert await async_save_import_state(hass, "entry1", candidate, critical=True) is True
+    assert patched_store.calls == len(later)
+
+
+async def test_failed_unload_restores_the_retired_object(patched_store):
+    """A failed platform unload puts the same live object back in service."""
+    hass = _FakeHass()
+    data = ImportStoreData(account_key="k")
+    store_mod.bind_import_state_object(hass, "entry1", data)
+    store_mod.invalidate_import_state_object("entry1", data)
+    assert await async_save_import_state(hass, "entry1", data, critical=True) is False
+
+    store_mod.restore_import_state_object("entry1", data)
+    data.completed_local_dates.append("2026-01-01")
+    assert await async_save_import_state(hass, "entry1", data, critical=True) is True
+    assert patched_store.calls == 1

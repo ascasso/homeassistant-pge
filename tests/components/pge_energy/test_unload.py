@@ -149,3 +149,22 @@ async def test_failed_unload_keeps_entry_and_spares_sibling():
 
     second.persist_auth_to_entry()
     hass.config_entries.async_update_entry.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_unload_flush_names_the_retiring_store():
+    """Unload retires the coordinator first, so its final flush must name the store."""
+    hass = MagicMock()
+    hass.data = {DOMAIN: {}}
+    hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
+    hass.services.async_remove = MagicMock()
+    hass.services.has_service = MagicMock(return_value=True)
+    coord = _coordinator(hass, "entry1")
+    store = coord.import_store
+
+    with patch("custom_components.pge_energy.async_flush_import_state", AsyncMock(return_value=True)) as flush:
+        ok = await async_unload_entry(hass, coord.entry)
+
+    assert ok is True
+    assert coord.retired is True
+    flush.assert_awaited_once_with(hass, "entry1", retiring=store)

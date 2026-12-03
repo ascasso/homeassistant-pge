@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import time
+import weakref
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -361,9 +362,12 @@ def _save_state(entry_id: str) -> _SaveState:
     return state
 
 
-# Object ids retired by an unloaded coordinator. Survives ``discard_store_cache``
+# The store object retired by an unloaded coordinator. Survives ``discard_store_cache``
 # so a cancellation-delayed writer cannot persist after the Store cache is gone.
-_RETIRED_OBJECTS: dict[str, int] = {}
+# Held as a weak reference, not as ``id()``: an id is reused once the object is
+# freed, and a later live store object that got the same id would have every
+# save discarded.
+_RETIRED_OBJECTS: dict[str, weakref.ReferenceType[ImportStoreData]] = {}
 _INVALID_BOUND = -1
 
 
@@ -372,7 +376,7 @@ def invalidate_import_state_object(entry_id: str, obj: ImportStoreData) -> None:
     state = _save_state(entry_id)
     if state.bound_obj not in (None, id(obj), _INVALID_BOUND):
         return
-    _RETIRED_OBJECTS[entry_id] = id(obj)
+    _RETIRED_OBJECTS[entry_id] = weakref.ref(obj)
     if not state.retire_bound_saved:
         state.bound_before_retire = state.bound_obj
         state.retire_bound_saved = True
@@ -381,7 +385,7 @@ def invalidate_import_state_object(entry_id: str, obj: ImportStoreData) -> None:
 
 def restore_import_state_object(entry_id: str, obj: ImportStoreData) -> None:
     """Undo a retire when platform unload failed and this object is still live."""
-    if _RETIRED_OBJECTS.get(entry_id) != id(obj):
+    if not _retired_object(entry_id, obj):
         return
     _RETIRED_OBJECTS.pop(entry_id, None)
     state = _SAVE_STATES.get(entry_id)
@@ -396,7 +400,8 @@ def clear_retired_import_object(entry_id: str) -> None:
 
 
 def _retired_object(entry_id: str, data: ImportStoreData) -> bool:
-    return _RETIRED_OBJECTS.get(entry_id) == id(data)
+    ref = _RETIRED_OBJECTS.get(entry_id)
+    return ref is not None and data is not None and ref() is data
 
 
 def _stall_remaining(state: _SaveState) -> float:
@@ -540,6 +545,7 @@ async def _write_payload(
     snapshot: dict[str, Any] | None = None,
     reset_token: tuple[int, bool] | None = None,
     identity_obj: ImportStoreData | None = None,
+    identity_exempt: bool = False,
 ) -> bool | None:
     """Serialize + dedupe + timed disk write; raises TimeoutError only when critical.
 
@@ -569,6 +575,7 @@ async def _write_payload(
             state=state,
             reset_token=reset_token,
             identity_obj=identity_obj,
+            identity_exempt=identity_exempt,
         )
 
 
@@ -747,6 +754,7 @@ async def async_flush_import_state(
     data: ImportStoreData | None = None,
     snapshot: dict[str, Any] | None = None,
     reset_token: tuple[int, bool] | None = None,
+    retiring: ImportStoreData | None = None,
 ) -> bool | None:
     """Persist any pending/coalesced import state to disk immediately.
 
@@ -756,6 +764,12 @@ async def async_flush_import_state(
     mutations during that wait cannot alter what lands. ``reset_token`` marks
     the reset generation captured at API entry: if a checkpoint reset crossed
     this call, the stale snapshot yields to the authoritative empty state.
+    ``retiring`` is for unload only. Unload retires its coordinator's store
+    object before its first await, which rejects every later save of that
+    object. Unload's own final flush names the object here so the pending
+    coalesced save still lands. It applies only when the cached flush target
+    is that same object; saves from the retired coordinator's late tasks stay
+    rejected.
     """
     state = _save_state(entry_id)
     if reset_token is None:
@@ -814,6 +828,7 @@ async def async_flush_import_state(
         snapshot=snapshot,
         reset_token=reset_token,
         identity_obj=data,
+        identity_exempt=retiring is not None and target is retiring,
     )
     if snapshot is not None and not _reset_crossed(state, reset_token):
         # A non-critical save that arrived while we awaited the writing debounce
