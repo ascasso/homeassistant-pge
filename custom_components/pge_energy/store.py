@@ -138,6 +138,9 @@ class ImportStoreData:
     billing_history_offset: int = 0
     billing_history_total: int | None = None
     billing_history_complete: bool = False
+    # Consecutive ledger runs that ended on an empty page before the reported
+    # total (fork issue 73); bounds the retries when PGE overstates the total.
+    billing_history_empty_runs: int = 0
     billing_last_success: str | None = None
     billing_failed_pages: list[str] = field(default_factory=list)
     billing_last_error: str | None = None
@@ -228,6 +231,7 @@ class ImportStoreData:
                 int(data["billing_history_total"]) if data.get("billing_history_total") is not None else None
             ),
             billing_history_complete=bool(data.get("billing_history_complete", False)),
+            billing_history_empty_runs=int(data.get("billing_history_empty_runs", 0) or 0),
             billing_last_success=data.get("billing_last_success"),
             billing_failed_pages=list(data.get("billing_failed_pages") or []),
             billing_last_error=data.get("billing_last_error"),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -682,10 +683,14 @@ def _ledger_rows(hours: list[int]) -> list[LedgerEvent]:
 class _FakeLedgerServer:
     """Payment history behind ``fetch_payment_history_page``; ``None`` rows fail to parse."""
 
-    def __init__(self, rows, *, cap=None, fail_offsets=(), max_calls=200):
+    def __init__(self, rows, *, cap=None, fail_offsets=(), max_calls=200, total=None, empty_offsets=()):
         self.rows = rows
         self.cap = cap
+        # ``total`` overstates the feed when it is larger than the number of rows.
+        self.total = len(rows) if total is None else total
         self.fail_offsets = set(fail_offsets)
+        # Offsets answered once with an empty page (a glitch), then normally.
+        self.empty_offsets = set(empty_offsets)
         self.max_calls = max_calls
         self.calls: list[int] = []
 
@@ -696,10 +701,13 @@ class _FakeLedgerServer:
         if offset in self.fail_offsets:
             self.fail_offsets.discard(offset)
             raise PGEGraphQLError("page unavailable")
+        if offset in self.empty_offsets:
+            self.empty_offsets.discard(offset)
+            return PaymentHistoryPage([], self.total, 0)
         size = limit if self.cap is None else min(limit, self.cap)
         chunk = self.rows[offset : offset + size]
         events = [row for row in chunk if row is not None]
-        return PaymentHistoryPage(events, len(self.rows), len(chunk))
+        return PaymentHistoryPage(events, self.total, len(chunk))
 
     def client(self):
         client = MagicMock(spec=["fetch_payment_history_page"])
@@ -746,10 +754,12 @@ class _LedgerHarness:
         self.recorder = _FakeLedgerRecorder()
         self.store = store or ImportStoreData(account_key="keykeykeykeykeyk")
         self.saved: list[tuple[int, bool]] = []
+        self.saved_empty_runs = self.store.billing_history_empty_runs
         self.calls_per_run: list[int] = []
 
     async def _save(self, hass, entry_id, store):
         self.saved.append((store.billing_history_offset, store.billing_history_complete))
+        self.saved_empty_runs = store.billing_history_empty_runs
 
     async def run(self, *, page_limit=15, max_pages=50):
         coord = _coordinator()
@@ -779,6 +789,7 @@ class _LedgerHarness:
             # Only what was saved survives into the next run.
             if self.saved:
                 self.store.billing_history_offset, self.store.billing_history_complete = self.saved[-1]
+            self.store.billing_history_empty_runs = self.saved_empty_runs
         return coord
 
     async def run_until_complete(self, *, page_limit=15, max_pages=50, runs=20):
@@ -935,3 +946,134 @@ async def test_ledger_walk_continues_after_an_import_that_keeps_the_offset():
     assert harness.calls_per_run == [4]
     _assert_each_event_once(harness.recorder, rows)
     assert harness.saved[-1] == (35, True)
+
+
+# ---------------------------------------------------------------------------
+# An empty page before the reported total is not the end of the feed (issue 73)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_ledger_empty_page_mid_history_ends_run_incomplete_and_next_run_finishes():
+    rows = _ledger_rows(_HOURS_40)
+    # Page one ends inside hour 10 (rows 13..16), so the walk asks for offset 13 next.
+    harness = _LedgerHarness(_FakeLedgerServer(rows, empty_offsets={13}))
+
+    await harness.run(page_limit=15, max_pages=50)
+
+    assert not harness.store.billing_history_complete
+    assert harness.store.billing_history_offset == 13
+    assert harness.store.billing_history_empty_runs == 1
+    assert harness.recorder.imported == rows[:13]
+    assert harness.calls_per_run == [2]  # the run stops on the empty page
+
+    await harness.run(page_limit=15, max_pages=50)
+
+    assert harness.store.billing_history_complete
+    assert harness.store.billing_history_empty_runs == 0
+    _assert_each_event_once(harness.recorder, rows)
+    assert harness.saved[-1] == (40, True)
+
+
+@pytest.mark.asyncio
+async def test_ledger_empty_page_keeps_pending_rows_unimported():
+    # Page one is one hour, so it stays pending; the second request is empty.
+    rows = _ledger_rows([5] * 15 + list(range(6, 26)))
+    harness = _LedgerHarness(_FakeLedgerServer(rows, empty_offsets={15}))
+
+    await harness.run(page_limit=15, max_pages=50)
+
+    assert harness.recorder.imports == []
+    assert harness.store.billing_history_offset == 0
+    assert not harness.store.billing_history_complete
+
+    await harness.run_until_complete()
+
+    _assert_each_event_once(harness.recorder, rows)
+
+
+@pytest.mark.asyncio
+async def test_ledger_overstated_total_completes_on_the_third_run_with_one_warning(caplog):
+    rows = _ledger_rows(_HOURS_40)
+    harness = _LedgerHarness(_FakeLedgerServer(rows, total=50))
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.pge_energy.billing_sync"):
+        await harness.run()
+        assert not harness.store.billing_history_complete
+        assert harness.store.billing_history_empty_runs == 1
+        await harness.run()
+        assert not harness.store.billing_history_complete
+        assert harness.store.billing_history_empty_runs == 2
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        await harness.run()
+
+    assert harness.store.billing_history_complete
+    assert harness.store.billing_history_empty_runs == 0
+    assert harness.saved[-1] == (40, True)
+    _assert_each_event_once(harness.recorder, rows)
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "40" in message and "50" in message
+    assert "keykey" not in message
+
+
+@pytest.mark.asyncio
+async def test_ledger_empty_run_counter_resets_after_a_run_that_imports():
+    rows = _ledger_rows(_HOURS_40)
+    store = ImportStoreData(account_key="keykeykeykeykeyk")
+    store.billing_history_empty_runs = 2  # two earlier runs ended on an empty page
+    harness = _LedgerHarness(_FakeLedgerServer(rows, empty_offsets={13}), store=store)
+
+    await harness.run()
+
+    # This run imported rows, so the earlier count is gone; its own empty page is the first.
+    assert harness.recorder.imported == rows[:13]
+    assert harness.store.billing_history_empty_runs == 1
+    assert not harness.store.billing_history_complete
+
+    await harness.run()
+
+    assert harness.store.billing_history_empty_runs == 0
+    assert harness.store.billing_history_complete
+    _assert_each_event_once(harness.recorder, rows)
+
+
+@pytest.mark.asyncio
+async def test_ledger_empty_history_is_a_normal_end(caplog):
+    harness = _LedgerHarness(_FakeLedgerServer([]))
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.pge_energy.billing_sync"):
+        await harness.run()
+
+    assert harness.saved[-1] == (0, True)
+    assert harness.store.billing_history_empty_runs == 0
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.asyncio
+async def test_ledger_complete_history_refresh_tolerates_an_empty_response():
+    rows = _ledger_rows(_HOURS_40)
+    store = ImportStoreData(account_key="keykeykeykeykeyk")
+    store.billing_history_offset = 40
+    store.billing_history_complete = True
+    harness = _LedgerHarness(_FakeLedgerServer(rows, empty_offsets={0}), store=store)
+    harness.recorder.hours = _expected_hours(rows)
+
+    await harness.run()
+
+    assert harness.recorder.imports == []
+    assert harness.saved == []  # nothing is written for a completed history
+    assert harness.store.billing_history_complete
+    assert harness.store.billing_history_empty_runs == 0
+
+
+def test_import_store_without_the_empty_run_counter_loads():
+    data = ImportStoreData(account_key="keykeykeykeykeyk").to_dict()
+    assert data["billing_history_empty_runs"] == 0
+    del data["billing_history_empty_runs"]
+    assert ImportStoreData.from_dict(data).billing_history_empty_runs == 0
+
+    data["billing_history_empty_runs"] = 2
+    assert ImportStoreData.from_dict(data).billing_history_empty_runs == 2
+    assert ImportStoreData.from_dict({**data, "billing_history_empty_runs": None}).billing_history_empty_runs == 0
