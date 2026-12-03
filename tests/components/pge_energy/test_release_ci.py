@@ -1,3 +1,4 @@
+import re
 from copy import deepcopy
 from pathlib import Path
 
@@ -17,6 +18,8 @@ from scripts.check_release_ci import (
 SHA = "a" * 40
 REPO = Path(__file__).resolve().parents[3]
 RELEASE_WORKFLOW = ".github/workflows/release.yml"
+_USES_LINE = re.compile(r"""^\s*(?:-\s+)?uses:\s*["']?(?P<ref>[^\s"'#]+)["']?\s*(?:#\s*(?P<note>\S.*))?$""")
+_PINNED_ACTION = re.compile(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}")
 
 
 def _triggers(path: str) -> dict:
@@ -137,3 +140,31 @@ def test_release_workflow_runs_only_for_the_release_branch():
 def test_required_workflows_run_for_a_release_branch_push(path):
     """The release waits for these runs, so they must start for a release-branch push."""
     assert RELEASE_BRANCH in _triggers(path)["push"]["branches"]
+
+
+def test_workflow_actions_are_pinned_to_a_commit():
+    """A branch or tag reference can change under the job (fork issue 11).
+
+    Every action is named by a full commit SHA, with the version in a trailing
+    comment so a reader can tell what the SHA is.
+    """
+    seen = 0
+    total = 0
+    problems = []
+    for path in sorted((REPO / ".github" / "workflows").glob("*.y*ml")):
+        for number, line in enumerate(path.read_text().splitlines(), start=1):
+            total += "uses:" in line
+            match = _USES_LINE.match(line)
+            if match is None:
+                continue
+            seen += 1
+            ref = match["ref"]
+            if ref.startswith("./"):
+                continue
+            if not _PINNED_ACTION.fullmatch(ref):
+                problems.append(f"{path.name}:{number} {ref} is not a full commit SHA")
+            elif not match["note"]:
+                problems.append(f"{path.name}:{number} {ref} has no version comment")
+    assert seen, "no action reference found; the workflow files moved"
+    assert seen == total, "a uses: line has a shape this check does not read"
+    assert not problems, problems
