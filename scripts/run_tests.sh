@@ -9,6 +9,9 @@ if [[ ! -x "$PY" ]]; then
 fi
 "$PY" -m pytest tests/components -q
 "$PY" -m pytest tests/recorder -p homeassistant -o addopts= -q
+# Type check with the baseline in pyproject.toml; the second command fails when a baseline entry is stale.
+"$PY" -m mypy
+"$PY" scripts/check_mypy_baseline.py
 if ! command -v node >/dev/null 2>&1; then
   echo "error: node is required for frontend tests (install Node.js 18.19+, 20.6+, or 21+)" >&2
   exit 1

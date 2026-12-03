@@ -45,6 +45,17 @@ jobs:
       - name: Full test suite
         run: bash scripts/run_tests.sh
 
+  # The compiler comes from npm at run time (`npx`), so this check is not part of scripts/run_tests.sh, which
+  # runs offline. The job has the workflow's read-only token and no secret.
+  frontend-types:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Type check the panel modules (pinned TypeScript, check only)
+        run: node scripts/check_frontend_types.mjs
+
   hassfest:
     runs-on: ubuntu-latest
     steps:

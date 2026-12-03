@@ -1197,7 +1197,7 @@ def _reconcile_coarse_fine_rows(
     for start, row in existing_map.items():
         day = start.astimezone(PGE_TZ).date()
         in_overlay = day in overlay_days
-        month = day.replace(day=1) if monthly_months else None
+        month = day.replace(day=1)
         watched = month in monthly_months
         if not in_overlay and not watched:
             continue
