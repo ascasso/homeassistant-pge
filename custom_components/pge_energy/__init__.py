@@ -915,12 +915,16 @@ async def _async_retry_failed_ranges(
                             store.dirty_from = None
                             continue
                         try:
+                            # Retries import HOURLY rows only (no coarse total to
+                            # write ahead); the import reads and settles the
+                            # Store record of parked DAILY/MONTHLY totals.
                             import_result = await async_import_with_baseline(
                                 hass,
                                 coordinator.account_key,
                                 clipped,
                                 include_cost=include_cost,
                                 account_id=coordinator.account_id,
+                                coarse_record=store,
                             )
                         except Exception as exc:
                             # Marker stays retained (memory + disk): a partial
@@ -1040,6 +1044,14 @@ async def _async_post_setup_body(
         delay = coordinator.note_refresh_suppressed()
         _schedule_post_setup_resume(hass, entry.entry_id, delay)
         return
+    # Build the record of parked DAILY/MONTHLY totals before the first poll
+    # imports anything: without it the poll cannot tell a parked total from a
+    # real midnight hour and would let partial hours add on top of it. Runs
+    # once, reads the recorder only, and un-completes damaged days before the
+    # auto backfill below decides whether history is incomplete.
+    await coordinator.async_migrate_coarse_provenance_if_needed()
+    if coordinator.retired:
+        return
     coordinator._setup_refresh_claimed = True
     try:
         await coordinator.async_start_tod()
@@ -1056,7 +1068,6 @@ async def _async_post_setup_body(
         return
 
     await coordinator.async_repair_dirty_if_needed()
-    await coordinator.async_repair_coarse_fine_if_needed()
     await async_cleanup_orphaned_billing_entity_mirrors(
         hass,
         entry_id=entry.entry_id,
