@@ -117,7 +117,7 @@
           "include_diagnostics": "Expose auth expiration and last API error sensors.",
           "capture_graphql_diagnostics": "Logs bounded, sanitized PGE GraphQL usage rows and performs one schema discovery request per integration load. Off by default. Usage times and values remain privacy-sensitive; enable only while helping diagnose grid import/export support, then turn it off.",
           "include_billing": "Import account balance, bill/payment history, and program enrollment as sensors, binary sensors, and long-term statistics.",
-          "download_bill_pdfs": "After billing sync, download statement PDFs to www/pge_energy (reachable at /local/… without HA login). Parsing and normalized statistics import run automatically when enabled.",
+          "download_bill_pdfs": "After billing sync, download statement PDFs to the pge_energy folder in the Home Assistant config directory. A PDF opens only with an admin login; nothing is published under /local/. Parsing and normalized statistics import run automatically when enabled.",
           "bill_pdf_form": "Portal PDF layout: detailed (itemized) or simplified.",
           "bill_pdf_retention": "Which downloaded PDF files to keep on disk. Normalized records and recorder history are kept independently.",
           "bill_pdf_rolling_count": "When retention is Rolling count, keep this many newest statement PDF files.",

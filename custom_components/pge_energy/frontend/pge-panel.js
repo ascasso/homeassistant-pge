@@ -26,6 +26,7 @@ import {
   reconcilePlanComparison,
   computeUsageAccounting,
   countSeriesPoints,
+  createBillPdfOpener,
   fetchStatisticSeries,
   formatKpiClipboardText,
   pctDelta,
@@ -1471,6 +1472,7 @@ details.usage-accounting .usage-accounting-body { padding: 0 0 4px; }
     border: 1px solid var(--primary-color);
     color: var(--primary-color);
     background: transparent;
+    font-family: inherit;
     font-size: 0.85rem; font-weight: 600;
     text-decoration: none;
     cursor: pointer;
@@ -1487,6 +1489,7 @@ details.usage-accounting .usage-accounting-body { padding: 0 0 4px; }
   .bill-pdf-header .button:active {
     background: color-mix(in srgb, var(--primary-color) 22%, transparent);
   }
+  .bill-pdf-header .button[disabled] { opacity: 0.6; cursor: progress; }
 
   /* ---- Time of Day hub (#tod) ---- */
   .tod-header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; }
@@ -1821,6 +1824,10 @@ class PgeEnergyPanel extends HTMLElement {
     if (this._presetProbeTimer) {
       clearTimeout(this._presetProbeTimer);
       this._presetProbeTimer = null;
+    }
+    if (this._billPdfLinkTimer) {
+      clearTimeout(this._billPdfLinkTimer);
+      this._billPdfLinkTimer = null;
     }
     if (this._onHintOutside) {
       document.removeEventListener("click", this._onHintOutside);
@@ -2323,6 +2330,7 @@ class PgeEnergyPanel extends HTMLElement {
     });
     this._bindPanelNavigation();
     this._bindHints();
+    this._bindBillPdfOpen();
     this._bindSyncPill();
     this._observeHeaderHeight();
     this._bindFilterInteractionGuard();
@@ -5503,12 +5511,83 @@ class PgeEnergyPanel extends HTMLElement {
     const warnings = (pdf.warnings || []).map((w) => this._escape(String(w))).join(", ");
     return `
       <div class="bill-pdf-header" style="margin:0 0 12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-        <a class="button" href="${this._escape(pdf.url)}" target="_blank" rel="noopener">View bill PDF</a>
+        <button type="button" class="button" data-bill-pdf-open>View bill PDF</button>
         <span class="badge">${this._escape(badge)}</span>
         ${advisories ? `<span class="muted stats-meta">Advisories: ${advisories}</span>` : ""}
         ${warnings ? `<span class="muted stats-meta">Warnings: ${warnings}</span>` : ""}
+        <span class="muted stats-meta" data-bill-pdf-status role="status" aria-live="polite"></span>
       </div>
     `;
+  }
+
+  /**
+   * The bill PDF is behind Home Assistant login. A link to it cannot carry the
+   * login into a new tab, so the panel opens a signed URL that works for about
+   * a minute. `pdf.url` from the account payload is never used as a link.
+   */
+  _billPdfOpenerInstance() {
+    if (!this._billPdfOpener) {
+      this._billPdfOpener = createBillPdfOpener({
+        callWS: (msg) => this._hass.callWS(msg),
+        open: (url) => window.open(url, "_blank"),
+        resolveUrl: (path) =>
+          typeof this._hass?.hassUrl === "function"
+            ? this._hass.hassUrl(path)
+            : new URL(path, window.location.origin).href,
+      });
+    }
+    return this._billPdfOpener;
+  }
+
+  _bindBillPdfOpen() {
+    if (this._billPdfBound) return;
+    this._billPdfBound = true;
+    const root = this.shadowRoot;
+    // Sign ahead of the click, so the click itself can open the tab (see createBillPdfOpener).
+    const prepare = (ev) => {
+      const button = ev.target.closest?.("[data-bill-pdf-open]");
+      const entryId = this._account?.entry_id;
+      if (!button || button.disabled || !entryId || !this._hass) return;
+      this._billPdfOpenerInstance().prepare(entryId);
+    };
+    for (const type of ["pointerover", "pointerdown", "focusin"]) {
+      root.addEventListener(type, prepare, { passive: true });
+    }
+    root.addEventListener("click", (ev) => {
+      const button = ev.target.closest?.("[data-bill-pdf-open]");
+      if (!button || button.disabled) return;
+      ev.preventDefault();
+      void this._openBillPdf(button);
+    });
+  }
+
+  async _openBillPdf(button) {
+    const entryId = this._account?.entry_id;
+    if (!entryId || !this._hass) return;
+    const status = button.closest(".bill-pdf-header")?.querySelector("[data-bill-pdf-status]");
+    clearTimeout(this._billPdfLinkTimer);
+    if (status) status.textContent = "";
+    // Called before any await: with a prepared URL the tab opens inside this click.
+    const opening = this._billPdfOpenerInstance().open(entryId);
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    try {
+      const result = await opening;
+      if (!result.opened && status?.isConnected) {
+        // The browser blocked the new tab. Offer the signed link itself until it expires.
+        const seconds = Math.round(result.expiresIn);
+        status.innerHTML = `<a href="${this._escape(result.url)}" target="_blank" rel="noopener">Open the bill PDF</a> (this link works for ${seconds} seconds)`;
+        this._billPdfLinkTimer = setTimeout(() => {
+          if (status.isConnected) status.textContent = "";
+        }, seconds * 1000);
+      }
+    } catch (err) {
+      console.warn("PGE bill PDF could not be opened", err);
+      if (status?.isConnected) status.textContent = "Could not open the bill PDF. Reload the page and try again.";
+    } finally {
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
+    }
   }
 
   _billPdfStatusLabel(status) {

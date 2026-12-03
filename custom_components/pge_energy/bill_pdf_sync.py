@@ -15,7 +15,7 @@ from .bill_pdf import (
     async_gc_bill_pdf_files,
     async_read_bill_pdf,
     async_write_bill_pdf,
-    bill_pdf_local_url,
+    bill_pdf_authenticated_url,
 )
 from .bill_pdf_models import BillPdfForm, BillPdfParseAttempt, BillPdfParseStatus
 from .bill_pdf_parser import BillPdfParseError, BillPdfTextExtractionError, parse_bill_pdf_bytes
@@ -330,7 +330,7 @@ async def async_sync_bill_pdfs(
         store.bill_pdf_last_error = None
     await async_save_import_state(hass, entry.entry_id, store)
 
-    coordinator.bill_pdf_summary = build_bill_pdf_summary(store, configured_form.value)
+    coordinator.bill_pdf_summary = build_bill_pdf_summary(store, configured_form.value, entry_id=entry.entry_id)
     return stats
 
 
@@ -381,12 +381,17 @@ async def async_reparse_bill_pdfs(
             if entry_row.canonical_form and normalized_from_entry(entry_row) is not None:
                 mark_bill_pdf_statistics_imported(entry_row, when=now)
     await async_save_import_state(hass, entry.entry_id, store)
-    coordinator.bill_pdf_summary = build_bill_pdf_summary(store, configured_form.value)
+    coordinator.bill_pdf_summary = build_bill_pdf_summary(store, configured_form.value, entry_id=entry.entry_id)
     return {"reparsed": reparsed}
 
 
-def build_bill_pdf_summary(store, configured_form: str) -> dict[str, Any]:
-    """Sanitized coordinator/WS payload for the current bill PDF surface."""
+def build_bill_pdf_summary(store, configured_form: str, *, entry_id: str) -> dict[str, Any]:
+    """Sanitized coordinator/WS payload for the current bill PDF surface.
+
+    ``path`` is relative to the Home Assistant config directory. ``url`` is the
+    authenticated API path of this entry's file (admin login required); it is
+    never a ``/local/`` link.
+    """
     if not store.bill_pdf_index:
         return {}
     latest = max(store.bill_pdf_index.values(), key=lambda e: e.bill_date)
@@ -403,7 +408,10 @@ def build_bill_pdf_summary(store, configured_form: str) -> dict[str, Any]:
     }
     if file_record is not None:
         summary["path"] = file_record.relpath
-        summary["url"] = bill_pdf_local_url(file_record.relpath)
+        try:
+            summary["url"] = bill_pdf_authenticated_url(entry_id, file_record.relpath)
+        except ValueError:
+            _LOGGER.debug("Bill PDF index holds an unexpected file path; no link published")
         summary["source_sha256_prefix"] = file_record.source_sha256[:12]
     attempt = latest.parse_attempts_by_form.get(configured_form)
     if attempt is not None:

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import filecmp
 import logging
 import os
 import re
+import shutil
 import tempfile
 from datetime import UTC, date, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from urllib.parse import quote
 
 import aiohttp
 from homeassistant.core import HomeAssistant
@@ -19,7 +22,7 @@ from .api_host import MAX_AUTH_ATTEMPTS, bill_pdf_url, host_detail, resolver_fro
 from .auth import PGEAuthManager
 from .bill_pdf_models import BillPdfFileRecord, BillPdfForm
 from .bill_pdf_parser import sha256_pdf, validate_pdf_bytes
-from .const import BILL_PDF_MAX_BYTES, PGE_PORTAL_ORIGIN, PGE_PORTAL_REFERER
+from .const import BILL_PDF_MAX_BYTES, BILL_PDF_URL_BASE, PGE_PORTAL_ORIGIN, PGE_PORTAL_REFERER
 from .exceptions import PGEAuthenticationError, PGEAuthorizationError, PGEConnectionError
 
 _LOGGER = logging.getLogger(__name__)
@@ -30,9 +33,16 @@ DEFAULT_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=5, sock_connect=5)
 _ORIGIN = PGE_PORTAL_ORIGIN
 _REFERER = PGE_PORTAL_REFERER
 
-_BILL_PDF_WWW_ROOT = "pge_energy"
+# Bill PDFs hold the customer name, service address, and account number. They
+# live under ``<config>/pge_energy/<account_key>/bills/`` and are served only by
+# the authenticated view in ``bill_pdf_view.py``. They must never sit under
+# ``<config>/www/``, which Home Assistant serves at ``/local/`` without login.
+_BILL_PDF_DIR = "pge_energy"
 _BILLS_SUBDIR = "bills"
+_LEGACY_WWW_DIR = "www"
 _FILENAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_(?:detailed|simplified)\.pdf$")
+# ``tempfile.mkstemp(prefix=f".{filename}.")`` leftovers of an interrupted write.
+_TEMP_FILENAME_RE = re.compile(r"^\.\d{4}-\d{2}-\d{2}_(?:detailed|simplified)\.pdf\.[A-Za-z0-9_]+$")
 
 
 def bill_pdf_form_flags(form: BillPdfForm) -> tuple[bool, bool]:
@@ -50,16 +60,44 @@ def bill_pdf_relpath(bill_date: str | date, form: BillPdfForm | str) -> str:
 
 
 def bill_pdf_full_relpath(account_key: str, bill_date: str | date, form: BillPdfForm | str) -> str:
-    """Return the ``www/``-relative path stored on ``BillPdfFileRecord.relpath``."""
+    """Return the path stored on ``BillPdfFileRecord.relpath``.
+
+    It is relative to :func:`bill_pdf_root` (the Home Assistant config
+    directory). Before the files moved out of ``www/`` the same string was
+    relative to ``www/``, so a stored index stays valid across the move.
+    """
     _validate_account_key(account_key)
     filename = bill_pdf_relpath(bill_date, form)
-    return f"{_BILL_PDF_WWW_ROOT}/{account_key}/{_BILLS_SUBDIR}/{filename}"
+    return f"{_BILL_PDF_DIR}/{account_key}/{_BILLS_SUBDIR}/{filename}"
 
 
-def bill_pdf_local_url(relpath: str) -> str:
-    """Map a ``www/``-relative path to a Home Assistant ``/local/...`` URL."""
-    normalized = relpath.lstrip("/")
-    return f"/local/{normalized}"
+def bill_pdf_root(hass: HomeAssistant) -> Path:
+    """Return the directory that holds ``pge_energy/<account_key>/bills/``.
+
+    This is the Home Assistant config directory, which is not served over HTTP.
+    """
+    return Path(hass.config.path())
+
+
+def bill_pdf_filename(relpath: str) -> str:
+    """Return the validated ``YYYY-MM-DD_<form>.pdf`` name of a stored relpath."""
+    filename = PurePosixPath(relpath.replace("\\", "/")).name
+    if not _FILENAME_RE.fullmatch(filename):
+        raise ValueError("invalid bill PDF relpath")
+    _validate_bill_date(_bill_date_from_filename(filename))
+    return filename
+
+
+def bill_pdf_authenticated_url(entry_id: str, relpath: str) -> str:
+    """Return the login-protected API path that serves a stored bill PDF.
+
+    The path is not a public link. The view behind it answers only an admin
+    user: a bearer token, or a short-lived signed URL from the
+    ``pge_energy/bill_pdf/sign`` websocket command.
+    """
+    if not entry_id:
+        raise ValueError("entry_id is required")
+    return f"{BILL_PDF_URL_BASE}/{quote(entry_id, safe='')}/{bill_pdf_filename(relpath)}"
 
 
 def validate_bill_pdf_response(data: bytes) -> None:
@@ -172,11 +210,11 @@ async def async_write_bill_pdf(
     form: BillPdfForm,
     data: bytes,
 ) -> BillPdfFileRecord:
-    """Atomically write validated PDF bytes under ``www/pge_energy/.../bills/``."""
+    """Atomically write validated PDF bytes under ``<config>/pge_energy/.../bills/``."""
     validate_bill_pdf_response(data)
     filename = bill_pdf_relpath(bill_date, form)
-    bills_dir = _bills_dir(hass, account_key)
-    await hass.async_add_executor_job(_write_bill_pdf_sync, bills_dir, filename, data)
+    _validate_account_key(account_key)
+    await hass.async_add_executor_job(_write_bill_pdf_sync, bill_pdf_root(hass), account_key, filename, data)
     return BillPdfFileRecord(
         form=form.value,
         relpath=bill_pdf_full_relpath(account_key, bill_date, form),
@@ -193,8 +231,7 @@ async def async_read_bill_pdf(
     relpath: str,
 ) -> bytes:
     """Read a retained bill PDF after path traversal checks."""
-    path = _resolve_bill_pdf_path(hass, account_key, relpath)
-    return await hass.async_add_executor_job(path.read_bytes)
+    return await hass.async_add_executor_job(_read_bill_pdf_sync, bill_pdf_root(hass), account_key, relpath)
 
 
 async def async_gc_bill_pdf_files(
@@ -203,12 +240,55 @@ async def async_gc_bill_pdf_files(
     keep_relpaths: set[str],
 ) -> None:
     """Delete retained PDFs outside ``keep_relpaths`` matching the integration pattern."""
-    bills_dir = _bills_dir(hass, account_key)
-    await hass.async_add_executor_job(_gc_bill_pdf_files_sync, bills_dir, account_key, keep_relpaths)
+    _validate_account_key(account_key)
+    await hass.async_add_executor_job(_gc_bill_pdf_files_sync, bill_pdf_root(hass), account_key, keep_relpaths)
+
+
+async def async_migrate_legacy_bill_pdfs(hass: HomeAssistant, account_key: str) -> dict[str, int]:
+    """Move this account's bill PDFs out of ``www/`` (served at ``/local/`` without login).
+
+    Runs on every entry setup and is a cheap no-op once the old folder is gone.
+    A failure is logged and never raised, so setup continues. An old file is
+    deleted only after a complete copy exists at the new location.
+    """
+    stats = {"moved": 0, "already_present": 0, "failed": 0, "left": 0}
+    try:
+        stats = await hass.async_add_executor_job(_migrate_legacy_bill_pdfs_sync, bill_pdf_root(hass), account_key)
+    except Exception as exc:  # noqa: BLE001
+        stats["failed"] += 1
+        _LOGGER.warning(
+            "Could not move bill PDFs out of www/pge_energy (%s). Files there stay reachable at /local/ without "
+            "login until a later start succeeds; move or delete them by hand if this repeats",
+            exc.__class__.__name__,
+        )
+        return stats
+    relocated = stats["moved"] + stats["already_present"]
+    if relocated:
+        _LOGGER.info(
+            "Moved %s bill PDF file(s) out of www/pge_energy; they are no longer reachable at /local/ without login",
+            relocated,
+        )
+    if stats["failed"] or stats["left"]:
+        _LOGGER.warning(
+            "%s file(s) remain under www/pge_energy/<account_key>/bills (%s could not be moved, %s were not "
+            "written by this integration). They stay reachable at /local/ without login; move or delete them "
+            "by hand",
+            stats["failed"] + stats["left"],
+            stats["failed"],
+            stats["left"],
+        )
+    return stats
 
 
 def _validate_account_key(account_key: str) -> None:
-    if not account_key or "/" in account_key or "\\" in account_key or ".." in account_key:
+    if (
+        not account_key
+        or "/" in account_key
+        or "\\" in account_key
+        or ".." in account_key
+        or "\x00" in account_key
+        or account_key == "."
+    ):
         raise ValueError("invalid account_key")
 
 
@@ -223,24 +303,26 @@ def _validate_form_value(form: str) -> None:
         raise ValueError("invalid bill_pdf form")
 
 
-def _www_root(hass: HomeAssistant) -> Path:
-    return Path(hass.config.path("www")).resolve()
-
-
-def _bills_dir(hass: HomeAssistant, account_key: str) -> Path:
+def _bills_dir(root: Path, account_key: str) -> Path:
+    """Resolve one account's bills directory. Touches the filesystem: executor only."""
     _validate_account_key(account_key)
-    www_root = _www_root(hass)
-    bills_dir = (www_root / _BILL_PDF_WWW_ROOT / account_key / _BILLS_SUBDIR).resolve()
-    if not str(bills_dir).startswith(str(www_root)):
-        raise ValueError("bill PDF path escapes www root")
+    resolved_root = root.resolve()
+    bills_dir = (resolved_root / _BILL_PDF_DIR / account_key / _BILLS_SUBDIR).resolve()
+    if bills_dir != resolved_root / _BILL_PDF_DIR / account_key / _BILLS_SUBDIR:
+        # A symlinked component would let a read or write land outside the root.
+        raise ValueError("bill PDF path escapes the storage root")
     return bills_dir
 
 
-def _resolve_bill_pdf_path(hass: HomeAssistant, account_key: str, relpath: str) -> Path:
+def _resolve_bill_pdf_path(root: Path, account_key: str, relpath: str) -> Path:
+    """Map a stored relpath to a real file inside the account's bills directory.
+
+    Touches the filesystem: executor only. Raises ``ValueError`` for anything
+    that is not exactly ``pge_energy/<account_key>/bills/<valid name>`` or that
+    would leave the bills directory, and ``FileNotFoundError`` when absent.
+    """
     _validate_account_key(account_key)
-    filename = Path(relpath).name
-    if not _FILENAME_RE.fullmatch(filename):
-        raise ValueError("invalid bill PDF relpath")
+    filename = bill_pdf_filename(relpath)
     expected_relpath = bill_pdf_full_relpath(
         account_key,
         _bill_date_from_filename(filename),
@@ -248,15 +330,20 @@ def _resolve_bill_pdf_path(hass: HomeAssistant, account_key: str, relpath: str) 
     )
     if relpath.replace("\\", "/") != expected_relpath:
         raise ValueError("relpath does not match account_key")
-    bills_dir = _bills_dir(hass, account_key)
-    target = (bills_dir / filename).resolve()
-    if not str(target).startswith(str(bills_dir)):
-        raise ValueError("bill PDF path escapes bills directory")
-    if target.is_symlink():
+    bills_dir = _bills_dir(root, account_key)
+    candidate = bills_dir / filename
+    if candidate.is_symlink():
         raise ValueError("bill PDF symlinks are not allowed")
+    target = candidate.resolve()
+    if target.parent != bills_dir:
+        raise ValueError("bill PDF path escapes bills directory")
     if not target.is_file():
         raise FileNotFoundError(filename)
     return target
+
+
+def _read_bill_pdf_sync(root: Path, account_key: str, relpath: str) -> bytes:
+    return _resolve_bill_pdf_path(root, account_key, relpath).read_bytes()
 
 
 def _bill_date_from_filename(filename: str) -> str:
@@ -268,9 +355,10 @@ def _form_from_filename(filename: str) -> str:
     return stem.rsplit("_", 1)[1]
 
 
-def _write_bill_pdf_sync(bills_dir: Path, filename: str, data: bytes) -> None:
+def _write_bill_pdf_sync(root: Path, account_key: str, filename: str, data: bytes) -> None:
     if not _FILENAME_RE.fullmatch(filename):
         raise ValueError("invalid bill PDF filename")
+    bills_dir = _bills_dir(root, account_key)
     bills_dir.mkdir(parents=True, exist_ok=True)
     dest = bills_dir / filename
     fd, tmp_name = tempfile.mkstemp(prefix=f".{filename}.", dir=str(bills_dir))
@@ -285,10 +373,11 @@ def _write_bill_pdf_sync(bills_dir: Path, filename: str, data: bytes) -> None:
 
 
 def _gc_bill_pdf_files_sync(
-    bills_dir: Path,
+    root: Path,
     account_key: str,
     keep_relpaths: set[str],
 ) -> None:
+    bills_dir = _bills_dir(root, account_key)
     if not bills_dir.is_dir():
         return
     for entry in bills_dir.iterdir():
@@ -306,3 +395,81 @@ def _gc_bill_pdf_files_sync(
             continue
         with contextlib.suppress(OSError):
             entry.unlink()
+
+
+def _copy_bill_pdf_atomic(source: Path, dest: Path) -> None:
+    """Copy ``source`` to ``dest`` through a verified temp file in ``dest``'s directory."""
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(dest.parent))
+    os.close(fd)
+    try:
+        shutil.copyfile(source, tmp_name)
+        if not filecmp.cmp(source, tmp_name, shallow=False):
+            raise OSError("bill PDF copy does not match its source")
+        os.replace(tmp_name, dest)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def _migrate_legacy_bill_pdfs_sync(root: Path, account_key: str) -> dict[str, int]:
+    """Move one account's PDFs from ``www/pge_energy/<key>/bills`` to the private root.
+
+    Idempotent. ``moved`` counts files copied and then deleted from ``www/``.
+    ``already_present`` counts old copies deleted because the new location
+    already held that statement (an earlier run, or a newer download; both are
+    written atomically, so an existing file is complete). ``failed`` counts
+    files left in place after an error. ``left`` counts entries that are not
+    bill PDFs written by this integration and are never touched.
+    """
+    stats = {"moved": 0, "already_present": 0, "failed": 0, "left": 0}
+    _validate_account_key(account_key)
+    www_root = root / _LEGACY_WWW_DIR
+    legacy_dir = www_root / _BILL_PDF_DIR / account_key / _BILLS_SUBDIR
+    if legacy_dir.is_symlink() or not legacy_dir.is_dir():
+        return stats
+    resolved_legacy = legacy_dir.resolve()
+    if not resolved_legacy.is_relative_to(www_root.resolve()):
+        raise ValueError("legacy bill PDF path escapes www")
+    bills_dir = _bills_dir(root, account_key)
+    if bills_dir == resolved_legacy:
+        raise ValueError("legacy and current bill PDF directories are the same")
+    bills_dir.mkdir(parents=True, exist_ok=True)
+
+    for entry in sorted(resolved_legacy.iterdir()):
+        name = entry.name
+        if entry.is_symlink() or not entry.is_file():
+            stats["left"] += 1
+            continue
+        if _TEMP_FILENAME_RE.fullmatch(name):
+            # Partial bytes of an interrupted download: never indexed, nothing to keep.
+            try:
+                entry.unlink()
+            except OSError:
+                stats["failed"] += 1
+            continue
+        if not _FILENAME_RE.fullmatch(name):
+            stats["left"] += 1
+            continue
+        dest = bills_dir / name
+        try:
+            if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+                raise OSError("bill PDF destination is not a regular file")
+            already_present = dest.is_file()
+            if not already_present:
+                _copy_bill_pdf_atomic(entry, dest)
+            # Reached only with a complete file at the new location.
+            entry.unlink()
+            stats["already_present" if already_present else "moved"] += 1
+        except OSError as exc:
+            stats["failed"] += 1
+            _LOGGER.debug("Bill PDF move failed for %s: %s", name, exc.__class__.__name__)
+
+    # Drop the folders this integration created once they are empty. ``www/``
+    # itself belongs to the user and is never removed.
+    for directory in (resolved_legacy, resolved_legacy.parent, resolved_legacy.parent.parent):
+        try:
+            directory.rmdir()
+        except OSError:
+            break
+    return stats
