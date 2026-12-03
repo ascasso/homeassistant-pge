@@ -501,7 +501,7 @@ async def test_setup_builds_the_record_before_the_first_poll_and_the_auto_backfi
     coord.async_migrate_coarse_provenance_if_needed = _step("migrate")
     coord.async_start_tod = AsyncMock()
     coord.async_start_ptr = AsyncMock()
-    coord.async_config_entry_first_refresh = _step("first_refresh")
+    coord.async_refresh = _step("first_refresh")
     coord.async_repair_dirty_if_needed = AsyncMock()
     coord.async_refresh_lifetime_totals = AsyncMock()
     hass.data[DOMAIN]["entry-order"] = coord

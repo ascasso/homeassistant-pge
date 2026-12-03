@@ -21,15 +21,10 @@ correction window, so the set-up sync ends with:
 - 07-16..07-18 as DAILY totals, one row at each local midnight, from one DAILY
   request padded to 31 days.
 
-Set-up race (found by this test, not fixed here): ``_async_post_setup_body``
-runs as a background task and reads the recorder before it calls
-``async_config_entry_first_refresh``, so the entry is usually LOADED by then
-and Home Assistant refuses the call ("Failed initial PGE data refresh" at
-ERROR). The backfill then runs first and its exit refresh does the poll.
-Rarely the first refresh still runs; then the backfill's exit refresh falls
-inside the reload breaker and logs "PGE reload loop detected" at ERROR. The
-fixture tolerates exactly those two messages (``KNOWN_SETUP_ERRORS``), and the
-assertions below hold for both orders.
+Set-up order: the first poll runs before the backfill. This test found the
+first refresh refused at set-up and a reload-loop ERROR with no reload (fork
+issue 82); both are fixed, so the fixture fails on any ERROR record that a test
+does not declare in ``EndToEnd.expected_errors``.
 """
 
 from __future__ import annotations
@@ -37,7 +32,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -123,14 +118,6 @@ SERVICES = (
     "refresh_tariffs",
 )
 
-# See the module docstring. Prefixes of the only ERROR records allowed while a
-# test runs; remove an entry when its defect is fixed.
-KNOWN_SETUP_ERRORS = (
-    "Failed initial PGE data refresh: `async_config_entry_first_refresh` called when config entry state is "
-    "ConfigEntryState.LOADED",
-    "PGE reload loop detected for ",
-)
-
 # ``tick=True``: the clock starts at NOW and runs at real speed. A fully frozen
 # clock also freezes the event loop (Home Assistant's loop reads the patched
 # monotonic clock), and the recorder never finishes starting. The fixed start
@@ -145,6 +132,9 @@ class EndToEnd:
     backend: FakePgeBackend
     # Every service is admin only; calls carry the test's admin user.
     admin: Context
+    # Prefixes of the ERROR messages a test causes on purpose, one per record,
+    # in order. Teardown fails on any other ERROR record.
+    expected_errors: list[str] = field(default_factory=list)
 
     @property
     def coordinator(self) -> PGECoordinator:
@@ -307,7 +297,9 @@ async def e2e(
             records = caplog.get_records("setup") + caplog.get_records("call")
             assert not any(PASSWORD in record.getMessage() for record in records)
             errors = [r.getMessage() for r in records if r.levelno >= logging.ERROR]
-            assert [e for e in errors if not e.startswith(KNOWN_SETUP_ERRORS)] == []
+            assert len(errors) == len(setup.expected_errors), errors
+            for message, prefix in zip(errors, setup.expected_errors, strict=True):
+                assert message.startswith(prefix), errors
     _reset_process_state()
 
 
@@ -439,16 +431,19 @@ async def test_first_sync_requests_the_expected_ranges(e2e: EndToEnd) -> None:
     # The config flow checks yesterday with its own token.
     assert _start(hourly[0]) == "2026-07-21T07:00:00.000Z"
     assert hourly[0].headers["authorization"] == "Bearer SYNTHETIC_APIGEE_TOKEN_1"
-    # The sync (poll correction window 07-20..07-22, hourly tier 07-19..07-21)
-    # asks for every hourly day once or twice; the order depends on the
-    # set-up race in the module docstring. All of it on one token.
-    assert {_start(r) for r in hourly[1:]} == {
-        "2026-07-19T07:00:00.000Z",
+    # The first poll comes before the backfill (fork issue 82): its correction
+    # window 07-20..07-22, oldest first, then the hourly tier asks only for
+    # 07-19, the one hourly day the poll did not complete. All on one token.
+    assert [_start(r) for r in hourly[1:]] == [
         "2026-07-20T07:00:00.000Z",
         "2026-07-21T07:00:00.000Z",
         "2026-07-22T07:00:00.000Z",
-    }
+        "2026-07-19T07:00:00.000Z",
+    ]
     assert {r.headers["authorization"] for r in hourly[1:]} == {"Bearer SYNTHETIC_APIGEE_TOKEN_2"}
+    usage = e2e.backend.operations("GetUsageCompare")
+    # The DAILY tier runs after every hourly request.
+    assert [r.json["variables"]["params"]["displayMode"] for r in usage[-2:]] == ["HOURLY", "DAILY"]
 
     daily = e2e.backend.usage_requests("DAILY")
     assert len(daily) == 1
@@ -586,8 +581,9 @@ async def test_services(e2e: EndToEnd, freezer: FrozenDateTimeFactory, caplog: p
     # refresh: a user presses it a while after set-up, past the 60-second
     # reload breaker. PGE has meanwhile published a new Peak Time Rebate event.
     backend.ptr_events.append({"eventDate": "2026-07-21", "eventEarnedCredit": 2.1})
-    # A refresh the breaker deferred during set-up (one order of the set-up
-    # race) runs once the breaker opens; let it finish, then open it again.
+    # The refresh the backfill asked for when it ended fell inside the
+    # breaker window set-up claimed, so it was deferred; it runs once the
+    # breaker opens. Let it finish, then open the breaker again.
     freezer.tick(timedelta(seconds=62))
     await _settle(hass)
     freezer.tick(timedelta(seconds=62))
@@ -736,7 +732,10 @@ async def test_unload_and_reload_from_stored_state(e2e: EndToEnd, caplog: pytest
     await _settle(hass)
     assert entry.state is ConfigEntryState.LOADED
     assert len(backend.requests) == requests_before
+    # A real reload inside the window: the new coordinator finds the window
+    # claimed by the one it replaced, which is the reload-loop ERROR.
     assert "PGE reload loop detected" in caplog.text
+    e2e.expected_errors.append(f"PGE reload loop detected for {entry.entry_id[:8]}; next refresh in ")
     after = {(p, s): e2e.state(p, s).state for p, suffixes in watched.items() for s in suffixes}
     assert after == before
     # Pytest stops capturing output for a moment between the test and its

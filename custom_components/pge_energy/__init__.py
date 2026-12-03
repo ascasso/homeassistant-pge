@@ -1070,16 +1070,22 @@ async def _async_post_setup_body(
     if coordinator.retired:
         return
     coordinator._setup_refresh_claimed = True
-    try:
-        await coordinator.async_start_tod()
-        await coordinator.async_start_ptr()
-        await coordinator.async_config_entry_first_refresh()
-    except ConfigEntryAuthFailed:
-        _LOGGER.error("PGE authentication failed during initial refresh — update credentials")
+    # Both soft-fail internally and never raise.
+    await coordinator.async_start_tod()
+    await coordinator.async_start_ptr()
+    # ``async_refresh``, not ``async_config_entry_first_refresh``: this body runs
+    # as a background task, and Home Assistant accepts the first-refresh call
+    # only while the entry is SETUP_IN_PROGRESS. After any await above it is
+    # usually LOADED already (fork issue 82). ``async_refresh`` logs a failed
+    # poll once, records it in ``last_update_success``, schedules the next poll
+    # unless authentication failed, and on ConfigEntryAuthFailed asks for a
+    # reauth flow (Home Assistant skips it when one is already open).
+    await coordinator.async_refresh()
+    if not coordinator.last_update_success and isinstance(coordinator.last_exception, ConfigEntryAuthFailed):
+        # No repair or backfill on credentials Home Assistant just refused.
         return
-    except Exception as exc:
-        _LOGGER.error("Failed initial PGE data refresh: %s", exc)
-        # Continue to repair/backfill attempts only after a successful refresh.
+    # Any other failed poll was logged above; repair and backfill still run.
+    # They have their own error handling, and the backfill keeps history moving.
 
     if coordinator.retired or coordinator._initial_refresh_suppressed:
         return

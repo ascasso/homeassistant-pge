@@ -142,6 +142,11 @@ _COARSE_RECORD_PENDING_MESSAGE = (
 # Per-entry monotonic deadline for the next admitted network refresh.
 # Survives coordinator replacement because it is not stored on the instance.
 _REFRESH_NEXT_MONOTONIC: dict[str, float] = {}
+# Per-entry token of the coordinator that claimed the current window. A
+# suppressed refresh is a reload loop only when an earlier coordinator holds
+# the claim. The dict keeps the token alive, so an identity check cannot match
+# a different coordinator the way a reused ``id()`` could.
+_REFRESH_CLAIMER: dict[str, object] = {}
 
 
 def _monotonic() -> float:
@@ -156,20 +161,34 @@ def refresh_admission_remaining(entry_id: str) -> float:
     return max(0.0, deadline - _monotonic())
 
 
-def claim_refresh_admission(entry_id: str) -> bool:
-    """Admit one refresh and start the cooldown. False when the window is still open."""
+def claim_refresh_admission(entry_id: str, claimer: object | None = None) -> bool:
+    """Admit one refresh and start the cooldown. False when the window is still open.
+
+    ``claimer`` is the claiming coordinator's token; ``None`` records no owner.
+    """
     if refresh_admission_remaining(entry_id) > 0:
         return False
     _REFRESH_NEXT_MONOTONIC[entry_id] = _monotonic() + RELOAD_REFRESH_COOLDOWN_SECONDS
+    if claimer is None:
+        _REFRESH_CLAIMER.pop(entry_id, None)
+    else:
+        _REFRESH_CLAIMER[entry_id] = claimer
     return True
+
+
+def refresh_admission_claimed_by(entry_id: str, claimer: object) -> bool:
+    """True when ``claimer`` holds this entry's current refresh window."""
+    return _REFRESH_CLAIMER.get(entry_id) is claimer
 
 
 def clear_refresh_admission(entry_id: str | None = None) -> None:
     """Drop admission state for one entry, or every entry on HA shutdown."""
     if entry_id is None:
         _REFRESH_NEXT_MONOTONIC.clear()
+        _REFRESH_CLAIMER.clear()
         return
     _REFRESH_NEXT_MONOTONIC.pop(entry_id, None)
+    _REFRESH_CLAIMER.pop(entry_id, None)
 
 
 def _parse_store_dt(raw: str | None) -> datetime | None:
@@ -253,6 +272,8 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._post_setup_task: asyncio.Task | None = None
         # One post-setup claim covers the first refresh without consuming the window twice.
         self._setup_refresh_claimed = False
+        # Identifies this coordinator's claims on the reload breaker.
+        self._admission_token = object()
         self._refresh_suppressed = False
         self._initial_refresh_suppressed = False
         # Debounce reauth flows so a flapping Cognito blip does not spam the UI.
@@ -409,10 +430,16 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
         if import_state_backoff_remaining(self.entry.entry_id) > 0:
             return False
-        return claim_refresh_admission(self.entry.entry_id)
+        return claim_refresh_admission(self.entry.entry_id, self._admission_token)
 
     def note_refresh_suppressed(self) -> float:
         """Log a suppressed refresh and return how many seconds to wait.
+
+        The reload-loop ERROR is logged only when an earlier coordinator for
+        this entry claimed the window, which means the entry was set up again.
+        A later poll of this same coordinator inside its own window (for
+        example the refresh asked for when a short backfill ends) is only
+        deferred, and logs at DEBUG.
 
         This does not change ``update_interval``. Post-setup schedules one
         resume from the returned delay. A suppressed poll sets
@@ -421,7 +448,13 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         delay, reload_blocked = self.network_refresh_delay()
         entry_id = str(self.entry.entry_id)
-        if reload_blocked:
+        if reload_blocked and refresh_admission_claimed_by(self.entry.entry_id, self._admission_token):
+            _LOGGER.debug(
+                "PGE refresh for %s deferred by the reload breaker; next refresh in %.0fs",
+                entry_id[:8],
+                delay,
+            )
+        elif reload_blocked:
             _LOGGER.error(
                 "PGE reload loop detected for %s; next refresh in %.0fs",
                 entry_id[:8],
