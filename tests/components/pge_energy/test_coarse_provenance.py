@@ -22,8 +22,8 @@ from custom_components.pge_energy.const import (
     STATISTIC_ID_SUFFIX_CONSUMPTION,
     STATISTIC_ID_SUFFIX_COST,
 )
-from custom_components.pge_energy.coordinator import PGECoordinator
-from custom_components.pge_energy.models import UsageInterval, UsageResolution
+from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
+from custom_components.pge_energy.models import UsageInterval, UsageResolution, UsageResponse
 from custom_components.pge_energy.statistics import (
     CoarseReconcile,
     ImportBaselineResult,
@@ -31,7 +31,7 @@ from custom_components.pge_energy.statistics import (
     stage_coarse_totals,
 )
 from custom_components.pge_energy.store import ImportStoreData
-from custom_components.pge_energy.time_util import local_day_bounds
+from custom_components.pge_energy.time_util import local_day_bounds, today_local
 
 ACCOUNT_KEY = "keykeykeykeykeyk"
 TODAY = date(2026, 12, 3)
@@ -170,7 +170,7 @@ def _batch_coordinator(store: ImportStoreData) -> SimpleNamespace:
 async def test_batch_record_lands_in_the_durable_pre_import_save(monkeypatch):
     """The record of a DAILY total is on disk with dirty_from before the recorder write."""
     day = date(2026, 11, 20)
-    store = ImportStoreData(account_key="k")
+    store = ImportStoreData(account_key="k", coarse_provenance_migration_done=True)
     coord = _batch_coordinator(store)
     events: list[tuple[str, dict]] = []
 
@@ -205,6 +205,7 @@ async def test_batch_puts_back_the_record_of_a_kept_day_before_the_post_import_s
         account_key="k",
         coarse_kwh_dates={first: COARSE_TIER_DAILY},
         coarse_cost_dates={first: COARSE_TIER_DAILY},
+        coarse_provenance_migration_done=True,
     )
     coord = _batch_coordinator(store)
     saves: list[tuple[bool, dict]] = []
@@ -241,7 +242,11 @@ async def test_batch_puts_back_the_record_of_a_kept_day_before_the_post_import_s
 
 async def test_deferred_batch_takes_back_its_staged_record(monkeypatch):
     day = date(2026, 11, 20)
-    store = ImportStoreData(account_key="k", coarse_kwh_dates={"2026-01-05": COARSE_TIER_DAILY})
+    store = ImportStoreData(
+        account_key="k",
+        coarse_kwh_dates={"2026-01-05": COARSE_TIER_DAILY},
+        coarse_provenance_migration_done=True,
+    )
     coord = _batch_coordinator(store)
 
     async def _timeout_save(*args, **kwargs):  # noqa: ARG001
@@ -511,6 +516,163 @@ async def test_setup_builds_the_record_before_the_first_poll_and_the_auto_backfi
         await _async_post_setup_body(hass, entry, coord)
 
     assert order == ["migrate", "first_refresh", "auto_backfill"]
+
+
+# --- No reconciling import before the record is built (review finding on PR 71) -------
+
+
+@pytest.fixture
+def flaky_recorder_read(monkeypatch):
+    """The migration's recorder read fails until ``state.ok`` is set; reads return no rows."""
+    state = SimpleNamespace(ok=False, reads=0)
+
+    async def _get_map(hass, statistic_id, start, end=None):  # noqa: ARG001
+        state.reads += 1
+        if not state.ok:
+            raise RuntimeError("recorder down")
+        return {}
+
+    monkeypatch.setattr(stats_mod, "_async_get_stats_map", _get_map)
+    monkeypatch.setattr(stats_mod, "async_save_import_state", AsyncMock())
+    return state
+
+
+def _hourly_day(day: date) -> list[UsageInterval]:
+    day_start, day_end = local_day_bounds(day)
+    rows: list[UsageInterval] = []
+    cursor = day_start
+    while cursor < day_end:
+        rows.append(_interval(cursor, UsageResolution.HOURLY, "1.0", "0.10"))
+        cursor += timedelta(hours=1)
+    return rows
+
+
+def _make_poll_coordinator() -> PGECoordinator:
+    coord = _make_coordinator()
+    coord.auth_manager.password_rejected = False
+    coord.auth_manager.cognito_rate_limit_remaining_seconds = MagicMock(return_value=0.0)
+    coord.auth_manager.ensure_valid_token = AsyncMock(return_value="tok")
+
+    async def _usage(start, end, resolution=UsageResolution.HOURLY):  # noqa: ARG001
+        day = start.astimezone(local_day_bounds(today_local())[0].tzinfo).date()
+        return UsageResponse(
+            resolution=UsageResolution.HOURLY,
+            intervals=_hourly_day(day) if day != today_local() else [],
+            total_kwh=None,
+            total_cost=None,
+            is_tod=None,
+            acct_type=None,
+        )
+
+    coord.async_get_usage_with_auth_retry = AsyncMock(side_effect=_usage)
+    coord.async_refresh_lifetime_totals = AsyncMock()
+    return coord
+
+
+async def test_poll_defers_the_import_until_the_record_is_built(flaky_recorder_read, caplog):
+    caplog.set_level(logging.WARNING, logger="custom_components.pge_energy")
+    coord = _make_poll_coordinator()
+    yesterday = (today_local() - timedelta(days=1)).isoformat()
+    record_import = AsyncMock(return_value=ImportBaselineResult(1))
+    clear_refresh_admission("entry1")
+    with (
+        patch("custom_components.pge_energy.coordinator.async_import_with_baseline", record_import),
+        patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock()),
+        patch("custom_components.pge_energy.coordinator.async_run_billing_sync", AsyncMock()),
+    ):
+        data = await coord._async_update_data()
+
+        # Read failed: nothing reaches the recorder, the sensors keep the fetched hours.
+        record_import.assert_not_awaited()
+        assert flaky_recorder_read.reads >= 1
+        assert coord.import_store.coarse_provenance_migration_done is False
+        assert data["stale"] is True
+        assert data["intervals"]
+        assert coord.recent_intervals
+        assert coord.import_store.dirty_from is None
+        assert yesterday not in coord.import_store.completed_local_dates
+        assert "Statistics import deferred: coarse-total record not built yet" in caplog.text
+
+        # The read works again: the next poll builds the record, then imports.
+        flaky_recorder_read.ok = True
+        clear_refresh_admission("entry1")
+        data = await coord._async_update_data()
+
+    record_import.assert_awaited_once()
+    assert record_import.await_args.kwargs["coarse_record"] is coord.import_store
+    assert coord.import_store.coarse_provenance_migration_done is True
+    assert yesterday in coord.import_store.completed_local_dates
+    assert data.get("stale") is not True
+    clear_refresh_admission("entry1")
+
+
+async def test_backfill_batch_defers_until_the_record_is_built(flaky_recorder_read, monkeypatch):
+    day = date(2026, 11, 20)
+    coord = _make_coordinator()
+    coord.async_refresh_lifetime_totals = AsyncMock()
+    store = coord.import_store
+    saves: list[dict] = []
+
+    async def _record_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
+        saves.append(data.to_dict())
+
+    record_import = AsyncMock(return_value=ImportBaselineResult(1))
+    monkeypatch.setattr(backfill, "async_save_import_state", _record_save)
+    monkeypatch.setattr(backfill, "async_import_with_baseline", record_import)
+    batch = [_interval(_midnight(day), UsageResolution.DAILY, "30.0", "4.10")]
+
+    result = await backfill._async_import_batch(_FakeHass(), "entry1", coord, batch)
+
+    assert result == backfill.BATCH_DEFERRED
+    record_import.assert_not_awaited()
+    assert saves == []  # no write-ahead save, no marker
+    assert store.dirty_from is None
+    assert store.coarse_kwh_dates == {}
+    assert store.coarse_cost_dates == {}
+    assert store.coarse_provenance_migration_done is False
+
+    flaky_recorder_read.ok = True
+    result = await backfill._async_import_batch(_FakeHass(), "entry1", coord, batch)
+
+    assert result == backfill.BATCH_OK
+    record_import.assert_awaited_once()
+    assert store.coarse_provenance_migration_done is True
+    assert store.coarse_kwh_dates == {day.isoformat(): COARSE_TIER_DAILY}
+    assert store.dirty_from is None
+
+
+async def test_failed_day_retry_defers_until_the_record_is_built(flaky_recorder_read, monkeypatch, caplog):
+    import custom_components.pge_energy as pge_root
+
+    caplog.set_level(logging.WARNING, logger="custom_components.pge_energy")
+    day = date(2026, 11, 20)
+    coord = _make_coordinator()
+    store = coord.import_store
+    store.failed_local_dates = [day.isoformat()]
+
+    async def _fetch(coordinator, fetch_day):  # noqa: ARG001
+        return fetch_day, _hourly_day(fetch_day)[:2]
+
+    record_import = AsyncMock(return_value=ImportBaselineResult(1))
+    monkeypatch.setattr(pge_root, "async_fetch_hourly_day", _fetch)
+    monkeypatch.setattr(pge_root, "validate_hourly_day", lambda *a, **k: (True, ""))  # noqa: ARG005
+    monkeypatch.setattr(pge_root, "async_import_with_baseline", record_import)
+    monkeypatch.setattr(pge_root, "async_save_import_state", AsyncMock())
+
+    await pge_root._async_retry_failed_ranges(MagicMock(), coord)
+
+    record_import.assert_not_awaited()
+    assert store.failed_local_dates == [day.isoformat()]
+    assert day.isoformat() not in store.completed_local_dates
+    assert store.dirty_from is None
+    assert "Retry of failed days deferred" in caplog.text
+
+    flaky_recorder_read.ok = True
+    await pge_root._async_retry_failed_ranges(MagicMock(), coord)
+
+    record_import.assert_awaited_once()
+    assert store.coarse_provenance_migration_done is True
+    assert store.failed_local_dates == []
 
 
 def test_record_dates_are_pacific_local_days():

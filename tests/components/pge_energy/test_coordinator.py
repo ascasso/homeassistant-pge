@@ -66,7 +66,8 @@ def _make_coordinator(*, auth_mode: str = "credential") -> PGECoordinator:
     auth.password_rejected = False
     client = MagicMock()
     coord = PGECoordinator(hass, entry, auth, client)
-    coord._import_store = ImportStoreData(account_key="keykeykeykeykeyk")
+    # The record of parked totals is built: these tests are not about its migration.
+    coord._import_store = ImportStoreData(account_key="keykeykeykeykeyk", coarse_provenance_migration_done=True)
     return coord
 
 

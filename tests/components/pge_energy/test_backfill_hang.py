@@ -58,7 +58,8 @@ def _make_coordinator() -> PGECoordinator:
     auth.persistable_auth_data = MagicMock(return_value={})
     client = MagicMock()
     coord = PGECoordinator(hass, entry, auth, client)
-    coord._import_store = ImportStoreData(account_key="keykeykeykeykeyk")
+    # The record of parked totals is built: these tests are not about its migration.
+    coord._import_store = ImportStoreData(account_key="keykeykeykeykeyk", coarse_provenance_migration_done=True)
     coord.async_update_listeners = MagicMock()
     coord.async_request_refresh = AsyncMock()
     hass.data[DOMAIN][entry.entry_id] = coord
@@ -724,7 +725,7 @@ async def test_backfill_exit_requests_tip_refresh():
 async def test_batch_checkpoint_transaction_holds_import_lock(monkeypatch):
     """Marker save, import, and clear-save all run inside the import_lock."""
     coord = SimpleNamespace(
-        import_store=ImportStoreData(account_key="k"),
+        import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
         account_id="aid",
@@ -757,7 +758,7 @@ async def test_retry_rebinds_store_replaced_by_reset_during_fetch(monkeypatch):
     import custom_components.pge_energy as pge_root
 
     coord = SimpleNamespace(
-        import_store=ImportStoreData(account_key="k"),
+        import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
         account_id="aid",
@@ -765,7 +766,7 @@ async def test_retry_rebinds_store_replaced_by_reset_during_fetch(monkeypatch):
     )
     old_store = coord.import_store
     old_store.failed_local_dates = ["2024-01-01"]
-    new_store = ImportStoreData(account_key="k")
+    new_store = ImportStoreData(account_key="k", coarse_provenance_migration_done=True)
     saved_ids: list[int] = []
     import_markers: list[str | None] = []
 
@@ -814,7 +815,7 @@ async def test_retry_rebinds_store_replaced_by_reset_during_fetch(monkeypatch):
 async def test_batch_defers_when_store_discards_stale_critical_save(monkeypatch):
     """An orphaned batch whose checkpoint is stale-deferred never imports."""
     coord = SimpleNamespace(
-        import_store=ImportStoreData(account_key="k"),
+        import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
         account_id="aid",
@@ -839,7 +840,7 @@ async def test_batch_defers_when_store_discards_stale_critical_save(monkeypatch)
 async def test_batch_fatal_on_import_error_retains_marker(monkeypatch):
     """Import exception keeps dirty_from, repairs best-effort, returns FATAL."""
     coord = SimpleNamespace(
-        import_store=ImportStoreData(account_key="k"),
+        import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
         account_id="aid",
@@ -990,7 +991,7 @@ async def test_retry_stops_after_import_failure_keeping_marker(monkeypatch):
     import custom_components.pge_energy as pge_root
 
     coord = SimpleNamespace(
-        import_store=ImportStoreData(account_key="k"),
+        import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
         account_id="aid",

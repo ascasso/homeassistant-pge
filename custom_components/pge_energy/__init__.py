@@ -883,6 +883,7 @@ async def _async_retry_failed_ranges(
                 continue
             import_failed: Exception | None = None
             marker_blocked = False
+            record_pending = False
             if clipped:
                 async with coordinator.import_lock:
                     # Rebind to the CURRENT store: a concurrent checkpoint
@@ -896,6 +897,15 @@ async def _async_retry_failed_ranges(
                     # clears it (best-effort below, boot/correction otherwise).
                     if store.dirty_from is not None:
                         marker_blocked = True
+                    elif (
+                        not store.coarse_provenance_migration_done
+                        and not await coordinator.async_coarse_record_ready_locked()
+                    ):
+                        # Without the record of parked DAILY/MONTHLY totals
+                        # (its migration read failed), partial hours would be
+                        # added on top of a stored total. Stop; the days stay
+                        # failed and the next retry or poll retries the migration.
+                        record_pending = True
                     else:
                         # Crash-recovery transaction under import_lock: set the
                         # marker, land it durably, import, then clear it. A
@@ -942,6 +952,13 @@ async def _async_retry_failed_ranges(
                             # Land the cleared marker before releasing the lock so the
                             # next importer starts from an on-disk clean boundary.
                             await _async_retry_checkpoint_save(hass, coordinator)
+                if record_pending:
+                    _LOGGER.warning(
+                        "Retry of failed days deferred at %s: coarse-total record not built yet "
+                        "(recorder read failed); will retry",
+                        iso,
+                    )
+                    return
                 if marker_blocked or import_failed is not None:
                     # Repair outside the lock (repair takes import_lock itself).
                     # On failure the marker persists and gates every importer

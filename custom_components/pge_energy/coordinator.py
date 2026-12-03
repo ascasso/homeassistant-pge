@@ -130,6 +130,15 @@ class _RecoveryPendingError(Exception):
     """Internal control flow: a retained dirty_from blocks a new import."""
 
 
+class _CoarseRecordPendingError(Exception):
+    """Internal control flow: the record of parked totals is not built yet."""
+
+
+_COARSE_RECORD_PENDING_MESSAGE = (
+    "Statistics import deferred: coarse-total record not built yet (recorder read failed); will retry"
+)
+
+
 # Per-entry monotonic deadline for the next admitted network refresh.
 # Survives coordinator replacement because it is not stored on the instance.
 _REFRESH_NEXT_MONOTONIC: dict[str, float] = {}
@@ -905,19 +914,34 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         if self._import_store.coarse_provenance_migration_done:
             return
+        async with self.import_lock:
+            await self.async_coarse_record_ready_locked()
+
+    async def async_coarse_record_ready_locked(self) -> bool:
+        """True when the record of parked totals is built; caller holds import_lock.
+
+        An import that reconciles coarse totals must not run before the
+        migration has succeeded: with an empty record, partial hours of a
+        day that holds a DAILY total would be written on top of it, and the
+        mixed day could no longer be recognized. So each import calls this
+        right before it writes and defers when it returns False; a failed
+        migration (recorder read) is retried here. Never raises.
+        """
+        # Read the live store: a checkpoint reset may have replaced the
+        # object while the caller waited for the lock.
+        if self._import_store.coarse_provenance_migration_done:
+            return True
         try:
-            async with self.import_lock:
-                # Rebind under the lock: a checkpoint reset may have replaced
-                # the store object while this call waited.
-                await async_migrate_coarse_provenance(
-                    self.hass,
-                    self.account_key,
-                    self._import_store,
-                    include_cost=self.include_cost,
-                    entry_id=self.entry.entry_id,
-                )
+            return await async_migrate_coarse_provenance(
+                self.hass,
+                self.account_key,
+                self._import_store,
+                include_cost=self.include_cost,
+                entry_id=self.entry.entry_id,
+            )
         except Exception as exc:
             _LOGGER.error("Coarse-total record migration failed: %s", exc)
+            return False
 
     async def async_reset_checkpoint(self) -> None:
         async with self.job_lock:
@@ -1507,6 +1531,12 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     # the post-transaction handler repair instead.
                     if self._import_store.dirty_from is not None:
                         raise _RecoveryPendingError
+                    # Gate: without the record of parked DAILY/MONTHLY totals
+                    # (its migration read failed), partial hours would be added
+                    # on top of a stored total. Retry the migration; defer the
+                    # import while it still fails.
+                    if not await self.async_coarse_record_ready_locked():
+                        raise _CoarseRecordPendingError
                     # Crash-recovery transaction under import_lock: land the
                     # marker durably, import, then clear it — backfill batches and
                     # failed-range retries share this lock and dirty_from, so
@@ -1601,6 +1631,11 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 err = "correction import skipped: retained recovery marker awaiting repair"
                 self._last_api_error = err
                 return await self._async_soft_fail_poll(err, tracking=tracking)
+            except _CoarseRecordPendingError:
+                # Nothing was written and no day is marked complete; the tip
+                # merged above keeps the sensors current. The next poll retries.
+                self._last_api_error = _COARSE_RECORD_PENDING_MESSAGE
+                return await self._async_soft_fail_poll(_COARSE_RECORD_PENDING_MESSAGE, tracking=tracking)
             try:
                 await self.async_refresh_lifetime_totals()
             except Exception as exc:

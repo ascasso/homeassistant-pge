@@ -1402,7 +1402,8 @@ async def async_migrate_coarse_provenance(
     later finds its parked totals; only then do cost shapes reopen days.
 
     Returns True when done (or already done). False means a read failed and
-    the migration runs again at the next start.
+    the migration runs again at the next import (each one retries it under
+    ``import_lock`` and is deferred until it succeeds) or start.
     """
     if store.coarse_provenance_migration_done:
         return True
@@ -1413,7 +1414,7 @@ async def async_migrate_coarse_provenance(
     try:
         kwh_map = await _async_get_stats_map(hass, consumption_id, floor_start.astimezone(UTC))
         cost_map = await _async_get_stats_map(hass, cost_id, floor_start.astimezone(UTC))
-    except Exception as exc:  # noqa: BLE001 - soft-fail; retried at the next start
+    except Exception as exc:  # noqa: BLE001 - soft-fail; retried by the next import
         _LOGGER.warning("Coarse-total record migration read failed for %s: %s", account_key[:8], exc)
         return False
 
