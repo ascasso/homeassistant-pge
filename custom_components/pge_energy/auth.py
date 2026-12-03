@@ -20,7 +20,6 @@ from .const import (
     CONF_ENCRYPTED_PERSON_ID,
     CONF_ENCRYPTED_PREMISE_ID,
     CONF_ENCRYPTED_SA_ID,
-    CONF_PASSWORD,
     CONF_PASSWORD_REJECTED,
     CONF_REFRESH_CREDENTIAL,
     CONF_TOKEN_EXPIRES_AT,
@@ -415,7 +414,7 @@ class PGEAuthManager:
         return self._password_rejected
 
     def persistable_auth_data(self) -> dict[str, Any]:
-        """Fields safe to merge into config entry data after renewal."""
+        """Return renewal fields. The current entry owns the password and may have a newer one."""
         data: dict[str, Any] = {
             CONF_BEARER_TOKEN: self._token.access_token,
             CONF_ENCRYPTED_PERSON_ID: self._encrypted_person_id,
@@ -428,8 +427,6 @@ class PGEAuthManager:
             data[CONF_TOKEN_EXPIRES_AT] = self._token.expires_at.isoformat()
         if self._refresh_credential:
             data[CONF_REFRESH_CREDENTIAL] = self._refresh_credential
-        if self._password:
-            data[CONF_PASSWORD] = self._password
         if self._encrypted_account_number:
             data[CONF_ENCRYPTED_ACCOUNT_NUMBER] = self._encrypted_account_number
         if self._encrypted_premise_id:

@@ -162,15 +162,7 @@ async def test_reject_round_trips_through_persisted_data():
     persisted = mgr.persistable_auth_data()
     assert persisted[CONF_PASSWORD_REJECTED] is True
 
-    restored = PGEAuthManager(
-        persisted[CONF_BEARER_TOKEN],
-        persisted[CONF_ENCRYPTED_PERSON_ID],
-        persisted[CONF_ACCOUNT_ID],
-        email=EMAIL,
-        password=persisted[CONF_PASSWORD],
-        refresh_credential=persisted[CONF_REFRESH_CREDENTIAL],
-        password_rejected=persisted[CONF_PASSWORD_REJECTED],
-    )
+    restored = await _manager_built_by_setup({**_entry_data(), **persisted})
     assert restored.password_rejected is True
     login = AsyncMock(return_value=_result())
     with patch(_LOGIN, login):
@@ -360,6 +352,20 @@ def _coordinator(mgr: PGEAuthManager, *, data: dict | None = None) -> PGECoordin
     coord.client.get_usage = AsyncMock(side_effect=_usage)
     coord.reauth_tasks = flows  # type: ignore[attr-defined]
     return coord
+
+
+@pytest.mark.asyncio
+async def test_token_save_preserves_changed_entry_password():
+    mgr = _manager()
+    coord = _coordinator(mgr)
+    coord.hass.config_entries.async_update_entry(coord.entry, data={**coord.entry.data, CONF_PASSWORD: NEW_PASSWORD})
+
+    with patch(_LOGIN, AsyncMock(return_value=_result())):
+        await mgr.ensure_valid_token(force=True)
+    coord.persist_auth_to_entry()
+
+    assert coord.entry.data[CONF_BEARER_TOKEN] == BEARER
+    assert coord.entry.data[CONF_PASSWORD] == NEW_PASSWORD
 
 
 async def _usage(_resolution, start, _end, _account_key):

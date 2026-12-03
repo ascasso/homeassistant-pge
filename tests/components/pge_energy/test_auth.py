@@ -167,7 +167,7 @@ class TestAuthManager:
         assert acct.account_id == "acct"
         assert acct.encrypted_person_id == "enc"
 
-    def test_persistable_auth_data_includes_expiry_and_password(self):
+    def test_persistable_auth_data_omits_password(self):
         expires = datetime(2026, 7, 23, 12, 0, tzinfo=UTC)
         mgr = PGEAuthManager(
             "token123",
@@ -182,7 +182,7 @@ class TestAuthManager:
         assert data["bearer_token"] == "token123"
         assert data["token_expires_at"] == expires.isoformat()
         assert data["refresh_credential"] == "refresh-secret"
-        assert data["password"] == "secret"
+        assert "password" not in data
 
     def test_skew_treats_near_expiry_as_expired(self):
         near = datetime.now(UTC) + timedelta(seconds=30)
