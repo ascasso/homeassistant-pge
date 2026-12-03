@@ -165,14 +165,18 @@ DEFAULT_HISTORY_FLOOR = date(2019, 1, 1)
 DEFAULT_HISTORY_FLOOR_ISO = DEFAULT_HISTORY_FLOOR.isoformat()
 # Live DAILY ranges under ~31 days hard-error; pad short windows to this length.
 MIN_DAILY_REQUEST_DAYS = 31
-# MONTHLY billing-period totals parked on month-start. Real residential days stay
-# well below these; use them to detect monthly/hourly collisions in `_consumption`.
+# Size thresholds for a MONTHLY billing-period total parked on the 1st. Imports
+# never use them to tell totals from hours (fork issue 45). They are used only by
+# the one-time migrations: the coarse-total record migration labels a 1st as
+# `monthly` (kWh and cost), and the signed-usage split migration treats a state
+# below the kWh value as fine-grained.
 MONTHLY_LUMP_MIN_KWH = 200.0
 MONTHLY_LUMP_MIN_COST = 50.0
-# DAILY backfill parks a whole local day on midnight. When hourly arrives for that
-# day, drop leftover coarse rows (typical peak hour is well under this).
-DAILY_LUMP_MIN_KWH = 12.0
-DAILY_LUMP_MIN_COST = 3.0
+# Values of the import Store record (`coarse_kwh_dates` / `coarse_cost_dates`)
+# for a local day whose midnight row holds a DAILY or MONTHLY total. A real
+# hourly value can be any size, so a parked total is never told apart by size.
+COARSE_TIER_DAILY = "daily"
+COARSE_TIER_MONTHLY = "monthly"
 # When a scheduled poll finds yesterday still incomplete, retry this often until
 # hourly validates complete (PGE often publishes after midnight).
 CATCHUP_RETRY_HOURS = 2

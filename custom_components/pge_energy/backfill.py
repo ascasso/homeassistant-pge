@@ -36,7 +36,7 @@ from .options import (
     get_entry_option,
     iter_month_windows,
 )
-from .statistics import async_import_with_baseline
+from .statistics import async_import_with_baseline, stage_coarse_totals
 from .store import ImportStoreData, async_save_import_state, import_state_backoff_remaining
 from .time_util import PGE_TZ, iter_local_days, local_day_bounds, today_local
 from .usage_direction import explicit_gap_intervals, importable_energy_intervals
@@ -300,6 +300,11 @@ async def _async_import_batch(
         # from overwriting or erasing this batch's marker mid-import (a crash
         # would then have no valid repair boundary). The durable gate still
         # defers the whole batch when slow storage will not land the marker.
+        include_cost = _include_cost(coordinator)
+        # Write-ahead: the days this batch parks a DAILY/MONTHLY total on go
+        # into the Store record in the same durable save as the marker, so a
+        # crash mid-import cannot leave a total the record does not name.
+        staged = stage_coarse_totals(store, intervals, include_cost=include_cost)
         store.dirty_from = min(iv.start for iv in intervals).isoformat()
         if not await _async_save_checkpoint(hass, entry_id, store, durable=True):
             _LOGGER.warning(
@@ -309,25 +314,44 @@ async def _async_import_batch(
             )
             # Marker never reached disk — clear the in-memory value so a later
             # debounced progress save cannot persist a phantom dirty_from and
-            # trigger a spurious boot repair.
+            # trigger a spurious boot repair. The staged record entries go
+            # with it: nothing was imported.
             store.dirty_from = None
+            staged.undo(store)
             return BATCH_DEFERRED
         try:
             import_result = await async_import_with_baseline(
                 hass,
                 coordinator.account_key,
                 intervals,
-                include_cost=_include_cost(coordinator),
+                include_cost=include_cost,
                 account_id=coordinator.account_id,
+                coarse_record=store,
             )
         except Exception as exc:
             # Keep the marker (memory + disk): a partial recorder write may
-            # exist. Handle outside the lock — runtime repair takes
-            # import_lock itself, and any waiter that grabs the lock first
-            # now hits the gate above and defers instead of replacing this
+            # exist. The staged record entries stay too. An entry for a day
+            # that did not get its total is dropped at the next import of that
+            # day, unless the stored day happens to have a total's shape (one
+            # non-zero midnight row). Then it is dropped once an import carries
+            # that midnight value plus another hour with energy, or a complete
+            # hourly day, and until then incoming partial hours of that day
+            # are deferred. Handle outside the lock — runtime repair takes
+            # import_lock itself, and any waiter that grabs the lock first now
+            # hits the gate above and defers instead of replacing this
             # boundary.
             fatal_exc = exc
         else:
+            # A MONTHLY total kept out of a month that already holds energy
+            # left the stored rows of its day unchanged. They may be a parked
+            # DAILY total, so the entry the write-ahead replaced comes back.
+            # A series whose write was not confirmed reports nothing here and
+            # keeps its write-ahead entries.
+            staged.restore(
+                store,
+                kwh_days=import_result.coarse_kwh.kept,
+                cost_days=import_result.coarse_cost.kept,
+            )
             # Soft cost/temperature ack failures still clear dirty_from; mark days for retry.
             for iso in import_result.cost_failed_days:
                 _mark_failed(store, iso)

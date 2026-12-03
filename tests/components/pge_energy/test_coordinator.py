@@ -649,7 +649,7 @@ async def test_incomplete_yesterday_still_imports_and_demotes_completed():
             acct_type=None,
         )
 
-    async def capture_import(hass, account_key, intervals, include_cost=True, account_id=None):
+    async def capture_import(hass, account_key, intervals, include_cost=True, account_id=None, coarse_record=None):
         imported.extend(intervals)
         return ImportBaselineResult(len(intervals))
 

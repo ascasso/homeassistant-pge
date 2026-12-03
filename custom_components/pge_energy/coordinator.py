@@ -71,8 +71,8 @@ from .options import get_entry_option, resolve_polling_timedelta
 from .ptr_events import PtrEventCoordinator
 from .statistics import (
     async_import_with_baseline,
+    async_migrate_coarse_provenance,
     async_refresh_lifetime_totals,
-    async_repair_coarse_fine_collisions,
     async_repair_suffix_sums,
 )
 from .store import (
@@ -897,21 +897,27 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.error("dirty_from repair failed: %s", exc)
             return
 
-    async def async_repair_coarse_fine_if_needed(self) -> None:
-        """Clear stored coarse DAILY/MONTHLY rows that collide with finer rows."""
+    async def async_migrate_coarse_provenance_if_needed(self) -> None:
+        """Build the Store record of parked DAILY/MONTHLY totals once.
+
+        Reads the recorder only. Days that look damaged by the old size rule are
+        marked incomplete so the next history sync downloads them again.
+        """
+        if self._import_store.coarse_provenance_migration_done:
+            return
         try:
             async with self.import_lock:
-                cleared = await async_repair_coarse_fine_collisions(
+                # Rebind under the lock: a checkpoint reset may have replaced
+                # the store object while this call waited.
+                await async_migrate_coarse_provenance(
                     self.hass,
                     self.account_key,
-                    account_id=self.account_id,
+                    self._import_store,
                     include_cost=self.include_cost,
+                    entry_id=self.entry.entry_id,
                 )
         except Exception as exc:
-            _LOGGER.error("Coarse/fine collision repair failed: %s", exc)
-            return
-        if cleared:
-            await self.async_refresh_lifetime_totals()
+            _LOGGER.error("Coarse-total record migration failed: %s", exc)
 
     async def async_reset_checkpoint(self) -> None:
         async with self.job_lock:
@@ -929,8 +935,18 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # nothing acquires job_lock while holding import_lock) guarantees
                 # this reset cannot erase a durable dirty_from mid-import.
                 async with self.import_lock:
+                    previous = self._import_store
                     await async_clear_import_state(self.hass, self.entry.entry_id)
-                    self._import_store = ImportStoreData(account_key=self.account_key)
+                    # The reset forgets import progress, not the recorder rows:
+                    # the record of which midnight rows hold a DAILY/MONTHLY
+                    # total still describes the kept statistics. Losing it would
+                    # let partial hours add on top of those totals.
+                    self._import_store = ImportStoreData(
+                        account_key=self.account_key,
+                        coarse_kwh_dates=dict(previous.coarse_kwh_dates),
+                        coarse_cost_dates=dict(previous.coarse_cost_dates),
+                        coarse_provenance_migration_done=previous.coarse_provenance_migration_done,
+                    )
                     # Bind the replacement object: straggler saves holding the
                     # pre-reset object (e.g. billing captured it mid-flight) are
                     # dropped/substituted instead of resurrecting wiped state.
@@ -1512,12 +1528,16 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         self._last_api_error = err
                         return await self._async_soft_fail_poll(err, tracking=tracking)
                     try:
+                        # Correction polls import HOURLY rows only, so there is
+                        # no coarse total to write ahead; the import still reads
+                        # and settles the Store record of parked totals.
                         import_result = await async_import_with_baseline(
                             self.hass,
                             self.account_key,
                             all_intervals,
                             include_cost=self.include_cost,
                             account_id=self.account_id,
+                            coarse_record=self._import_store,
                         )
                     except Exception as exc:
                         # Marker stays retained (memory + disk): a partial recorder
