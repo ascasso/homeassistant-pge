@@ -414,7 +414,7 @@ class PGEAuthManager:
         return self._password_rejected
 
     def persistable_auth_data(self) -> dict[str, Any]:
-        """Fields safe to merge into config entry data after renewal."""
+        """Return renewal fields. The current entry owns the password and may have a newer one."""
         data: dict[str, Any] = {
             CONF_BEARER_TOKEN: self._token.access_token,
             CONF_ENCRYPTED_PERSON_ID: self._encrypted_person_id,
