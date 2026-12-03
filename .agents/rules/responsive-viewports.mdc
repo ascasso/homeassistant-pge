@@ -7,7 +7,7 @@ alwaysApply: true
 
 Every application change must be checked in EgoLite Browser before it is called done. Run `ego-browser skill` first and follow the installed usage guide. Use the running app and simulate desktop, tablet, and mobile device/viewports; check UX, UI, responsive behavior, and page load time at each form factor. Report the routes, viewport/device settings, observed load times, and any defects. If the app cannot be run or its relevant path cannot be reached, state the blocker instead of treating the check as passed.
 
-Do not hard-reset, reboot, or reload the Cursor Browser. Use EgoLite Browser for a clean browser process when required. Clear device-metric overrides before stopping so the browser is not left at a simulated device size.
+Do not hard-reset, reboot, or reload a browser the owner already has open. Use EgoLite Browser for a clean browser process when required. Clear device-metric overrides before stopping so the browser is not left at a simulated device size.
 
 ## Widths to check
 

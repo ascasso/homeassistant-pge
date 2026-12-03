@@ -31,7 +31,6 @@ SKIP_DIRS = {
     ".pytest_cache",
     "node_modules",
     ".ruff_cache",
-    ".cursor",
     "outputs",  # local HA UAT / live state (gitignored)
 }
 ALLOW_EMAIL_PATHS = {

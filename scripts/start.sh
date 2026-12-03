@@ -112,7 +112,7 @@ else
   echo "  login:   default dev / devpass"
 fi
 
-# Double-fork daemonize so Cursor/agent shell teardown cannot reap hass.
+# Double-fork daemonize so an agent shell teardown cannot reap hass.
 "$VENV_PY" - "$VENV_HASS" "$config_dir" "$LOG_FILE" "$PID_FILE" <<'PY'
 import os
 import sys
