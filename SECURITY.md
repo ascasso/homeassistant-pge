@@ -45,6 +45,7 @@ A bill PDF holds the customer name, service address, account number, usage, and 
 
 - Static HTTP paths `/pge_energy_frontend/` and `/pge_energy_brand/` are unauthenticated (HA static-path default). They serve **only** the panel ES modules, vendored Apache ECharts, and bundled brand images — never Python sources, Store data, or credentials. Two prefixes are used so the integration package root is never exposed.
 - Sidebar panel `/pge` and websocket commands `pge_energy/accounts` / `pge_energy/sync/subscribe` / `pge_energy/bill_pdf/sign` require an **admin** Home Assistant user.
+- Every `pge_energy` service is registered with `async_register_admin_service`, so a signed-in non-admin user, or a stolen non-admin token, cannot call it (Home Assistant answers `Unauthorized`). That covers `refresh` (each refresh logs in to PGE with the stored password), `backfill`, `reset_import_checkpoint`, the bill PDF services, the Peak Time Rebate services, and `refresh_tariffs`. A call with no user in its context, as an automation or script run by Home Assistant makes it, is allowed.
 - Websocket payloads are credential-free (account_key, entity/statistic ids, sync progress, options). No password, bearer token, refresh secret, or encrypted person/account/premise/SA ids.
 
 ## Credential revocation

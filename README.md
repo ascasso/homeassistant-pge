@@ -671,7 +671,7 @@ Enable **Download bill PDFs** in Configure → Sync settings (requires billing i
 
 ### Services
 
-All long-running services require `entry_id`:
+All long-running services require `entry_id`. Every service is **admin only**: a call made by a signed-in non-admin user is refused with `Unauthorized`. Automations and scripts that Home Assistant runs itself are not tied to a user and keep working. `start_date` and `end_date` of `backfill` take an ISO date (`2026-11-25`) or datetime. A value without a time zone is Pacific time, and a date-only `end_date` includes that whole Pacific day. Anything else is rejected before a job starts.
 
 | Service                              | Purpose                                                                  |
 | ------------------------------------ | ------------------------------------------------------------------------ |
@@ -681,6 +681,10 @@ All long-running services require `entry_id`:
 | `pge_energy.reset_import_checkpoint` | Reset the backfill watermark (does not delete recorder history)          |
 | `pge_energy.download_bill_pdf`       | Download a specific statement PDF (`bill_date`; optional `form`/`force`) |
 | `pge_energy.reparse_bill_pdfs`       | Reparse retained PDFs only (no network)                                  |
+| `pge_energy.set_ptr_event`           | Schedule a manual Peak Time Rebate window (`start_date`, `end_date`)     |
+| `pge_energy.clear_ptr_event`         | Remove the scheduled Peak Time Rebate window                             |
+| `pge_energy.acknowledge_ptr_event`   | Acknowledge a detected Peak Time Rebate event                            |
+| `pge_energy.refresh_tariffs`         | Check the tariff sources now (takes no `entry_id`)                       |
 
 ---
 
