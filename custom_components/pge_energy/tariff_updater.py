@@ -26,6 +26,7 @@ import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers import aiohttp_client
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import DOMAIN
@@ -180,7 +181,7 @@ class TariffUpdaterCoordinator(DataUpdateCoordinator[TariffSourceUpdate]):
             await self.async_load()
             # Register the manual refresh service.
             if not self.hass.services.has_service(DOMAIN, _SERVICE_REFRESH):
-                self.hass.services.async_register(DOMAIN, _SERVICE_REFRESH, self._handle_refresh_service)
+                async_register_admin_service(self.hass, DOMAIN, _SERVICE_REFRESH, self._handle_refresh_service)
             # Schedule the first check with jitter.
             self._schedule_first_check()
 

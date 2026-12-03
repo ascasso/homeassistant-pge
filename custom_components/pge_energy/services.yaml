@@ -27,13 +27,17 @@ backfill:
         text:
     start_date:
       name: Start date
-      description: ISO datetime for the oldest interval to fetch.
+      description: >
+        ISO date (2026-11-25) or datetime for the oldest interval to fetch.
+        Without a time zone it is Pacific time.
       required: true
       selector:
         text:
     end_date:
       name: End date
-      description: ISO datetime for the newest interval to fetch.
+      description: >
+        ISO date (2026-11-25) or datetime for the newest interval to fetch.
+        Without a time zone it is Pacific time. A date alone includes that whole day.
       required: true
       selector:
         text:
@@ -162,3 +166,7 @@ acknowledge_ptr_event:
       required: true
       selector:
         text:
+
+refresh_tariffs:
+  name: Refresh tariff sources
+  description: Check the PGE tariff pages now for a new Time of Day or Basic Service rate. Applies to all entries.
