@@ -14,6 +14,8 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.core import HomeAssistant
+from homeassistant.core_config import Config
 
 from custom_components.pge_energy import bill_pdf as bill_pdf_mod
 from custom_components.pge_energy import bill_pdf_sync
@@ -37,7 +39,10 @@ ON = {"include_billing": True, "download_bill_pdfs": True}
 
 
 def _hass(config_dir: Path) -> MagicMock:
-    hass = MagicMock()
+    # Spec the double so a read of an attribute Home Assistant does not have
+    # fails here as it would on a real instance (issue 61).
+    hass = MagicMock(spec=HomeAssistant)
+    hass.config = MagicMock(spec=Config)
     hass.config.path = lambda *parts: os.path.join(str(config_dir), *parts)
 
     async def _run(func, *args):

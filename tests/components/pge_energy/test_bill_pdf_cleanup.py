@@ -8,6 +8,8 @@ import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
 
 from custom_components.pge_energy import bill_pdf_cleanup
 from custom_components.pge_energy import sensor as sensor_platform
@@ -109,7 +111,9 @@ def _registry_with_leftovers() -> FakeRegistry:
 
 
 async def _run(registry, recorder, store, **patches):
-    hass = MagicMock()
+    # Spec the double so a read of an attribute Home Assistant does not have
+    # fails here as it would on a real instance (issue 61).
+    hass = MagicMock(spec=HomeAssistant)
     hass.loop = asyncio.get_running_loop()
     with (
         patch.object(bill_pdf_cleanup.er, "async_get", return_value=registry),
@@ -202,7 +206,7 @@ async def test_a_timeout_warns_and_sets_the_flag(caplog: pytest.LogCaptureFixtur
 
 @pytest.mark.parametrize("download_bill_pdfs", [True, False])
 async def test_no_sensor_is_created_under_a_bill_pdf_unique_id(download_bill_pdfs: bool) -> None:
-    entry = MagicMock()
+    entry = MagicMock(spec=ConfigEntry)
     entry.entry_id = "entry1"
     entry.options = {
         CONF_INCLUDE_BILLING: True,
@@ -213,7 +217,7 @@ async def test_no_sensor_is_created_under_a_bill_pdf_unique_id(download_bill_pdf
     coordinator = MagicMock()
     coordinator.account_key = KEY
     coordinator.entry = entry
-    hass = MagicMock()
+    hass = MagicMock(spec=HomeAssistant)
     hass.data = {DOMAIN: {entry.entry_id: coordinator}}
     added: list = []
 
