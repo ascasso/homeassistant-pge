@@ -2,9 +2,9 @@ name: "Prek Checks"
 
 on:
   push:
-    branches: [develop]
+    branches: [develop, stable]
   pull_request:
-    branches: [develop]
+    branches: [develop, stable]
 
 permissions:
   contents: read

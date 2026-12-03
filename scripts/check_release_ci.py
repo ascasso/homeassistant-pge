@@ -1,4 +1,4 @@
-"""Require successful latest main-push CI and Prek runs for an exact SHA."""
+"""Require successful latest release-branch push CI and Prek runs for an exact SHA."""
 
 from __future__ import annotations
 
@@ -6,6 +6,11 @@ import json
 import re
 import sys
 
+# The branch whose pushes publish a release. release.yml triggers on it, and
+# ci.yml and prek-check.yaml must run for a push to it, or the release waits
+# for runs that never start. tests/components/pge_energy/test_release_ci.py
+# checks that the three workflow files agree with this value.
+RELEASE_BRANCH = "stable"
 REQUIRED = (".github/workflows/ci.yml", ".github/workflows/prek-check.yaml")
 PENDING = {"queued", "in_progress", "waiting", "pending", "requested", "waiting_for_concurrency"}
 _SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
@@ -17,7 +22,9 @@ def _latest_required_runs(pages: list[dict], sha: str) -> dict[str, dict]:
     for page in pages:
         for run in page["workflow_runs"]:
             path = run["path"]
-            if path not in REQUIRED or run["head_sha"] != sha or run["event"] != "push" or run["head_branch"] != "main":
+            if path not in REQUIRED or run["head_sha"] != sha:
+                continue
+            if run["event"] != "push" or run["head_branch"] != RELEASE_BRANCH:
                 continue
             if path not in latest or run["id"] > latest[path]["id"]:
                 latest[path] = run
@@ -25,7 +32,7 @@ def _latest_required_runs(pages: list[dict], sha: str) -> dict[str, dict]:
 
 
 def release_ci_status(pages: list[dict], sha: str) -> str:
-    """Return ready, wait, or fail for the latest main-push CI and Prek runs."""
+    """Return ready, wait, or fail for the latest release-branch push CI and Prek runs."""
     if not _SHA.fullmatch(sha):
         raise ValueError("full lowercase release SHA required")
     latest = _latest_required_runs(pages, sha)
