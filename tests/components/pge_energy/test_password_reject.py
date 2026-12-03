@@ -348,7 +348,8 @@ def _coordinator(mgr: PGEAuthManager, *, data: dict | None = None) -> PGECoordin
     hass.async_create_task = MagicMock(side_effect=_schedule)
     hass.config_entries.flow.async_init = AsyncMock()
     coord = PGECoordinator(hass, entry, mgr, MagicMock())
-    coord._import_store = ImportStoreData(account_key=ACCOUNT_KEY)
+    # The record of parked totals is built: these tests are not about its migration.
+    coord._import_store = ImportStoreData(account_key=ACCOUNT_KEY, coarse_provenance_migration_done=True)
     coord.client.get_usage = AsyncMock(side_effect=_usage)
     coord.reauth_tasks = flows  # type: ignore[attr-defined]
     return coord

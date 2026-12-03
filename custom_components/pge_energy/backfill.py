@@ -293,6 +293,16 @@ async def _async_import_batch(
                 store.dirty_from,
             )
             return BATCH_DEFERRED
+        # Without the record of parked DAILY/MONTHLY totals (its migration
+        # read failed), partial hours would be added on top of a stored
+        # total. Retry the migration; defer before staging or marking.
+        if not store.coarse_provenance_migration_done and not await coordinator.async_coarse_record_ready_locked():
+            _LOGGER.warning(
+                "Backfill batch deferred: coarse-total record not built yet (recorder read failed); "
+                "leaving %s interval(s) for retry",
+                len(intervals),
+            )
+            return BATCH_DEFERRED
         # Crash-recovery transaction under import_lock: set the recovery
         # marker, land it durably, run the recorder import, then clear it.
         # Correction polling / failed-range retries share this lock and the
@@ -485,11 +495,10 @@ async def _async_backfill_hourly(
         if batch_intervals:
             result = await _async_import_batch(hass, entry_id, coordinator, batch_intervals)
             if result == BATCH_DEFERRED:
-                # Checkpoint never landed and nothing was imported — do not
+                # The batch deferred and nothing was imported — do not
                 # classify these as failed. Leave them incomplete for retry.
                 _LOGGER.warning(
-                    "Hourly statistics deferred: pre-import checkpoint timed out; "
-                    "leaving %s day(s) incomplete for retry",
+                    "Hourly statistics deferred (reason logged above); leaving %s day(s) incomplete for retry",
                     len(batch),
                 )
                 await _async_save_checkpoint(hass, entry_id, store)
@@ -582,8 +591,7 @@ async def _async_backfill_daily(
             if result == BATCH_DEFERRED:
                 # Same policy as hourly/monthly: deferred means unimported, not failed.
                 _LOGGER.warning(
-                    "Daily statistics deferred: pre-import checkpoint timed out; "
-                    "leaving %s day(s) incomplete for retry",
+                    "Daily statistics deferred (reason logged above); leaving %s day(s) incomplete for retry",
                     len(month_incomplete),
                 )
             elif result == BATCH_FATAL:
@@ -706,8 +714,7 @@ async def _async_backfill_monthly(
             # Closing covered days here would permanently skip unimported
             # history — leave them incomplete for a later retry instead.
             _LOGGER.warning(
-                "Monthly statistics deferred: pre-import checkpoint timed out; "
-                "leaving %s covered day(s) incomplete for retry",
+                "Monthly statistics deferred (reason logged above); leaving %s covered day(s) incomplete for retry",
                 len(set(covered_days)),
             )
             await _async_save_checkpoint(hass, entry_id, store)
