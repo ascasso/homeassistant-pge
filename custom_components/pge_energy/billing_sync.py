@@ -24,6 +24,7 @@ from .billing_models import (
     RateCompareSnapshot,
 )
 from .billing_statistics import (
+    _floor_hour,
     async_import_billing_snapshot,
     async_import_ledger_events,
     async_import_programs_metrics,
@@ -44,6 +45,7 @@ from .exceptions import (
     PGESchemaError,
 )
 from .options import get_entry_option
+from .statistics import async_wait_recorder_queue
 from .store import async_save_import_state
 
 if TYPE_CHECKING:
@@ -334,13 +336,10 @@ async def _async_page_ledger(
     page_limit: int,
     max_pages: int,
 ) -> None:
-    """Walk the ledger feed, checkpointing progress, then import once.
+    """Import each ledger page before checkpointing its next offset.
 
-    Events are accumulated across pages before ``async_import_ledger_events`` so
-    same-hour payments that land on different pages combine instead of
-    overwriting each other. After ``billing_history_complete``, only the newest
-    page is re-read (old bill/payment corrections are not re-fetched — ledger
-    rows are treated as immutable; reset the import Store to re-page history).
+    Recorder replaces hourly totals, so checkpoint only between hours in the
+    descending feed. A completed history only needs the newest page refreshed.
     """
     store = coordinator.import_store
     entry = coordinator.entry
@@ -350,14 +349,15 @@ async def _async_page_ledger(
     already_complete = store.billing_history_complete
     offset = 0 if already_complete else max(0, store.billing_history_offset)
     pages_walked = 0
-    collected: list[LedgerEvent] = []
+    pending: list[LedgerEvent] = []
+    request_size = page_limit + 1  # one lookahead row to find a safe hour boundary
 
     while pages_walked < max_pages:
         events, total = await client.get_payment_history_page(
             encrypted_account_number,
             encrypted_person_id,
             account_number=account_number,
-            limit=page_limit,
+            limit=request_size,
             offset=offset,
         )
         store.billing_history_total = total
@@ -366,15 +366,33 @@ async def _async_page_ledger(
             SYNC_PHASE_BILLING_HISTORY,
             f"Billing history {min(offset + page_limit, total)}/{total}",
         )
-        if events:
-            collected.extend(events)
-            for event in events:
+        raw_count = min(request_size, max(0, total - offset))
+        split = len(events)
+        # Include the entire hour of the last row on a page: recorder upserts
+        # the hourly sum. Only split a fully parsed response, since the API
+        # drops malformed rows and the server offset counts those rows too.
+        if len(events) == raw_count and (pending or len(events) > page_limit):
+            boundary_hour = _floor_hour((pending[-1] if pending else events[page_limit - 1]).date)
+            for i in range(0 if pending else page_limit, len(events)):
+                if _floor_hour(events[i].date) != boundary_hour:
+                    split = i
+                    break
+
+        pending.extend(events[:split])
+        offset += split if split < len(events) else raw_count
+        reached_end = not events or offset >= total
+        if not reached_end and split == len(events):
+            continue  # The next request can finish the boundary hour.
+
+        if pending:
+            await async_import_ledger_events(hass, account_key, account_id, pending)
+            # The importer queues writes; the next page reads the running totals.
+            await async_wait_recorder_queue(hass)
+            for event in pending:
                 index_bill_from_ledger_event(store, event)
+            pending = []
 
         pages_walked += 1
-        offset += page_limit
-        reached_end = (not events) or offset >= total
-
         if not already_complete:
             store.billing_history_offset = min(offset, total)
             store.billing_history_complete = reached_end
@@ -382,6 +400,3 @@ async def _async_page_ledger(
 
         if reached_end or already_complete:
             break
-
-    if collected:
-        await async_import_ledger_events(hass, account_key, account_id, collected)

@@ -17,7 +17,7 @@ from custom_components.pge_energy.billing_models import (
     ProgramsSnapshot,
     RateCompareSnapshot,
 )
-from custom_components.pge_energy.billing_sync import async_run_billing_sync
+from custom_components.pge_energy.billing_sync import _async_page_ledger, async_run_billing_sync
 from custom_components.pge_energy.const import CONF_INCLUDE_BILLING
 from custom_components.pge_energy.exceptions import PGEGraphQLError
 from custom_components.pge_energy.store import ImportStoreData
@@ -122,6 +122,7 @@ async def test_happy_path_persists_ids_and_checkpoints():
             "custom_components.pge_energy.billing_sync.async_import_ledger_events",
             new=AsyncMock(),
         ) as import_ledger,
+        patch("custom_components.pge_energy.billing_sync.async_wait_recorder_queue"),
         patch(
             "custom_components.pge_energy.billing_sync.async_import_programs_metrics",
             new=AsyncMock(),
@@ -512,3 +513,105 @@ async def test_soft_fail_after_account_fetch_persists_warm_snapshots():
     assert coord.billing_freshness.last_error == "programs boom"
     assert coord.import_store.account_snapshot is not None
     assert coord.import_store.account_snapshot["account_number"] == "0000000000"
+
+
+@pytest.mark.asyncio
+async def test_ledger_retry_resumes_after_imported_events():
+    coord = _coordinator()
+    events = [
+        LedgerEvent(LedgerEventType.PAYMENT, datetime(2026, 7, day, tzinfo=UTC), amount_paid=day)
+        for day in (5, 4, 3, 2, 1)
+    ]
+    fail_next = True
+
+    async def fetch(*args, offset, limit, **kwargs):
+        nonlocal fail_next
+        if offset == 2 and fail_next:
+            fail_next = False
+            raise PGEGraphQLError("page unavailable")
+        return events[offset : offset + limit], len(events)
+
+    client = MagicMock()
+    client.get_payment_history_page = AsyncMock(side_effect=fetch)
+    queued = []
+    imported = []
+    checkpoints = []
+    saved_store = None
+
+    async def drain(hass):
+        imported.extend(queued)
+        queued.clear()
+
+    async def save(hass, entry_id, store):
+        nonlocal saved_store
+        saved_store = store.to_dict()
+        checkpoints.append((store.billing_history_offset, list(imported)))
+
+    async def walk():
+        await _async_page_ledger(
+            MagicMock(),
+            coord,
+            client,
+            account_number=coord.account_id,
+            encrypted_account_number="enc-a",
+            encrypted_person_id="enc-p",
+            page_limit=2,
+            max_pages=10,
+        )
+
+    with (
+        patch(
+            "custom_components.pge_energy.billing_sync.async_import_ledger_events",
+            side_effect=lambda hass, key, account, page: queued.extend(page),
+        ),
+        patch("custom_components.pge_energy.billing_sync.async_wait_recorder_queue", side_effect=drain),
+        patch("custom_components.pge_energy.billing_sync.async_save_import_state", side_effect=save),
+    ):
+        with pytest.raises(PGEGraphQLError, match="page unavailable"):
+            await walk()
+        assert checkpoints == [(2, events[:2])]
+        coord = _coordinator()
+        coord.import_store = ImportStoreData.from_dict(saved_store)
+        assert not coord.import_store.billing_history_complete
+        await walk()
+
+    assert client.get_payment_history_page.await_args_list[2].kwargs["offset"] == 2
+    assert imported == events
+    assert checkpoints[-1] == (len(events), events)
+    assert coord.import_store.billing_history_complete
+
+
+@pytest.mark.asyncio
+async def test_ledger_keeps_same_hour_payments_in_one_import():
+    coord = _coordinator()
+    events = [
+        LedgerEvent(LedgerEventType.PAYMENT, datetime(2026, 7, day, tzinfo=UTC), amount_paid=amount)
+        for amount, day in enumerate((5, 4, 4, 4, 4, 3, 2), start=1)
+    ]
+
+    async def fetch(*args, offset, limit, **kwargs):
+        return events[offset : offset + limit], len(events)
+
+    client = MagicMock()
+    client.get_payment_history_page = AsyncMock(side_effect=fetch)
+    with (
+        patch("custom_components.pge_energy.billing_sync.async_import_ledger_events") as import_page,
+        patch("custom_components.pge_energy.billing_sync.async_wait_recorder_queue"),
+        patch("custom_components.pge_energy.billing_sync.async_save_import_state"),
+    ):
+        for _ in range(len(events)):
+            await _async_page_ledger(
+                MagicMock(),
+                coord,
+                client,
+                account_number=coord.account_id,
+                encrypted_account_number="enc-a",
+                encrypted_person_id="enc-p",
+                page_limit=2,
+                max_pages=1,
+            )
+            if coord.import_store.billing_history_complete:
+                break
+    pages = [call.args[3] for call in import_page.await_args_list]
+    assert [event for page in pages for event in page] == events
+    assert any(all(event in page for event in events[1:5]) for page in pages)
