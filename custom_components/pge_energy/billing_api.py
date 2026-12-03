@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -39,6 +38,16 @@ from .exceptions import (
     PGEGraphQLError,
     PGERateLimitError,
     PGESchemaError,
+)
+from .graphql_errors import (
+    _classify_graphql_errors,
+    _sanitize_error_text,
+)
+from .graphql_errors import (
+    _graphql_authentication_reason as _graphql_authentication_reason,
+)
+from .graphql_errors import (
+    _graphql_authorization_reason as _graphql_authorization_reason,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -303,13 +312,6 @@ def _parse_retry_after(value: str | None, *, default: float = 60.0, cap: float =
     return min(cap, max(0.0, delay))
 
 
-def _sanitize_error_text(text: str, *, limit: int = 200) -> str:
-    """Strip likely account/person identifiers before logging."""
-    cleaned = re.sub(r"\b\d{8,12}\b", "[id]", text)
-    cleaned = re.sub(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[jwt]", cleaned)
-    return cleaned[:limit]
-
-
 def _safe_float(value: Any) -> float | None:
     """Coerce a GraphQL scalar (number or currency-ish string) to float."""
     if value is None:
@@ -436,16 +438,6 @@ def _select_account(
         f"encrypted={'set' if encrypted_account_number else 'missing'}, "
         f"returned={len(rows)})"
     )
-
-
-def _classify_graphql_errors(errors: list[dict[str, Any]]) -> None:
-    messages = " | ".join(str(e.get("message", e)) for e in errors)
-    joined = messages.lower()
-    if any(x in joined for x in ("unauthoriz", "unauthenticated", "token", "auth")):
-        raise PGEAuthenticationError(f"GraphQL auth error: {messages}")
-    if any(x in joined for x in ("forbidden", "not allowed", "access denied")):
-        raise PGEAuthorizationError(f"GraphQL authorization error: {messages}")
-    raise PGEGraphQLError(f"GraphQL errors: {messages}", errors)
 
 
 class PGEBillingApiClient:

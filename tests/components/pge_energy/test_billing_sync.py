@@ -615,3 +615,37 @@ async def test_ledger_keeps_same_hour_payments_in_one_import():
     pages = [call.args[3] for call in import_page.await_args_list]
     assert [event for page in pages for event in page] == events
     assert any(all(event in page for event in events[1:5]) for page in pages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("Unauthorized", "GraphQL rejected the session as unauthenticated"),
+        ("Access denied", "GraphQL rejected the request as access denied"),
+        ("Invalid input", "GraphQL request failed (code BAD_USER_INPUT, field getAccountDetailList)"),
+    ],
+)
+async def test_billing_graphql_soft_failure_keeps_server_details_private(caplog, reason, expected):
+    coord = _coordinator()
+    private_values = ("user@example.com", "0000000000", "eyJmock.payload.signature")
+    error = {
+        "message": " ".join((reason, *private_values)),
+        "extensions": {"code": "BAD_USER_INPUT"},
+        "path": ["getAccountDetailList"],
+    }
+    session = MagicMock()
+    response = session.post.return_value.__aenter__.return_value
+    response.status = 200
+    response.json = AsyncMock(return_value={"errors": [error]})
+    with (
+        patch("custom_components.pge_energy.billing_sync.aiohttp_client.async_get_clientsession", return_value=session),
+        patch("custom_components.pge_energy.billing_sync.async_save_import_state") as save,
+    ):
+        await async_run_billing_sync(MagicMock(), coord)
+
+    assert save.await_args.args[2].billing_last_error == expected
+    assert coord.billing_freshness.last_error == expected
+    assert expected in caplog.text
+    for value in private_values:
+        assert value not in caplog.text
