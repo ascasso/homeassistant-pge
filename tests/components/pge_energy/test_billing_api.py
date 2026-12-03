@@ -172,6 +172,39 @@ class TestPaymentHistoryParse:
         assert events[0].amount_due == 300.13
 
     @pytest.mark.asyncio
+    async def test_fetch_page_counts_every_raw_row(self):
+        """``row_count`` includes rows the parser drops, so offsets follow the server (fork issue 70)."""
+        client = _client()
+        rows = [
+            {"date": "2026-07-13T07:00:00.000Z", "type": "Bill", "amountDue": 300.13},
+            {"date": None, "type": "Payment", "amountPaid": 5},
+            "not a row",
+            {"date": "2026-07-01T07:00:00.000Z", "type": "Payment", "amountPaid": 293.01},
+        ]
+        payload = {
+            "getAccountDetailList": {
+                "accounts": [
+                    {
+                        "accountNumber": "0000000000",
+                        "encryptedAccountNumber": "enc-right",
+                        "paymentHistory": {"totalDetailsRecords": 40, "paymentHistoryDetails": rows},
+                    }
+                ]
+            }
+        }
+        client._post_graphql = AsyncMock(return_value=payload)
+        page = await client.fetch_payment_history_page(
+            "enc-right",
+            account_number="0000000000",
+            limit=15,
+            offset=0,
+        )
+        assert page.total == 40
+        assert page.row_count == 4
+        assert [event.amount_due for event in page.events] == [300.13, None]
+        assert [event.amount_paid for event in page.events] == [None, 293.01]
+
+    @pytest.mark.asyncio
     async def test_account_detail_raises_when_unmatched(self):
         client = _client()
         client._post_graphql = AsyncMock(return_value=_load("get_account_detail_list.json"))
