@@ -139,10 +139,8 @@ describe("createBillPdfOpener", () => {
 
 describe("panel bill PDF button", () => {
   const header = PANEL.slice(PANEL.indexOf("_renderBillPdfHeader() {"), PANEL.indexOf("_billPdfOpenerInstance() {"));
-  const openBody = PANEL.slice(
-    PANEL.indexOf("async _openBillPdf(button) {"),
-    PANEL.indexOf("_billPdfStatusLabel(status) {"),
-  );
+  const openStart = PANEL.indexOf("async _openBillPdf(button) {");
+  const openBody = PANEL.slice(openStart, PANEL.indexOf("\n  }\n", openStart));
 
   it("renders a button, not a link to the stored path", () => {
     assert.match(header, /<button type="button" class="button" data-bill-pdf-open>View bill PDF<\/button>/);

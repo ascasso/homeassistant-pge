@@ -4,13 +4,6 @@
     {
       "file": "pge-panel.js",
       "code": "TS2339",
-      "name": "_billAnatomyMode",
-      "count": 2,
-      "note": "Not in issue 53, and harmless: chart-gallery.js sets panel._billAnatomyMode from outside the class, so the class never declares it and it reads as undefined (the dollars view) until the first click. Declare it in the constructor to clear this entry."
-    },
-    {
-      "file": "pge-panel.js",
-      "code": "TS2339",
       "name": "_resumeChartDialog",
       "note": "Issue 53: pge-panel.js calls a method that does not exist, so the optional call never happens and an expanded chart is not restored after a refresh. Fix: call resumeChartDialog(this)."
     },

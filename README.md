@@ -333,7 +333,7 @@ The integration registers `/pge` and (for admin users, by default) a sidebar ite
 - **Sync status** — collapsible import progress and PGE publication gaps, placed immediately above Diagnostics.
 - **Usage** — combined multi-series chart. For generating accounts, **grid flow** bars go above zero for import and below zero for export (Opower/HA Energy style); the money line is **import cost**, or **net interval amount** (`cost − compensation`) when export credits are present in the range — an interval estimate, not PGE's statement credit bank. Ranges end at Pacific midnight of the current day. Fast-select: **24h / 3 days / 7 days / Month / This cycle / Last cycle**, with **More…** for `6h`/`12h`/`3mo`/`6mo`/`12mo`/YTD. **Range accounting** uses the same signed projection.
 - **Analytics** — weather vs usage (daily kWh vs outdoor °F) and cost intelligence (monthly average rate, billed vs payments).
-- **Billing** — balance, statements, lifetime totals, and programs; when bill PDFs are enabled, **View bill PDF** + **Statement details (PDF)**.
+- **Billing** — balance, statements, lifetime totals, and programs; when bill PDFs are enabled and a file is stored, **View bill PDF** with the statement date.
 - **Time of Day** — current E-TOU period/rate KPIs with a next-transition countdown, an enrollment badge, and the week schedule grid (Sun–Sat × 24h Pacific) highlighting the current hour. Usage is bucketed by period (energy, imported cost, TOD-priced, share, avg billed ¢/kWh). The local comparison **hero** is TOD-priced kWh vs **billed imported energy** for a window chosen **in the Time of Day section** (24h / 3 days / 7 days / Month / This cycle / Last cycle / More… / custom; default Last cycle; independent of the Usage chart range). A collapsed **How this was calculated** table also shows the offline/portal **rate-card** TOD vs Basic model (kWh × published/default ¢ — not billed). Official PGE `getRateCompare` savings stay a separate card when the portal returns them. Holiday/off-peak days for the current year are listed in a collapsed note.
 - Configure → **Panel** customizes the sidebar link (show/hide, title, icon), the admin gate, and the default landing section (including **Time of Day**). Hiding the link does **not** unregister `/pge` — it stays reachable by URL.
 
@@ -591,29 +591,6 @@ Ledger dollars in Billing is the billed-versus-paid chart. Cost intelligence kee
 - Represents: Account balance and amount due. These are mean series, not cumulative sums.
 - Data: `account_balance` and `amount_due` means.
 - Window: Last 5 published years of the mean series. Hidden with fewer than two finite points.
-
-#### Stacked bill anatomy
-
-- Where: Billing Bill PDF details, `#chart-bill-anatomy`.
-- Represents: Each statement stacked as basic, energy use, delivery, taxes, and other. Other is new charges minus those four families. Delivery charges are not stacked on top of their parts.
-- Data: `billAnatomyRows` on `bill_pdf_statistic_ids`.
-- Window: PDF statement rows. The whole Bill PDF block is omitted when every PDF series is empty.
-
-#### Latest statement treemap
-
-- Where: Billing Bill PDF details, `#chart-treemap`.
-- Represents: The latest statement's five families.
-- Data: `treemapSlices` on the latest PDF row.
-- Window: The latest PDF statement. Hidden when the PDF block is omitted or fewer than two slices remain.
-
-#### Statement waterfall
-
-- Where: Billing Bill PDF details, `#chart-waterfall`.
-- Represents: Previous amount due, payment received, new charges, and amount due.
-- Data: `waterfallSteps` on `previous_amount_due`, `payment_received`, `balance_forward`, and `amount_due`.
-- Window: The latest PDF statement. Hidden when the PDF block is omitted.
-
-Stacked bill anatomy has a dollars or percent toggle. Percent mode is the former line-item mix.
 
 #### Why this bill changed
 
