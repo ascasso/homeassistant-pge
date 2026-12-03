@@ -9,6 +9,13 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels that pull request's run still going.
+# Push runs are never cancelled: the release workflow waits for the push run
+# of CI and Prek on stable.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -17,7 +24,21 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
-      - run: pip install -r requirements_test.txt
+      # uv installs in parallel and keeps its cache between runs, keyed on
+      # requirements_test.txt. prune-cache stays off (the default in this
+      # release): a pruned cache drops the downloaded wheels it exists for.
+      # Same commands as the local setup in AGENTS.md.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: requirements_test.txt
+          prune-cache: false
+      - name: Install test requirements
+        env:
+          UV_LINK_MODE: copy
+        run: |
+          uv venv .venv --python 3.14
+          uv pip install --python .venv/bin/python -r requirements_test.txt
       - name: Full test suite
         run: bash scripts/run_tests.sh
 

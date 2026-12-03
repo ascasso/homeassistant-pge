@@ -9,8 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from custom_components.pge_energy.const import (
-    MONTHLY_LUMP_MIN_COST,
-    MONTHLY_LUMP_MIN_KWH,
+    COARSE_TIER_MONTHLY,
     STATISTICS_ACK_WRITE_ATTEMPTS,
 )
 from custom_components.pge_energy.models import UsageInterval, UsageResolution
@@ -140,13 +139,16 @@ async def test_ack_retries_the_write():
 
 
 def test_scrub_zero_starts_stay_in_expected_states_path():
-    """Scrub injects overlay[start]=0.0; that value must remain in expected_states."""
+    """A retired MONTHLY total is an explicit 0.0 in the overlay, so the ack checks it."""
     month_start = datetime(2025, 9, 1, 7, tzinfo=UTC)
     hour = datetime(2025, 9, 1, 8, tzinfo=UTC)
-    existing = {month_start: {"state": 648.0}, hour: {"state": 0.28}}
+    existing = {month_start: {"state": 648.0}, hour: {"state": 0.0}}
     overlay = {hour: 0.31}
-    adjusted = _reconcile_coarse_fine_rows(existing, overlay, lump_min=MONTHLY_LUMP_MIN_KWH)
-    assert adjusted == 1
+    outcome = _reconcile_coarse_fine_rows(
+        existing, overlay, coarse_starts={}, record={"2025-09-01": COARSE_TIER_MONTHLY}
+    )
+    assert outcome.adjusted == 1
+    assert outcome.retired == ("2025-09-01",)
     assert overlay[month_start] == 0.0
     # Simulate expected_states construction used by import/repair paths.
     expected = {start: float(state) for start, state in overlay.items()}
@@ -156,10 +158,12 @@ def test_scrub_zero_starts_stay_in_expected_states_path():
 def test_scrub_zero_cost_lump_also_in_overlay():
     month_start = datetime(2025, 9, 1, 7, tzinfo=UTC)
     hour = datetime(2025, 9, 1, 8, tzinfo=UTC)
-    existing = {month_start: {"state": 120.0}, hour: {"state": 0.04}}
+    existing = {month_start: {"state": 120.0}}
     overlay = {hour: 0.05}
-    adjusted = _reconcile_coarse_fine_rows(existing, overlay, lump_min=MONTHLY_LUMP_MIN_COST)
-    assert adjusted == 1
+    outcome = _reconcile_coarse_fine_rows(
+        existing, overlay, coarse_starts={}, record={"2025-09-01": COARSE_TIER_MONTHLY}
+    )
+    assert outcome.adjusted == 1
     assert overlay[month_start] == 0.0
 
 

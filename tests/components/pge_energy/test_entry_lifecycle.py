@@ -401,7 +401,7 @@ async def test_reload_refresh_post_setup_admits_once(monkeypatch, caplog):
         coord.async_start_tod = AsyncMock()
         coord.async_start_ptr = AsyncMock()
         coord.async_repair_dirty_if_needed = AsyncMock()
-        coord.async_repair_coarse_fine_if_needed = AsyncMock()
+        coord.async_migrate_coarse_provenance_if_needed = AsyncMock()
         coord.async_refresh_lifetime_totals = AsyncMock()
         hass.data[DOMAIN][entry_id] = coord
         return coord

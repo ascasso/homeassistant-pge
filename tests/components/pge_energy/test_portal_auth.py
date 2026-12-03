@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,6 +12,7 @@ from custom_components.pge_energy.exceptions import (
     PGECaptchaUnsupportedError,
     PGEConnectionError,
     PGEMfaUnsupportedError,
+    PGEPasswordRejectedError,
     PGERateLimitError,
 )
 from custom_components.pge_energy.portal_auth import (
@@ -28,7 +30,10 @@ from custom_components.pge_energy.portal_auth import (
 class TestClassifyCognitoError:
     def test_too_many_requests(self):
         with pytest.raises(PGERateLimitError) as excinfo:
-            _classify_cognito_error({"__type": "TooManyRequestsException", "message": "Too many requests"})
+            _classify_cognito_error(
+                {"__type": "TooManyRequestsException", "message": "Too many requests"},
+                auth_flow="USER_PASSWORD_AUTH",
+            )
         assert excinfo.value.retry_after == 60.0
 
     def test_password_attempts_exceeded_before_not_authorized(self):
@@ -37,7 +42,8 @@ class TestClassifyCognitoError:
                 {
                     "__type": "NotAuthorizedException",
                     "message": "Password attempts exceeded",
-                }
+                },
+                auth_flow="USER_PASSWORD_AUTH",
             )
         assert excinfo.value.retry_after == 900.0
 
@@ -47,7 +53,8 @@ class TestClassifyCognitoError:
                 {
                     "__type": "NotAuthorizedException",
                     "message": "Incorrect username or password.",
-                }
+                },
+                auth_flow="USER_PASSWORD_AUTH",
             )
 
 
@@ -549,6 +556,290 @@ class TestLoginOrRefresh:
             )
         assert session.post.call_count == 1
         assert mock_sleep.call_count == 0
+
+
+_CLIENT_SESSION = "custom_components.pge_energy.portal_auth.aiohttp.ClientSession"
+_COGNITO_OK = (
+    200,
+    {
+        "AuthenticationResult": {
+            "IdToken": "id.jwt.token",
+            "AccessToken": "access.jwt.token",
+            "ExpiresIn": 3600,
+            "TokenType": "Bearer",
+        }
+    },
+)
+_APIGEE_OK = (200, {"access_token": "apigee-from-refresh", "expires_at": 1893456000})
+_DISCOVERY_OK = (
+    200,
+    {
+        "data": {
+            "getAccountInfo": {
+                "encryptedPersonId": "enc-person",
+                "groups": [{"defaultAccount": {"accountNumber": "111", "encryptedPersonId": "enc-person"}}],
+            }
+        }
+    },
+)
+_INCORRECT_PASSWORD = (400, {"__type": "NotAuthorizedException", "message": "Incorrect username or password."})
+
+# Cognito answers that mean the stored password itself will not work again.
+_DEFINITE_REJECTS = {
+    "incorrect-password": _INCORRECT_PASSWORD,
+    "user-not-found": (400, {"__type": "UserNotFoundException", "message": "User does not exist."}),
+    "reset-required": (
+        400,
+        {"__type": "PasswordResetRequiredException", "message": "Password reset required for the user"},
+    ),
+    "new-password-required": (200, {"ChallengeName": "NEW_PASSWORD_REQUIRED", "Session": "sess"}),
+}
+
+# Cognito answers that are not proof the password is wrong, with the error each must raise.
+_NOT_A_REJECT = {
+    "mfa": ((200, {"ChallengeName": "SMS_MFA", "Session": "sess"}), PGEMfaUnsupportedError),
+    "captcha": (
+        (400, {"__type": "CaptchaRequiredException", "message": "Captcha required"}),
+        PGECaptchaUnsupportedError,
+    ),
+    "throttle": ((400, {"__type": "TooManyRequestsException", "message": "Rate exceeded"}), PGERateLimitError),
+    "attempts-exceeded": (
+        (400, {"__type": "NotAuthorizedException", "message": "Password attempts exceeded"}),
+        PGERateLimitError,
+    ),
+    "locked": (
+        (
+            400,
+            {
+                "__type": "UserLambdaValidationException",
+                "message": "PreAuthentication failed with error Account locked.",
+            },
+        ),
+        PGEAuthenticationError,
+    ),
+    "disabled": ((400, {"__type": "NotAuthorizedException", "message": "User is disabled."}), PGEAuthenticationError),
+    "risk-block": (
+        (400, {"__type": "NotAuthorizedException", "message": "Unable to login because of security reasons."}),
+        PGEAuthenticationError,
+    ),
+    "server-error": ((500, {"__type": "InternalErrorException", "message": "boom"}), PGEAuthenticationError),
+}
+
+
+# The subset that must propagate without a second Cognito call.
+_NO_FALLBACK = {k: _NOT_A_REJECT[k] for k in ("mfa", "captcha", "throttle", "attempts-exceeded")}
+
+# Cognito refusals of the password step that are not a definite reject, with the
+# integration-written cause each must carry. The refresh credential may still work.
+_REFUSALS = {
+    "locked": (_NOT_A_REJECT["locked"][0], "PGE account appears locked"),
+    "disabled": (_NOT_A_REJECT["disabled"][0], "PGE account appears disabled"),
+    "risk-block": (_NOT_A_REJECT["risk-block"][0], "PGE login not authorized"),
+    "server-error": (_NOT_A_REJECT["server-error"][0], "PGE Cognito login failed (HTTP 500)"),
+    "unclassified": ((400, {"oddField": "srv-text-sentinel"}), "PGE Cognito login failed (HTTP 400)"),
+}
+_INVALID_REFRESH = (400, {"__type": "NotAuthorizedException", "message": "Invalid Refresh Token"})
+
+
+def _auth_flows(session) -> list[str]:
+    return [
+        call.kwargs["json"]["AuthFlow"]
+        for call in session.post.call_args_list
+        if "AuthFlow" in (call.kwargs.get("json") or {})
+    ]
+
+
+class TestDefinitePasswordReject:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("response", list(_DEFINITE_REJECTS.values()), ids=list(_DEFINITE_REJECTS))
+    async def test_password_flow_definite_reject_is_typed(self, response):
+        session = _mock_session_post([response])
+        with pytest.raises(PGEPasswordRejectedError):
+            await _cognito_initiate_auth(
+                session,
+                auth_flow="USER_PASSWORD_AUTH",
+                auth_parameters={"USERNAME": "user@example.com", "PASSWORD": "secret"},
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("response", "expected"), list(_NOT_A_REJECT.values()), ids=list(_NOT_A_REJECT))
+    async def test_password_flow_other_failures_are_not_a_reject(self, response, expected):
+        session = _mock_session_post([response])
+        with pytest.raises(expected) as caught:
+            await _cognito_initiate_auth(
+                session,
+                auth_flow="USER_PASSWORD_AUTH",
+                auth_parameters={"USERNAME": "user@example.com", "PASSWORD": "secret"},
+            )
+        assert not isinstance(caught.value, PGEPasswordRejectedError)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "response",
+        [
+            (400, {"__type": "NotAuthorizedException", "message": "Invalid Refresh Token"}),
+            (400, {"__type": "NotAuthorizedException", "message": "Incorrect username or password."}),
+            _DEFINITE_REJECTS["reset-required"],
+        ],
+        ids=["invalid-refresh-token", "not-authorized", "reset-required"],
+    )
+    async def test_refresh_flow_never_reports_a_password_reject(self, response):
+        session = _mock_session_post([response])
+        with pytest.raises(PGEAuthenticationError) as caught:
+            await _cognito_initiate_auth(
+                session,
+                auth_flow="REFRESH_TOKEN_AUTH",
+                auth_parameters={"REFRESH_TOKEN": "prior-refresh"},
+            )
+        assert not isinstance(caught.value, PGEPasswordRejectedError)
+
+    @pytest.mark.asyncio
+    async def test_reject_falls_back_once_and_says_so(self):
+        session = _mock_session_post([_INCORRECT_PASSWORD, _COGNITO_OK, _APIGEE_OK, _DISCOVERY_OK])
+        with patch(_CLIENT_SESSION, return_value=session):
+            result = await async_login_or_refresh(
+                email="user@example.com",
+                password="secret",
+                refresh_credential="prior-refresh",
+            )
+        assert result.password_rejected is True
+        assert result.access_token == "apigee-from-refresh"
+        assert _auth_flows(session) == ["USER_PASSWORD_AUTH", "REFRESH_TOKEN_AUTH"]
+        refresh_body = session.post.call_args_list[1].kwargs["json"]
+        assert refresh_body["AuthParameters"] == {"REFRESH_TOKEN": "prior-refresh"}
+
+    @pytest.mark.asyncio
+    async def test_reject_without_refresh_credential_raises(self):
+        session = _mock_session_post([_INCORRECT_PASSWORD])
+        with patch(_CLIENT_SESSION, return_value=session), pytest.raises(PGEPasswordRejectedError):
+            await async_login_or_refresh(email="user@example.com", password="secret", refresh_credential=None)
+        assert session.post.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_reject_then_failed_refresh_stays_a_reject(self):
+        """Both failed: the caller must still learn the password was refused."""
+        session = _mock_session_post(
+            [_INCORRECT_PASSWORD, (400, {"__type": "NotAuthorizedException", "message": "Invalid Refresh Token"})]
+        )
+        with patch(_CLIENT_SESSION, return_value=session), pytest.raises(PGEPasswordRejectedError) as caught:
+            await async_login_or_refresh(
+                email="user@example.com",
+                password="secret",
+                refresh_credential="prior-refresh",
+            )
+        assert "refresh credential" in str(caught.value)
+        assert _auth_flows(session) == ["USER_PASSWORD_AUTH", "REFRESH_TOKEN_AUTH"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("response", "expected"), list(_NO_FALLBACK.values()), ids=list(_NO_FALLBACK))
+    async def test_challenge_and_rate_limit_do_not_fall_back(self, response, expected):
+        session = _mock_session_post([response])
+        with (
+            patch(_CLIENT_SESSION, return_value=session),
+            patch("custom_components.pge_energy.portal_auth.asyncio.sleep", new_callable=AsyncMock),
+            pytest.raises(expected),
+        ):
+            await async_login_or_refresh(
+                email="user@example.com",
+                password="secret",
+                refresh_credential="must-not-be-used",
+            )
+        assert _auth_flows(session) == ["USER_PASSWORD_AUTH"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("response", "cause"), list(_REFUSALS.values()), ids=list(_REFUSALS))
+    async def test_refusal_falls_back_to_refresh_without_flag(self, response, cause, caplog):
+        caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy.portal_auth")
+        session = _mock_session_post([response, _COGNITO_OK, _APIGEE_OK, _DISCOVERY_OK])
+        with patch(_CLIENT_SESSION, return_value=session):
+            result = await async_login_or_refresh(
+                email="user@example.com",
+                password="secret",
+                refresh_credential="prior-refresh",
+            )
+        assert result.access_token == "apigee-from-refresh"
+        assert result.password_rejected is False
+        assert _auth_flows(session) == ["USER_PASSWORD_AUTH", "REFRESH_TOKEN_AUTH"]
+        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        assert warnings == [f"PGE refused the password login ({cause}); using the refresh credential"]
+        # Cognito's own text never reaches the log.
+        server_text = str(response[1].get("message") or response[1].get("oddField"))
+        assert server_text not in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("response", "cause"), list(_REFUSALS.values()), ids=list(_REFUSALS))
+    async def test_refusal_without_refresh_credential_propagates_unchanged(self, response, cause):
+        session = _mock_session_post([response])
+        with patch(_CLIENT_SESSION, return_value=session), pytest.raises(PGEAuthenticationError) as caught:
+            await async_login_or_refresh(email="user@example.com", password="secret", refresh_credential=None)
+        assert type(caught.value) is PGEAuthenticationError
+        assert str(caught.value) == cause
+        assert _auth_flows(session) == ["USER_PASSWORD_AUTH"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("response", "cause"), list(_REFUSALS.values()), ids=list(_REFUSALS))
+    async def test_refusal_then_failed_refresh_keeps_both_causes(self, response, cause):
+        session = _mock_session_post([response, _INVALID_REFRESH])
+        with patch(_CLIENT_SESSION, return_value=session), pytest.raises(PGEAuthenticationError) as caught:
+            await async_login_or_refresh(
+                email="user@example.com",
+                password="secret",
+                refresh_credential="prior-refresh",
+            )
+        assert type(caught.value) is PGEAuthenticationError
+        assert str(caught.value) == f"{cause}; the refresh credential failed too: PGE refresh credential rejected"
+        assert str(caught.value.__cause__) == "PGE refresh credential rejected"
+        assert _auth_flows(session) == ["USER_PASSWORD_AUTH", "REFRESH_TOKEN_AUTH"]
+
+    @pytest.mark.asyncio
+    async def test_refusal_then_rate_limited_refresh_stays_a_rate_limit(self):
+        session = _mock_session_post(
+            [_REFUSALS["locked"][0], (400, {"__type": "TooManyRequestsException", "message": "Rate exceeded"})]
+        )
+        with patch(_CLIENT_SESSION, return_value=session), pytest.raises(PGERateLimitError):
+            await async_login_or_refresh(
+                email="user@example.com",
+                password="secret",
+                refresh_credential="prior-refresh",
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "after_cognito",
+        [
+            [(500, {"error": "server_error"})],
+            [_APIGEE_OK, (500, {"errors": [{"message": "boom"}]})],
+            None,
+        ],
+        ids=["token-exchange", "account-discovery", "missing-id-token"],
+    )
+    async def test_failure_after_accepted_password_does_not_fall_back(self, after_cognito):
+        cognito_ok = (200, {"AuthenticationResult": {**_COGNITO_OK[1]["AuthenticationResult"], "RefreshToken": "new"}})
+        if after_cognito is None:
+            cognito_ok = (200, {"AuthenticationResult": {"RefreshToken": "new"}})
+            after_cognito = []
+        session = _mock_session_post([cognito_ok, *after_cognito])
+        with patch(_CLIENT_SESSION, return_value=session), pytest.raises(PGEAuthenticationError) as caught:
+            await async_login_or_refresh(
+                email="user@example.com",
+                password="secret",
+                refresh_credential="must-not-be-used",
+            )
+        assert not isinstance(caught.value, PGEPasswordRejectedError)
+        assert _auth_flows(session) == ["USER_PASSWORD_AUTH"]
+
+    @pytest.mark.asyncio
+    async def test_accepted_password_is_not_flagged(self):
+        cognito_ok = (200, {"AuthenticationResult": {**_COGNITO_OK[1]["AuthenticationResult"], "RefreshToken": "new"}})
+        session = _mock_session_post([cognito_ok, _APIGEE_OK, _DISCOVERY_OK])
+        with patch(_CLIENT_SESSION, return_value=session):
+            result = await async_login_or_refresh(
+                email="user@example.com",
+                password="secret",
+                refresh_credential="prior-refresh",
+            )
+        assert result.password_rejected is False
+        assert _auth_flows(session) == ["USER_PASSWORD_AUTH"]
 
 
 class TestAccountDiscoveryMerge:

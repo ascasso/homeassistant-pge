@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -34,6 +35,7 @@ from .exceptions import (
     PGECaptchaUnsupportedError,
     PGEConnectionError,
     PGEMfaUnsupportedError,
+    PGEPasswordRejectedError,
     PGERateLimitError,
 )
 
@@ -104,6 +106,9 @@ class PortalAuthResult:
     account_ids: list[str]
     expires_at: datetime | None
     refresh_credential: str | None
+    # True when the stored password was definitely rejected and this token came
+    # from the refresh credential instead. The caller must stop sending it.
+    password_rejected: bool = False
 
 
 def classify_challenge(payload: dict[str, Any]) -> None:
@@ -151,18 +156,30 @@ def _parse_expires_at(raw: Any) -> datetime | None:
         return None
 
 
-def _classify_cognito_error(payload: dict[str, Any]) -> None:
-    """Map observed Cognito error/challenge payloads to typed exceptions."""
+def _classify_cognito_error(payload: dict[str, Any], *, auth_flow: str) -> None:
+    """Map observed Cognito error/challenge payloads to typed exceptions.
+
+    ``auth_flow`` matters because Cognito reuses the same error types for both
+    flows. In the refresh flow ``NotAuthorizedException`` means the refresh
+    token is no longer valid, which says nothing about the stored password.
+    Only the password flow may raise ``PGEPasswordRejectedError``.
+    """
     classify_challenge(payload)
 
     err_type = str(payload.get("__type") or payload.get("code") or "")
     message = str(payload.get("message") or payload.get("Message") or "")
     combined = f"{err_type} {message}".lower()
+    password_flow = auth_flow == COGNITO_AUTH_FLOW
+    # The password error is used only when Cognito definitely refused the
+    # password. Every other failure stays a plain authentication error.
+    rejected = PGEPasswordRejectedError if password_flow else PGEAuthenticationError
 
     if "captcha" in combined or "recaptcha" in combined:
         raise PGECaptchaUnsupportedError("PGE login requires CAPTCHA/device challenge; unsupported")
     if "passwordresetrequired" in combined:
-        raise PGEAuthenticationError("PGE password reset required")
+        raise rejected("PGE password reset required")
+    # A pre-authentication hook that locks the account runs regardless of the
+    # password, so it is not proof that the password is wrong.
     if "userlambda" in combined and "lock" in combined:
         raise PGEAuthenticationError("PGE account appears locked")
     # Must run before NotAuthorizedException — lockout uses that __type with this message.
@@ -176,8 +193,18 @@ def _classify_cognito_error(payload: dict[str, Any]) -> None:
             "PGE identity provider rate-limited the login",
             retry_after=COGNITO_RATE_LIMIT_DEFAULT_SECONDS,
         )
-    if "notauthorized" in combined or "usernotfound" in combined:
-        raise PGEAuthenticationError("PGE login rejected (incorrect username or password)")
+    if "usernotfound" in combined:
+        raise rejected("PGE login rejected (incorrect username or password)")
+    if "notauthorized" in combined:
+        if not password_flow:
+            raise PGEAuthenticationError("PGE refresh credential rejected")
+        if "incorrect username or password" in combined:
+            raise PGEPasswordRejectedError("PGE login rejected (incorrect username or password)")
+        # NotAuthorizedException also covers a disabled user and a sign-in
+        # blocked by Cognito's risk checks. Neither proves the password wrong.
+        if "disabled" in combined:
+            raise PGEAuthenticationError("PGE account appears disabled")
+        raise PGEAuthenticationError("PGE login not authorized")
 
 
 async def _post_json(
@@ -236,9 +263,11 @@ async def _cognito_initiate_auth(
     if "AuthenticationResult" in payload:
         return payload["AuthenticationResult"]
     if status >= 400 or "__type" in payload or "ChallengeName" in payload:
-        _classify_cognito_error(payload)
+        _classify_cognito_error(payload, auth_flow=auth_flow)
         challenge = payload.get("ChallengeName")
         if challenge == "NEW_PASSWORD_REQUIRED":
+            if auth_flow == COGNITO_AUTH_FLOW:
+                raise PGEPasswordRejectedError("PGE login requires a new password (unsupported)")
             raise PGEAuthenticationError("PGE login requires a new password (unsupported)")
         raise PGEAuthenticationError(f"PGE Cognito login failed (HTTP {status})")
     raise PGEAuthenticationError("PGE Cognito login returned no AuthenticationResult")
@@ -491,18 +520,22 @@ async def _discover_accounts(
     return person_id, merged
 
 
-async def _login_with_password(
+async def _cognito_password_auth(
     session: aiohttp.ClientSession,
     *,
     email: str,
     password: str,
-    host_resolver: ApiHostResolver | None = None,
-) -> PortalAuthResult:
-    auth_result: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Cognito ``USER_PASSWORD_AUTH`` step only; returns ``AuthenticationResult``.
+
+    Kept apart from the token exchange so the caller can tell a refusal by
+    Cognito (the refresh credential may still work) from a failure after
+    Cognito accepted the password (a refresh would fail the same way).
+    """
     last_connection_error: Exception | None = None
     for attempt in range(1, _MAX_CONNECTION_RETRIES + 1):
         try:
-            auth_result = await _cognito_initiate_auth(
+            return await _cognito_initiate_auth(
                 session,
                 auth_flow=COGNITO_AUTH_FLOW,
                 auth_parameters={
@@ -510,13 +543,10 @@ async def _login_with_password(
                     "PASSWORD": password,
                 },
             )
-            break
-        except (PGEMfaUnsupportedError, PGECaptchaUnsupportedError, PGERateLimitError):
-            # Stop immediately — never retry challenges or Cognito throttle/lockout.
-            raise
-        except PGEAuthenticationError:
-            # Credential reject / lock / reset: do not burn further attempts.
-            _LOGGER.warning("PGE Cognito password login rejected on attempt %s", attempt)
+        except (PGEMfaUnsupportedError, PGECaptchaUnsupportedError, PGERateLimitError, PGEAuthenticationError):
+            # Never retry a challenge, a throttle or lockout, or a refusal:
+            # each extra attempt counts toward Cognito's password lockout.
+            # The caller logs a refusal once, so it is not logged here.
             raise
         except PGEConnectionError as exc:
             last_connection_error = exc
@@ -536,9 +566,16 @@ async def _login_with_password(
                 delay,
             )
             await asyncio.sleep(delay)
-    if auth_result is None:
-        raise last_connection_error or PGEAuthenticationError("PGE login failed")
+    raise last_connection_error or PGEAuthenticationError("PGE login failed")
 
+
+async def _complete_password_login(
+    session: aiohttp.ClientSession,
+    auth_result: dict[str, Any],
+    *,
+    host_resolver: ApiHostResolver | None = None,
+) -> PortalAuthResult:
+    """Turn an accepted password login into an Apigee bearer and account list."""
     id_token = auth_result.get("IdToken")
     refresh_token = auth_result.get("RefreshToken")
     if not isinstance(id_token, str) or not id_token:
@@ -590,40 +627,86 @@ async def async_login_or_refresh(
     password: str | None,
     refresh_credential: str | None,
     host_resolver: ApiHostResolver | None = None,
+    on_password_rejected: Callable[[], None] | None = None,
 ) -> PortalAuthResult:
     """Obtain a fresh Apigee bearer token.
 
     PGE bearer tokens are short-lived. Prefer email/password login whenever a
-    password is available (typical path for each sync). Fall back to Cognito
-    refresh only when password is missing or password login fails with a
-    recoverable auth error. MFA/CAPTCHA fail closed.
+    password is available (typical path for each sync). How a failed password
+    login is handled depends on where it failed:
+
+    - Cognito definitely rejected the password (``PGEPasswordRejectedError``):
+      use the refresh credential, and return ``password_rejected=True`` so the
+      caller stops sending that password.
+    - MFA/CAPTCHA (fail closed) and throttle or lockout (must not be amplified):
+      propagate without a second Cognito call.
+    - Any other refusal by the Cognito password step (a locked or disabled
+      account, an unclassified Cognito error): log one warning and use the
+      refresh credential, which such a refusal does not necessarily block. The
+      result keeps ``password_rejected=False``, so the password is tried again
+      at the next renewal.
+    - A failure after Cognito accepted the password (missing IdToken, token
+      exchange, account discovery): propagate, because a refresh would fail
+      the same way.
+
+    Without a refresh credential the password-step error propagates unchanged.
+    When the refresh credential fails too, the error keeps both causes.
+
+    ``on_password_rejected`` is called as soon as Cognito definitely rejects the
+    password, before the refresh credential is tried. The refresh can end in a
+    connection error, a throttle or a challenge, and each of those keeps its own
+    type and meaning; without the call the reject would be lost with it and the
+    caller would send the same password again at the next renewal.
     """
     if not email:
         raise PGEAuthenticationError("Email is required for PGE credential auth")
 
     timeout = aiohttp.ClientTimeout(total=45)
     async with aiohttp.ClientSession(timeout=timeout) as session:
+        password_rejected = False
+        refused: PGEAuthenticationError | None = None
         if password:
             try:
-                return await _login_with_password(
-                    session,
-                    email=email,
-                    password=password,
-                    host_resolver=host_resolver,
-                )
-            except (PGEMfaUnsupportedError, PGECaptchaUnsupportedError, PGERateLimitError):
-                # Never amplify Cognito throttle/lockout with a second InitiateAuth.
-                raise
-            except PGEAuthenticationError:
+                auth_result = await _cognito_password_auth(session, email=email, password=password)
+            except PGEPasswordRejectedError:
+                if on_password_rejected is not None:
+                    on_password_rejected()
                 if not refresh_credential:
                     raise
-                _LOGGER.info("PGE password login failed; falling back to refresh credential")
+                password_rejected = True
+                _LOGGER.info("PGE rejected the stored password; falling back to the refresh credential")
+            except (PGEMfaUnsupportedError, PGECaptchaUnsupportedError):
+                raise
+            except PGEAuthenticationError as exc:
+                if not refresh_credential:
+                    raise
+                refused = exc
+                # The message is integration-written, never Cognito's text.
+                _LOGGER.warning("PGE refused the password login (%s); using the refresh credential", exc)
+            else:
+                return await _complete_password_login(session, auth_result, host_resolver=host_resolver)
 
         if refresh_credential:
-            return await _refresh_with_cognito_token(
-                session,
-                refresh_credential=refresh_credential,
-                host_resolver=host_resolver,
-            )
+            try:
+                result = await _refresh_with_cognito_token(
+                    session,
+                    refresh_credential=refresh_credential,
+                    host_resolver=host_resolver,
+                )
+            except (PGEMfaUnsupportedError, PGECaptchaUnsupportedError):
+                raise
+            except PGEAuthenticationError as exc:
+                if password_rejected:
+                    # Keep the password reject visible to the caller, or it would
+                    # send the rejected password again at the next renewal.
+                    raise PGEPasswordRejectedError(
+                        f"PGE rejected the stored password, and the refresh credential failed too: {exc}"
+                    ) from exc
+                if refused is not None:
+                    raise PGEAuthenticationError(f"{refused}; the refresh credential failed too: {exc}") from exc
+                raise
+            if password_rejected:
+                return replace(result, password_rejected=True)
+            return result
 
         raise PGEAuthenticationError("Password or refresh credential required for PGE login")

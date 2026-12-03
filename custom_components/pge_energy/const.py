@@ -29,6 +29,10 @@ DEFAULT_INCLUDE_BILLING = True
 CONF_EMAIL = "email"
 CONF_PASSWORD = "password"
 CONF_REFRESH_CREDENTIAL = "refresh_credential"
+# True after PGE definitely rejected the stored password. Stored as an explicit
+# bool because entry-data merges cannot delete a key; saving new credentials
+# writes False.
+CONF_PASSWORD_REJECTED = "password_rejected"
 CONF_TOKEN_EXPIRES_AT = "token_expires_at"
 CONF_AUTH_MODE = "auth_mode"
 # Apigee bearer tokens are short-lived; renew this far before wall-clock expiry.
@@ -161,14 +165,18 @@ DEFAULT_HISTORY_FLOOR = date(2019, 1, 1)
 DEFAULT_HISTORY_FLOOR_ISO = DEFAULT_HISTORY_FLOOR.isoformat()
 # Live DAILY ranges under ~31 days hard-error; pad short windows to this length.
 MIN_DAILY_REQUEST_DAYS = 31
-# MONTHLY billing-period totals parked on month-start. Real residential days stay
-# well below these; use them to detect monthly/hourly collisions in `_consumption`.
+# Size thresholds for a MONTHLY billing-period total parked on the 1st. Imports
+# never use them to tell totals from hours (fork issue 45). They are used only by
+# the one-time migrations: the coarse-total record migration labels a 1st as
+# `monthly` (kWh and cost), and the signed-usage split migration treats a state
+# below the kWh value as fine-grained.
 MONTHLY_LUMP_MIN_KWH = 200.0
 MONTHLY_LUMP_MIN_COST = 50.0
-# DAILY backfill parks a whole local day on midnight. When hourly arrives for that
-# day, drop leftover coarse rows (typical peak hour is well under this).
-DAILY_LUMP_MIN_KWH = 12.0
-DAILY_LUMP_MIN_COST = 3.0
+# Values of the import Store record (`coarse_kwh_dates` / `coarse_cost_dates`)
+# for a local day whose midnight row holds a DAILY or MONTHLY total. A real
+# hourly value can be any size, so a parked total is never told apart by size.
+COARSE_TIER_DAILY = "daily"
+COARSE_TIER_MONTHLY = "monthly"
 # When a scheduled poll finds yesterday still incomplete, retry this often until
 # hourly validates complete (PGE often publishes after midnight).
 CATCHUP_RETRY_HOURS = 2
@@ -177,10 +185,30 @@ CATCHUP_RETRY_HOURS = 2
 # Live probe (2026-07-29): TooManyRequestsException under ~20-way parallel USER_PASSWORD_AUTH;
 # no Retry-After header. Password lockout message is NotAuthorizedException
 # "Password attempts exceeded" after 5 wrong passwords (AWS exponential lockout, max ~15m).
-COGNITO_RATE_LIMIT_UNTIL_KEY = "cognito_rate_limit_until"
 COGNITO_RATE_LIMIT_DEFAULT_SECONDS = 60.0
 COGNITO_RATE_LIMIT_LOCKOUT_SECONDS = 900.0
 COGNITO_RATE_LIMIT_MAX_SECONDS = 900.0
+# Login budget (fork issue 46). Shared per login email under its own hass.data
+# key, which entry unload never drops, so a reload keeps the budget and the
+# Cognito cooldown above.
+LOGIN_BUDGET_DATA_KEY = f"{DOMAIN}_login_budget"
+# A token this process obtained less than this long ago and then rejected is
+# not renewed again: a second login seconds after the first cannot fix a
+# rejection that the first one did not. A forced login at the start of a job
+# inside this window reuses that token too.
+TOKEN_FRESH_WINDOW_SECONDS = 60.0
+# Renewals forced by rejected tokens, in a row with no accepted request in
+# between, before forced renewals pause. Two lets one real mid-job expiry
+# and one more renewal through.
+TOKEN_RENEWAL_MAX_UNACCEPTED = 2
+# How long forced renewals pause once that limit is reached. Same length as
+# the Cognito password lockout. After the pause one more login is allowed.
+TOKEN_RENEWAL_COOLDOWN_SECONDS = 900.0
+# Lifetime assumed for a token whose expiry the token exchange did not return,
+# counted from when this process obtained it. Nothing documents the real
+# lifetime of the Apigee bearer, so this stays short. Without it an unknown
+# expiry counts as expired and every request would log in first.
+TOKEN_UNKNOWN_EXPIRY_LIFETIME_SECONDS = 300.0
 
 # Backfill hang recovery (progress watchdog + hard release + tier/save bounds).
 BACKFILL_STALL_TIMEOUT = timedelta(minutes=30)

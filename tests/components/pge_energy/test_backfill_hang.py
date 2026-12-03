@@ -731,10 +731,7 @@ async def test_batch_checkpoint_transaction_holds_import_lock(monkeypatch):
         entry=SimpleNamespace(options={}, data={}),
         async_refresh_lifetime_totals=AsyncMock(),
     )
-    interval = SimpleNamespace(
-        start=datetime(2024, 1, 1, tzinfo=UTC),
-        end=datetime(2024, 1, 2, tzinfo=UTC),
-    )
+    interval = _retry_interval(datetime(2024, 1, 1, tzinfo=UTC))
     events = []
 
     async def _rec_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
@@ -742,7 +739,7 @@ async def test_batch_checkpoint_transaction_holds_import_lock(monkeypatch):
 
     async def _rec_import(*args, **kwargs):  # noqa: ARG002, ARG001
         events.append(("import", coord.import_lock.locked()))
-        return SimpleNamespace(cost_failed_days=[])
+        return ImportBaselineResult(1)
 
     monkeypatch.setattr(backfill, "async_save_import_state", _rec_save)
     monkeypatch.setattr(backfill, "async_import_with_baseline", _rec_import)
@@ -823,10 +820,7 @@ async def test_batch_defers_when_store_discards_stale_critical_save(monkeypatch)
         account_id="aid",
         entry=SimpleNamespace(options={}, data={}),
     )
-    interval = SimpleNamespace(
-        start=datetime(2024, 1, 1, tzinfo=UTC),
-        end=datetime(2024, 1, 2, tzinfo=UTC),
-    )
+    interval = _retry_interval(datetime(2024, 1, 1, tzinfo=UTC))
     record_import = AsyncMock(return_value=SimpleNamespace(cost_failed_days=[]))
 
     async def _rec_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
@@ -852,10 +846,7 @@ async def test_batch_fatal_on_import_error_retains_marker(monkeypatch):
         entry=SimpleNamespace(options={}, data={}),
         async_repair_dirty_if_needed=AsyncMock(),
     )
-    interval = SimpleNamespace(
-        start=datetime(2024, 1, 1, tzinfo=UTC),
-        end=datetime(2024, 1, 2, tzinfo=UTC),
-    )
+    interval = _retry_interval(datetime(2024, 1, 1, tzinfo=UTC))
 
     async def _rec_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
         return None

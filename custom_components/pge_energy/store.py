@@ -16,6 +16,8 @@ from homeassistant.helpers.storage import Store
 
 from .bill_pdf_models import BillPdfIndexEntry
 from .const import (
+    COARSE_TIER_DAILY,
+    COARSE_TIER_MONTHLY,
     DOMAIN,
     IMPORT_STATE_SAVE_DEBOUNCE_SECONDS,
     IMPORT_STATE_SAVE_TIMEOUT,
@@ -100,6 +102,13 @@ class ImportStateStore(Store):
         return old_data
 
 
+def _load_coarse_dates(raw: Any) -> dict[str, str]:
+    """Keep only well-formed record entries; an unknown tier is not a total."""
+    if not isinstance(raw, dict):
+        return {}
+    return {str(day): str(tier) for day, tier in raw.items() if str(tier) in (COARSE_TIER_DAILY, COARSE_TIER_MONTHLY)}
+
+
 @dataclass
 class ImportStoreData:
     """Versioned per-entry import/backfill state."""
@@ -142,6 +151,16 @@ class ImportStoreData:
     # One-time split of signed fine-grained consumption/cost into
     # return/compensation series for net-metered accounts.
     signed_usage_split_migration_done: bool = False
+    # Pacific local dates (ISO) whose local-midnight row holds a DAILY or
+    # MONTHLY total ("daily" / "monthly"), one map per series because a DAILY
+    # row can carry kWh without an amount. Totals share the hourly series with
+    # real hourly values, and this record is how they are told apart. Written
+    # ahead of the import that parks a total, cleared when a complete hourly
+    # day replaces it. It describes the recorder rows, not import progress.
+    coarse_kwh_dates: dict[str, str] = field(default_factory=dict)
+    coarse_cost_dates: dict[str, str] = field(default_factory=dict)
+    # One-time build of the two maps above from the stored rows.
+    coarse_provenance_migration_done: bool = False
     # Bill PDF index and phase summaries (binary retention independent of normalized data).
     bill_pdf_index: dict[str, BillPdfIndexEntry] = field(default_factory=dict)
     bill_pdf_last_success: str | None = None
@@ -163,6 +182,9 @@ class ImportStoreData:
     newest_interval: str | None = None
     # Sticky API host and cooldown clocks. No tokens. Missing on older stores.
     api_host: dict[str, Any] | None = None
+    # End of a Cognito login cooldown (UTC ISO), so a restart inside it does
+    # not try another password login. Missing on older stores.
+    cognito_rate_limit_until: str | None = None
     # Peak Time Rebate manual schedule + detection state (additive, no schema bump).
     ptr_scheduled_event: dict[str, Any] | None = None
     ptr_seen_event_dates: list[str] = field(default_factory=list)
@@ -212,6 +234,9 @@ class ImportStoreData:
             billing_mirror_cleanup_done=bool(data.get("billing_mirror_cleanup_done", False)),
             bill_avg_temp_mirror_cleanup_done=bool(data.get("bill_avg_temp_mirror_cleanup_done", False)),
             signed_usage_split_migration_done=bool(data.get("signed_usage_split_migration_done", False)),
+            coarse_kwh_dates=_load_coarse_dates(data.get("coarse_kwh_dates")),
+            coarse_cost_dates=_load_coarse_dates(data.get("coarse_cost_dates")),
+            coarse_provenance_migration_done=bool(data.get("coarse_provenance_migration_done", False)),
             bill_pdf_index=_load_bill_pdf_index(data),
             bill_pdf_last_success=data.get("bill_pdf_last_success"),
             bill_pdf_last_error=data.get("bill_pdf_last_error"),
@@ -225,6 +250,9 @@ class ImportStoreData:
             last_successful_update=data.get("last_successful_update"),
             newest_interval=data.get("newest_interval"),
             api_host=_load_dict_snapshot(data, "api_host"),
+            cognito_rate_limit_until=(
+                data.get("cognito_rate_limit_until") if isinstance(data.get("cognito_rate_limit_until"), str) else None
+            ),
             ptr_scheduled_event=_load_dict_snapshot(data, "ptr_scheduled_event"),
             ptr_seen_event_dates=list(data.get("ptr_seen_event_dates") or []),
             ptr_detected_event=_load_dict_snapshot(data, "ptr_detected_event"),

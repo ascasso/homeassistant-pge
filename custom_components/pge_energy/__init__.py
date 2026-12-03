@@ -49,6 +49,7 @@ from .const import (
     CONF_ENCRYPTED_SA_ID,
     CONF_INCLUDE_COST,
     CONF_PASSWORD,
+    CONF_PASSWORD_REJECTED,
     CONF_REFRESH_CREDENTIAL,
     CONF_TOKEN_EXPIRES_AT,
     DEFAULT_AUTO_BACKFILL,
@@ -62,6 +63,7 @@ from .const import (
 from .coordinator import PGECoordinator, clear_refresh_admission
 from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
 from .device_lookup import async_device_for_entry
+from .exceptions import PGEAuthenticationError, PGERateLimitError
 from .options import (
     get_entry_option,
     history_incomplete,
@@ -261,6 +263,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
         encrypted_premise_id=entry.data.get(CONF_ENCRYPTED_PREMISE_ID),
         encrypted_sa_id=entry.data.get(CONF_ENCRYPTED_SA_ID),
         hass=hass,
+        password_rejected=entry.data.get(CONF_PASSWORD_REJECTED) is True,
     )
 
     # Persist immutable account_key on first run / migration.
@@ -298,6 +301,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
         # A parked import-state write is still draining on slow storage: retry
         # setup rather than hydrating stale checkpoint data mid-write.
         raise ConfigEntryNotReady("PGE import state write still draining on slow storage") from exc
+    # A restart inside a Cognito cooldown must not try another password login.
+    coordinator.restore_cognito_rate_limit()
 
     # Bill PDFs used to sit under www/ (served at /local/ without login). Move
     # this account's files to the private folder before anything can read
@@ -460,8 +465,8 @@ def _start_backfill_task(
 
 
 def _coordinator_for_entry(hass: HomeAssistant, entry_id: str) -> PGECoordinator | None:
-    # The domain dict also holds the tariff updater and the Cognito cooldown
-    # bucket, so only an account coordinator counts as a match.
+    # The domain dict also holds the tariff updater, so only an account
+    # coordinator counts as a match.
     coordinator = hass.data.get(DOMAIN, {}).get(entry_id)
     return coordinator if isinstance(coordinator, PGECoordinator) else None
 
@@ -547,7 +552,7 @@ def _async_setup_services(hass: HomeAssistant) -> None:
                 _LOGGER.error("Unknown entry_id for refresh: %s", entry_id)
             return
         for eid, coordinator in list(hass.data.get(DOMAIN, {}).items()):
-            # Skip the tariff updater and the cooldown bucket that share this dict.
+            # Skip the tariff updater, which shares this dict.
             if not isinstance(coordinator, PGECoordinator) or coordinator.sync_job_in_progress:
                 continue
             await async_start_manual_refresh(hass, eid)
@@ -864,7 +869,13 @@ async def _async_retry_failed_ranges(
     for iso in failed:
         day = date.fromisoformat(iso)
         try:
-            _, intervals = await async_fetch_hourly_day(coordinator, day)
+            try:
+                _, intervals = await async_fetch_hourly_day(coordinator, day)
+            except (PGEAuthenticationError, PGERateLimitError) as exc:
+                # Every later day would hit the same rejection and ask for
+                # another login. Stop; the days stay failed for the next retry.
+                _LOGGER.warning("Retry of failed days stopped at %s: %s", iso, exc)
+                return
             clipped = clip_hourly_to_local_day(day, intervals or [])
             ok_complete, reason = validate_hourly_day(day, clipped, clip_boundary=False)
             if is_invalid_closed_day(ok_complete, reason):
@@ -904,12 +915,16 @@ async def _async_retry_failed_ranges(
                             store.dirty_from = None
                             continue
                         try:
+                            # Retries import HOURLY rows only (no coarse total to
+                            # write ahead); the import reads and settles the
+                            # Store record of parked DAILY/MONTHLY totals.
                             import_result = await async_import_with_baseline(
                                 hass,
                                 coordinator.account_key,
                                 clipped,
                                 include_cost=include_cost,
                                 account_id=coordinator.account_id,
+                                coarse_record=store,
                             )
                         except Exception as exc:
                             # Marker stays retained (memory + disk): a partial
@@ -982,6 +997,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool
             tariff_coord = hass.data.get(DOMAIN, {}).get(tariff_key)
             if tariff_coord is not None:
                 hass.data[DOMAIN].pop(tariff_key, None)
+            # The login budget and Cognito cooldown live under their own key
+            # (LOGIN_BUDGET_DATA_KEY) and are kept, so a reload cannot reset them.
             hass.data.pop(DOMAIN, None)
             async_teardown_panel(hass)
             if hass.services.has_service(DOMAIN, "refresh"):
@@ -1027,6 +1044,14 @@ async def _async_post_setup_body(
         delay = coordinator.note_refresh_suppressed()
         _schedule_post_setup_resume(hass, entry.entry_id, delay)
         return
+    # Build the record of parked DAILY/MONTHLY totals before the first poll
+    # imports anything: without it the poll cannot tell a parked total from a
+    # real midnight hour and would let partial hours add on top of it. Runs
+    # once, reads the recorder only, and un-completes damaged days before the
+    # auto backfill below decides whether history is incomplete.
+    await coordinator.async_migrate_coarse_provenance_if_needed()
+    if coordinator.retired:
+        return
     coordinator._setup_refresh_claimed = True
     try:
         await coordinator.async_start_tod()
@@ -1043,7 +1068,6 @@ async def _async_post_setup_body(
         return
 
     await coordinator.async_repair_dirty_if_needed()
-    await coordinator.async_repair_coarse_fine_if_needed()
     await async_cleanup_orphaned_billing_entity_mirrors(
         hass,
         entry_id=entry.entry_id,

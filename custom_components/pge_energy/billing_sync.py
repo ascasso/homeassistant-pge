@@ -24,6 +24,7 @@ from .billing_models import (
     RateCompareSnapshot,
 )
 from .billing_statistics import (
+    _floor_hour,
     async_import_billing_snapshot,
     async_import_ledger_events,
     async_import_programs_metrics,
@@ -44,6 +45,7 @@ from .exceptions import (
     PGESchemaError,
 )
 from .options import get_entry_option
+from .statistics import async_wait_recorder_queue
 from .store import async_save_import_state
 
 if TYPE_CHECKING:
@@ -334,13 +336,30 @@ async def _async_page_ledger(
     page_limit: int,
     max_pages: int,
 ) -> None:
-    """Walk the ledger feed, checkpointing progress, then import once.
+    """Import ledger rows a whole UTC hour at a time, checkpointing after each import.
 
-    Events are accumulated across pages before ``async_import_ledger_events`` so
-    same-hour payments that land on different pages combine instead of
-    overwriting each other. After ``billing_history_complete``, only the newest
-    page is re-read (old bill/payment corrections are not re-fetched — ledger
-    rows are treated as immutable; reset the import Store to re-page history).
+    The feed is newest first and ``_async_import_sum_series`` replaces the
+    total of each hour it writes, so the events of one hour must reach the
+    recorder in one import. Requests ask for ``page_limit`` rows; the offset
+    then moves by the number of rows the server actually sent (``row_count``),
+    never by the requested or a computed count, because PGE's page cap is
+    unknown (fork issue 70).
+
+    Per response, ``batch`` is the pending rows plus this response's events:
+
+    - End of the feed: import the whole batch.
+    - Every row parsed: the rows of ``batch[-1]``'s hour may continue on the
+      next page. Import everything before them and move the offset to the
+      first of them, so they are fetched again with the rest of their hour.
+      If the whole batch is that one hour, keep it pending instead.
+    - A row did not parse: offsets no longer map to events, so keep the whole
+      batch pending and move past this response.
+
+    Every request counts toward ``max_pages``. Pending rows are never imported
+    or checkpointed past when the budget runs out; the saved offset still
+    points at the first of them. A response that is not the end of the feed,
+    imports nothing and would not move the offset ends the run. A completed history only
+    refreshes the newest page, minus its last hour when it may continue.
     """
     store = coordinator.import_store
     entry = coordinator.entry
@@ -349,32 +368,66 @@ async def _async_page_ledger(
 
     already_complete = store.billing_history_complete
     offset = 0 if already_complete else max(0, store.billing_history_offset)
-    pages_walked = 0
-    collected: list[LedgerEvent] = []
+    requests = 0
+    pending: list[LedgerEvent] = []
 
-    while pages_walked < max_pages:
-        events, total = await client.get_payment_history_page(
+    while requests < max_pages:
+        page = await client.fetch_payment_history_page(
             encrypted_account_number,
             encrypted_person_id,
             account_number=account_number,
             limit=page_limit,
             offset=offset,
         )
+        requests += 1
+        events, total, row_count = page.events, page.total, page.row_count
         store.billing_history_total = total
         _set_phase(
             coordinator,
             SYNC_PHASE_BILLING_HISTORY,
-            f"Billing history {min(offset + page_limit, total)}/{total}",
+            f"Billing history {min(offset + row_count, total)}/{total}",
         )
-        if events:
-            collected.extend(events)
-            for event in events:
+        batch = pending + events
+        reached_end = row_count == 0 or offset + row_count >= total
+        if reached_end:
+            cut = len(batch)
+            next_offset = offset + row_count
+        else:
+            cut = 0
+            if len(events) == row_count:
+                # The rows of the last hour on this page may continue on the next.
+                boundary_hour = _floor_hour(batch[-1].date)
+                cut = len(batch)
+                while cut > 0 and _floor_hour(batch[cut - 1].date) == boundary_hour:
+                    cut -= 1
+                # Only rows of this response map to server offsets. Pending rows
+                # left by a fully parsed page are all one hour, so a boundary
+                # inside them means cut == 0; one inside rows left by an
+                # unparsed page cannot be fetched again, so keep them pending.
+                if cut < len(pending):
+                    cut = 0
+            if cut == 0:
+                # One hour so far, or a row did not parse: fetch more first.
+                pending = batch
+                offset += row_count
+                continue
+            # Fetch the boundary hour's rows again with the rest of their hour.
+            next_offset = offset + row_count - (len(batch) - cut)
+
+        to_import = batch[:cut]
+        pending = []
+        if to_import:
+            await async_import_ledger_events(hass, account_key, account_id, to_import)
+            # The importer queues writes; the next page reads the running totals.
+            await async_wait_recorder_queue(hass)
+            for event in to_import:
                 index_bill_from_ledger_event(store, event)
 
-        pages_walked += 1
-        offset += page_limit
-        reached_end = (not events) or offset >= total
-
+        # Importing pending rows is progress even when the offset stays (the
+        # next page starts a new hour); only a response that did neither ends
+        # the run, so a server that never advances cannot loop.
+        stalled = not reached_end and next_offset <= offset and not to_import
+        offset = max(offset, next_offset)
         if not already_complete:
             store.billing_history_offset = min(offset, total)
             store.billing_history_complete = reached_end
@@ -382,6 +435,6 @@ async def _async_page_ledger(
 
         if reached_end or already_complete:
             break
-
-    if collected:
-        await async_import_ledger_events(hass, account_key, account_id, collected)
+        if stalled:
+            _LOGGER.debug("Billing history offset did not advance at %s; resuming next sync", offset)
+            break
