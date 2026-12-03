@@ -21,6 +21,7 @@ from .const import (
     CONF_ENCRYPTED_PREMISE_ID,
     CONF_ENCRYPTED_SA_ID,
     CONF_PASSWORD,
+    CONF_PASSWORD_REJECTED,
     CONF_REFRESH_CREDENTIAL,
     CONF_TOKEN_EXPIRES_AT,
     DOMAIN,
@@ -31,7 +32,7 @@ from .const import (
     TOKEN_RENEWAL_MAX_UNACCEPTED,
     TOKEN_UNKNOWN_EXPIRY_LIFETIME_SECONDS,
 )
-from .exceptions import PGEAuthenticationError, PGERateLimitError, PGETokenRejectedError
+from .exceptions import PGEAuthenticationError, PGEPasswordRejectedError, PGERateLimitError, PGETokenRejectedError
 from .models import PGEAccount, PGEIdentity, PGEToken
 
 _LOGGER = logging.getLogger(__name__)
@@ -245,6 +246,7 @@ class PGEAuthManager:
         encrypted_premise_id: str | None = None,
         encrypted_sa_id: str | None = None,
         hass: Any | None = None,
+        password_rejected: bool = False,
     ) -> None:
         self._token = PGEToken(access_token=token, expires_at=token_expires_at)
         # Used only without hass or email (CLI, tests); otherwise the budget is
@@ -257,6 +259,10 @@ class PGEAuthManager:
         self._email = email
         self._password = password
         self._refresh_credential = refresh_credential
+        # Set once PGE definitely rejected the stored password. Renewals then
+        # use only the refresh credential until new credentials are saved,
+        # which builds a new manager with this False.
+        self._password_rejected = bool(password_rejected)
         self._auth_mode = auth_mode
         self._encrypted_account_number = encrypted_account_number
         self._encrypted_premise_id = encrypted_premise_id
@@ -401,12 +407,20 @@ class PGEAuthManager:
     def refresh_credential(self) -> str | None:
         return self._refresh_credential
 
-    def persistable_auth_data(self) -> dict[str, str]:
+    @property
+    def password_rejected(self) -> bool:
+        """True while PGE's reject of the stored password is remembered."""
+        return self._password_rejected
+
+    def persistable_auth_data(self) -> dict[str, Any]:
         """Fields safe to merge into config entry data after renewal."""
-        data: dict[str, str] = {
+        data: dict[str, Any] = {
             CONF_BEARER_TOKEN: self._token.access_token,
             CONF_ENCRYPTED_PERSON_ID: self._encrypted_person_id,
             CONF_ACCOUNT_ID: self._account_id,
+            # Always explicit: the entry merge cannot delete a key, and a restart
+            # must not send a password PGE already rejected.
+            CONF_PASSWORD_REJECTED: self._password_rejected,
         }
         if self._token.expires_at is not None:
             data[CONF_TOKEN_EXPIRES_AT] = self._token.expires_at.isoformat()
@@ -606,30 +620,43 @@ class PGEAuthManager:
             return self._token.access_token
 
     async def _async_renew_credential(self) -> None:
-        """Renew access token using stored email/password (preferred) or refresh."""
+        """Renew access token using stored email/password (preferred) or refresh.
+
+        After a definite password reject the password is not sent again: it
+        cannot succeed, and every wrong attempt counts toward Cognito's
+        password lockout for the owner's account.
+        """
         from . import portal_auth
 
         self._raise_if_cognito_rate_limited()
 
-        if not self._password and not self._refresh_credential:
+        password = None if self._password_rejected else self._password
+        if not password and not self._refresh_credential:
+            if self._password_rejected:
+                raise PGEPasswordRejectedError("PGE rejected the stored password; update PGE credentials")
             raise PGEAuthenticationError("No stored password or refresh credential — update PGE credentials")
 
         _LOGGER.info(
             "Renewing PGE bearer token (password=%s refresh=%s)",
-            bool(self._password),
+            bool(password),
             bool(self._refresh_credential),
         )
         try:
             result = await portal_auth.async_login_or_refresh(
                 email=self._email or "",
-                password=self._password,
+                password=password,
                 refresh_credential=self._refresh_credential,
                 host_resolver=self.host_resolver,
             )
         except PGERateLimitError as exc:
             self.mark_cognito_rate_limited(exc.retry_after)
             raise
+        except PGEPasswordRejectedError:
+            self._password_rejected = True
+            raise
 
+        if result.password_rejected:
+            self._password_rejected = True
         self._token = PGEToken(
             access_token=result.access_token,
             expires_at=result.expires_at,

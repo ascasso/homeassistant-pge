@@ -49,6 +49,7 @@ from .const import (
     CONF_ENCRYPTED_SA_ID,
     CONF_INCLUDE_COST,
     CONF_PASSWORD,
+    CONF_PASSWORD_REJECTED,
     CONF_REFRESH_CREDENTIAL,
     CONF_TOKEN_EXPIRES_AT,
     DEFAULT_AUTO_BACKFILL,
@@ -262,6 +263,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
         encrypted_premise_id=entry.data.get(CONF_ENCRYPTED_PREMISE_ID),
         encrypted_sa_id=entry.data.get(CONF_ENCRYPTED_SA_ID),
         hass=hass,
+        password_rejected=entry.data.get(CONF_PASSWORD_REJECTED) is True,
     )
 
     # Persist immutable account_key on first run / migration.

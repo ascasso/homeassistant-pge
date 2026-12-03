@@ -60,5 +60,16 @@ class PGECaptchaUnsupportedError(PGEAuthenticationError):
     """Login requires CAPTCHA/device challenge — unsupported."""
 
 
+class PGEPasswordRejectedError(PGEAuthenticationError):
+    """PGE definitely refused the stored password.
+
+    Raised only by the password login, and only when Cognito says the username
+    or password is wrong, the user does not exist, or a password reset or a new
+    password is required. Sending the same password again cannot succeed and
+    counts toward Cognito's lockout, so it must not be retried until the user
+    enters new credentials.
+    """
+
+
 class PGEDiscoveryIncompleteError(PGEError):
     """Credential HTTP chain not yet discovered / fixture-backed."""

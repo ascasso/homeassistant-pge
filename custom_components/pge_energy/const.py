@@ -29,6 +29,10 @@ DEFAULT_INCLUDE_BILLING = True
 CONF_EMAIL = "email"
 CONF_PASSWORD = "password"
 CONF_REFRESH_CREDENTIAL = "refresh_credential"
+# True after PGE definitely rejected the stored password. Stored as an explicit
+# bool because entry-data merges cannot delete a key; saving new credentials
+# writes False.
+CONF_PASSWORD_REJECTED = "password_rejected"
 CONF_TOKEN_EXPIRES_AT = "token_expires_at"
 CONF_AUTH_MODE = "auth_mode"
 # Apigee bearer tokens are short-lived; renew this far before wall-clock expiry.
