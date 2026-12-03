@@ -247,11 +247,11 @@ Credential login discovers which account numbers belong to the login **before** 
 
 - **Purpose:** BILL + PAYMENT ledger (amount due / paid, kWh, period bounds, encrypted bill id).
 - **Paging:** `php.pagingParams.{limit,offset}` + `sortDirection: "DESC"`; `totalDetailsRecords` is the full count (~tens of rows for typical residential).
-- **Page size:** the largest `limit` PGE honors is unknown. The integration asks for 15 rows and moves the offset by the number of rows the server sent, never by the requested count, so a smaller cap skips nothing (fork issue 70). The events of one UTC hour are imported together, because the recorder replaces each hour's total; the last hour on a page is read again with the next page.
+- **Page size:** the largest `limit` PGE honors is unknown. The integration asks for 15 rows and moves the offset by the number of rows the server sent, never by the requested count, so a smaller cap skips nothing (fork issue 70). The events of one UTC hour are imported together, because the recorder replaces each hour's total; the last hour on a page is read again with the next page. An empty response before the offset reaches `totalDetailsRecords` is not the end of the feed: the run stops there, keeps the saved offset, and the next sync retries. After three runs in a row that end this way (`billing_history_empty_runs` in the import Store) the page is accepted as the end and one WARNING is logged, so an overstated total cannot keep the history open.
 - **Account match:** multi-account logins return multiple `accounts[]` rows — select by plaintext `accountNumber` and/or `encryptedAccountNumber` for the bound entry; never assume `accounts[0]`. Unmatched targets raise (no silent first-account fallback). List paging limit is 50.
 - **Do not use** `getViewPaymentHistoryChargeSummary` — live portal returns opaque GraphQL errors; nested history is the working path.
 - **WAF note:** keep the paymentHistory field selection compact (one-line selection); some multiline documents have returned HTTP 403 from Apigee.
-- **Refresh after complete:** once the ledger checkpoint is complete, only the newest page is re-read (without its last hour when that hour may continue on the next page); older bill/payment corrections are not re-fetched (reset the import Store to re-page).
+- **Refresh after complete:** once the ledger checkpoint is complete, only the newest page is re-read (without its last hour when that hour may continue on the next page); older bill/payment corrections are not re-fetched (reset the import Store to re-page). An empty response to that refresh changes nothing.
 
 ### `getEnergyTrackerData` (`EnergyTrackerDataParams`) — open-cycle estimates
 

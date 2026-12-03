@@ -325,6 +325,10 @@ async def _async_fetch_rate_compare(
     return snapshot
 
 
+# Runs in a row that may end on an empty ledger page before the walk accepts it as the end.
+_EMPTY_PAGE_RUN_LIMIT = 3
+
+
 async def _async_page_ledger(
     hass: HomeAssistant,
     coordinator: PGECoordinator,
@@ -360,6 +364,16 @@ async def _async_page_ledger(
     points at the first of them. A response that is not the end of the feed,
     imports nothing and would not move the offset ends the run. A completed history only
     refreshes the newest page, minus its last hour when it may continue.
+
+    An empty response before ``offset`` reaches ``total`` is not the end of the
+    feed (fork issue 73): the run stops there, imports nothing more, keeps the
+    saved offset and leaves the history incomplete, so the next sync retries.
+    Runs that end that way are counted in the import Store
+    (``billing_history_empty_runs``); on the ``_EMPTY_PAGE_RUN_LIMIT``th in a
+    row the walk treats the page as the end, so a ``total`` PGE overstates
+    cannot keep the history open forever. A run that imports rows or reaches
+    the end resets the count. An empty response to a completed history's
+    refresh changes nothing.
     """
     store = coordinator.import_store
     entry = coordinator.entry
@@ -388,7 +402,31 @@ async def _async_page_ledger(
             f"Billing history {min(offset + row_count, total)}/{total}",
         )
         batch = pending + events
-        reached_end = row_count == 0 or offset + row_count >= total
+        gave_up = False
+        if row_count == 0 and offset < total:
+            if already_complete:
+                break
+            empty_runs = store.billing_history_empty_runs + 1
+            if empty_runs < _EMPTY_PAGE_RUN_LIMIT:
+                # Not the end: keep the saved offset, leave pending rows unimported.
+                store.billing_history_empty_runs = empty_runs
+                _LOGGER.debug(
+                    "Billing history page at offset %s of %s was empty (run %s of %s); retrying next sync",
+                    offset,
+                    total,
+                    empty_runs,
+                    _EMPTY_PAGE_RUN_LIMIT,
+                )
+                await async_save_import_state(hass, entry.entry_id, store)
+                return
+            _LOGGER.warning(
+                "Billing history stayed empty at offset %s of %s over %s syncs; treating it as the end",
+                offset,
+                total,
+                _EMPTY_PAGE_RUN_LIMIT,
+            )
+            gave_up = True
+        reached_end = gave_up or offset + row_count >= total
         if reached_end:
             cut = len(batch)
             next_offset = offset + row_count
@@ -429,6 +467,8 @@ async def _async_page_ledger(
         stalled = not reached_end and next_offset <= offset and not to_import
         offset = max(offset, next_offset)
         if not already_complete:
+            if to_import or reached_end:
+                store.billing_history_empty_runs = 0
             store.billing_history_offset = min(offset, total)
             store.billing_history_complete = reached_end
             await async_save_import_state(hass, entry.entry_id, store)
