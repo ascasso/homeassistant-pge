@@ -36,6 +36,9 @@ jobs:
       - name: Install test requirements
         env:
           UV_LINK_MODE: copy
+          # pip compiled .pyc files at install; uv does not by default, and
+          # importing Home Assistant then compiled it during the tests.
+          UV_COMPILE_BYTECODE: "1"
         run: |
           uv venv .venv --python 3.14
           uv pip install --python .venv/bin/python -r requirements_test.txt
