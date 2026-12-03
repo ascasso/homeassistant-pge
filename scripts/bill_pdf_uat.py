@@ -16,7 +16,7 @@ WS = "ws://127.0.0.1:8123/api/websocket"
 REPO = Path(__file__).resolve().parents[1]
 CONFIG = REPO / "outputs/ha_live/current/config"
 STORE = CONFIG / ".storage/pge_energy.import_state.01KY89CYSD3G0B24HNNH9R60PS"
-WWW = CONFIG / "www/pge_energy"
+BILLS = CONFIG / "pge_energy"
 LOG = REPO / "outputs/ha_live/hass.log"
 
 
@@ -86,7 +86,7 @@ async def main() -> int:
         print("timeout waiting for PDF file metadata")
         return 1
 
-    pdfs = list(WWW.rglob("*.pdf")) if WWW.exists() else []
+    pdfs = list(BILLS.rglob("*.pdf")) if BILLS.exists() else []
     print("pdf on disk:", len(pdfs))
     for p in pdfs[:5]:
         print(" ", p)

@@ -59,7 +59,7 @@ def test_async_setup_websocket_idempotent():
     with patch("custom_components.pge_energy.websocket.websocket_api.async_register_command") as register:
         async_setup_websocket(hass)
         async_setup_websocket(hass)
-    assert register.call_count == 2
+    assert register.call_count == 3
     assert hass.data[WS_SETUP_KEY] is True
 
 

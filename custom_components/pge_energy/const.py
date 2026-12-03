@@ -343,6 +343,12 @@ PGE_TARIFF_PAGE_DATA_URL = "https://portlandgeneral.com/page-data/about/info/rat
 BILL_PDF_PARSER_VERSION = 1
 BILL_PDF_MAX_BYTES = 10 * 1024 * 1024
 BILL_PDF_MAX_PAGES = 24
+# Retained bill PDFs are served only by an authenticated, admin-only view at
+# ``BILL_PDF_URL_BASE/<entry_id>/<YYYY-MM-DD_form.pdf>``. The panel opens one
+# through a signed URL that stays valid for this long.
+BILL_PDF_URL_BASE = f"/api/{DOMAIN}/bill_pdf"
+BILL_PDF_VIEW_SETUP_KEY = f"{DOMAIN}_bill_pdf_view_setup"
+BILL_PDF_SIGNED_URL_TTL = timedelta(seconds=60)
 
 # PDF-derived external statistic id suffixes (distinct from GraphQL billing series).
 STATISTIC_ID_SUFFIX_BILL_PDF_AMOUNT_DUE = "_bill_pdf_amount_due"

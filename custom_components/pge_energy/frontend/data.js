@@ -1968,6 +1968,99 @@ export function syncIssueUrl({ version, haVersion, sync } = {}) {
   return `${SYNC_ISSUE_REPO}/issues/new?${params.toString()}`;
 }
 
+const BILL_PDF_URL_PREFIX = "/api/pge_energy/bill_pdf/";
+
+/**
+ * Opener for a retained bill PDF, for the logged-in admin.
+ *
+ * The file sits behind Home Assistant login, and a new browser tab cannot send
+ * the login token with a plain link. So the panel asks the integration for a
+ * signed URL that works for about a minute, and opens that.
+ *
+ * Some browsers allow a new tab only while the click itself is being handled,
+ * and the signing request takes longer than that. `prepare()` therefore signs
+ * ahead of the click (pointer over the button, press, keyboard focus), and
+ * `open()` then opens the tab at once. Without a prepared URL `open()` signs
+ * first and tries anyway.
+ *
+ * `open()` resolves to `{ url, expiresIn, opened }`. `opened` is false when the
+ * browser refused the tab; the caller then shows `url` as a real link to follow
+ * before it expires. A signed URL is used for one open and is never stored.
+ */
+export function createBillPdfOpener({ callWS, open, resolveUrl, now = () => Date.now() } = {}) {
+  // A prepared URL must still work for this long when the click arrives.
+  const minRemainingMs = 15000;
+  let ready = null;
+  let pending = null;
+
+  const isFresh = (signed, entryId) =>
+    Boolean(signed) && signed.entryId === entryId && signed.expiresAt - now() >= minRemainingMs;
+
+  const sign = (entryId) => {
+    if (pending && pending.entryId === entryId) return pending.promise;
+    const promise = (async () => {
+      const res = await callWS({ type: "pge_energy/bill_pdf/sign", entry_id: entryId });
+      const path = res?.url;
+      if (typeof path !== "string" || !path.startsWith(BILL_PDF_URL_PREFIX)) {
+        throw new Error("No signed bill PDF URL returned");
+      }
+      const seconds = Number(res.expires_in) > 0 ? Number(res.expires_in) : 30;
+      return {
+        entryId,
+        url: typeof resolveUrl === "function" ? resolveUrl(path) : path,
+        expiresAt: now() + seconds * 1000,
+      };
+    })();
+    const record = { entryId, promise };
+    pending = record;
+    promise.then(
+      (signed) => {
+        if (pending === record) {
+          pending = null;
+          ready = signed;
+        }
+      },
+      () => {
+        if (pending === record) pending = null;
+      },
+    );
+    return promise;
+  };
+
+  const show = (signed) => {
+    if (ready === signed) ready = null;
+    let tab = null;
+    try {
+      tab = typeof open === "function" ? open(signed.url) : null;
+    } catch (_err) {
+      tab = null;
+    }
+    if (tab) {
+      try {
+        tab.opener = null;
+      } catch (_err) {
+        /* the new tab is already out of reach */
+      }
+    }
+    const expiresIn = Math.max(0, Math.round((signed.expiresAt - now()) / 1000));
+    return { url: signed.url, expiresIn, opened: Boolean(tab) };
+  };
+
+  return {
+    prepare(entryId) {
+      if (!entryId || isFresh(ready, entryId)) return;
+      sign(entryId).catch(() => {
+        /* open() reports a failure; a failed warm-up is silent */
+      });
+    },
+    open(entryId) {
+      // No await before show() here: the tab must open inside the click.
+      if (isFresh(ready, entryId)) return Promise.resolve(show(ready));
+      return sign(entryId).then(show);
+    },
+  };
+}
+
 export function syncPillState(status = {}) {
   const failed = Number(status.failed_days || status.failedDays || 0);
   const state = String(status.status || "idle");

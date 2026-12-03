@@ -7,11 +7,14 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.components import websocket_api
+from homeassistant.components.http.auth import async_sign_path
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 
 from .bill_pdf_statistics import BILL_PDF_METRIC_SUFFIXES
+from .bill_pdf_view import retained_bill_pdf_url
 from .const import (
+    BILL_PDF_SIGNED_URL_TTL,
     BINARY_UNIQUE_AUTOPAY,
     BINARY_UNIQUE_PAPERLESS_BILL,
     BINARY_UNIQUE_PROGRAM_GREEN_FUTURE,
@@ -224,6 +227,7 @@ def async_setup_websocket(hass: HomeAssistant) -> None:
         return
     websocket_api.async_register_command(hass, websocket_accounts)
     websocket_api.async_register_command(hass, websocket_sync_subscribe)
+    websocket_api.async_register_command(hass, websocket_bill_pdf_sign)
     hass.data[WS_SETUP_KEY] = True
     _LOGGER.debug("Registered PGE Energy websocket commands")
 
@@ -475,3 +479,41 @@ def websocket_sync_subscribe(
     connection.subscriptions[msg["id"]] = _unsubscribe
     connection.send_result(msg["id"])
     _push_all()
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/bill_pdf/sign",
+        vol.Required("entry_id"): str,
+        vol.Optional("filename"): str,
+    }
+)
+@websocket_api.require_admin
+@callback
+def websocket_bill_pdf_sign(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return a short-lived signed URL for one retained bill PDF of one entry.
+
+    A browser tab cannot send the login token with a plain link, so the panel
+    asks for this URL when the user goes for **View bill PDF**. The signature
+    is bound to the asking admin's own refresh token and to the exact path;
+    without ``filename`` it covers the newest retained PDF.
+    """
+    path = retained_bill_pdf_url(hass, msg["entry_id"], msg.get("filename"))
+    if path is None:
+        connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, "No retained bill PDF for this entry")
+        return
+    refresh_token_id = connection.refresh_token_id
+    if refresh_token_id is None:
+        # Without it Home Assistant would sign as its read-only content user,
+        # which the admin-only view rejects.
+        connection.send_error(msg["id"], websocket_api.ERR_UNAUTHORIZED, "Signing needs a user login session")
+        return
+    signed = async_sign_path(hass, path, BILL_PDF_SIGNED_URL_TTL, refresh_token_id=refresh_token_id)
+    connection.send_result(
+        msg["id"],
+        {"url": signed, "expires_in": int(BILL_PDF_SIGNED_URL_TTL.total_seconds())},
+    )
