@@ -6,6 +6,18 @@ class PGEAuthenticationError(PGEError):
     pass
 
 
+class PGETokenRejectedError(PGEAuthenticationError):
+    """PGE rejected a token this process just obtained, or forced renewals are paused.
+
+    Raised instead of logging in again, so a persistent rejection cannot turn
+    into one login per request.
+    """
+
+    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 class PGEAuthorizationError(PGEError):
     pass
 

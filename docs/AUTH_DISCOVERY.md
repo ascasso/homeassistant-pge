@@ -41,10 +41,11 @@ Fixtures:
 
 - Cognito throttle / password-attempt lockout → `PGERateLimitError` (not `PGEAuthenticationError`).
 - No password→refresh InitiateAuth fallback on rate-limit (would amplify load).
-- Shared per-email cooldown in `hass.data[DOMAIN]["cognito_rate_limit_until"]` (default **60s** for `TooManyRequests`, **900s** for password-attempt lockout; cap 900s).
+- Shared per-email cooldown in the login budget under `hass.data["pge_energy_login_budget"]`, kept across an entry reload and saved in the import Store so a restart keeps it too (default **60s** for `TooManyRequests`, **900s** for password-attempt lockout; cap 900s).
 - Coordinator soft-fails with retained sensors; **does not** open reauth UI for Cognito rate-limit.
 - Poll `update_interval` stretches to remaining cooldown when longer than the normal/catch-up schedule.
 - Concurrent `force_renew` waiters coalesce onto one Cognito login when a peer already replaced the token.
+- Renewals after a rejected token are limited by the login budget; see `ARCHITECTURE.md`, Login budget.
 
 ## Documentation status (checked 2026-12-02)
 

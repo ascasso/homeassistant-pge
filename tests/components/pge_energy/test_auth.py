@@ -11,7 +11,7 @@ from custom_components.pge_energy.auth import (
     generate_stable_account_key,
     set_shared_cognito_rate_limit_until,
 )
-from custom_components.pge_energy.const import COGNITO_RATE_LIMIT_UNTIL_KEY, DOMAIN
+from custom_components.pge_energy.const import DOMAIN, LOGIN_BUDGET_DATA_KEY
 from custom_components.pge_energy.exceptions import PGEAuthenticationError, PGERateLimitError
 
 
@@ -271,7 +271,8 @@ class TestAuthManager:
             token_expires_at=datetime.now(UTC) + timedelta(hours=1),
         )
         assert other.cognito_rate_limit_remaining_seconds() > 0
-        assert COGNITO_RATE_LIMIT_UNTIL_KEY in hass.data[DOMAIN]
+        # Kept outside hass.data[DOMAIN], which unloading the last entry drops.
+        assert "a@example.com" in hass.data[LOGIN_BUDGET_DATA_KEY]
 
     @pytest.mark.asyncio
     async def test_force_renew_coalesces_peer_refresh(self):

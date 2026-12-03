@@ -518,7 +518,7 @@ class PGEBillingApiClient:
                     if resp.status == 401:
                         if not renewed:
                             renewed = True
-                            await self._auth_manager.force_renew()
+                            await self._auth_manager.force_renew(rejected_token=token)
                             continue
                         raise PGEAuthenticationError("Token expired or invalid")
                     if resp.status == 403:
@@ -553,6 +553,8 @@ class PGEBillingApiClient:
                 continue
             else:
                 hosts.mark_success(origin, reason="billing request succeeded")
+                if not data.get("errors"):
+                    self._auth_manager.note_token_accepted(token)
                 if data.get("errors"):
                     _classify_graphql_errors(list(data["errors"]))
                 result = data.get("data")

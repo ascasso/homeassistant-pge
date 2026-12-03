@@ -163,6 +163,9 @@ class ImportStoreData:
     newest_interval: str | None = None
     # Sticky API host and cooldown clocks. No tokens. Missing on older stores.
     api_host: dict[str, Any] | None = None
+    # End of a Cognito login cooldown (UTC ISO), so a restart inside it does
+    # not try another password login. Missing on older stores.
+    cognito_rate_limit_until: str | None = None
     # Peak Time Rebate manual schedule + detection state (additive, no schema bump).
     ptr_scheduled_event: dict[str, Any] | None = None
     ptr_seen_event_dates: list[str] = field(default_factory=list)
@@ -225,6 +228,9 @@ class ImportStoreData:
             last_successful_update=data.get("last_successful_update"),
             newest_interval=data.get("newest_interval"),
             api_host=_load_dict_snapshot(data, "api_host"),
+            cognito_rate_limit_until=(
+                data.get("cognito_rate_limit_until") if isinstance(data.get("cognito_rate_limit_until"), str) else None
+            ),
             ptr_scheduled_event=_load_dict_snapshot(data, "ptr_scheduled_event"),
             ptr_seen_event_dates=list(data.get("ptr_seen_event_dates") or []),
             ptr_detected_event=_load_dict_snapshot(data, "ptr_detected_event"),

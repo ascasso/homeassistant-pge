@@ -258,6 +258,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.tod = TodPricingCoordinator(hass, entry, self)
         # Peak Time Rebate event coordinator (manual schedule + detection).
         self.ptr = PtrEventCoordinator(hass, entry, self)
+        # Keep a Cognito cooldown in the Store so a restart inside it does not
+        # try another password login.
+        auth_manager.on_cognito_rate_limited = self.note_cognito_rate_limited
 
     @property
     def has_retained_state(self) -> bool:
@@ -945,6 +948,44 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # options change, so this write does not schedule another setup.
         self.hass.config_entries.async_update_entry(self.entry, data=merged)
 
+    def note_cognito_rate_limited(self, until: datetime) -> None:
+        """Record a Cognito cooldown in the Store; the save runs in the background.
+
+        Called from inside the login path, so it never raises and never waits.
+        """
+        if self._retired:
+            return
+        self._import_store.cognito_rate_limit_until = until.isoformat()
+        save = self._async_save_cognito_rate_limit()
+        try:
+            self.hass.async_create_background_task(
+                save,
+                name=f"{DOMAIN}_cognito_cooldown_save_{self.entry.entry_id[:8]}",
+                eager_start=False,
+            )
+        except Exception as exc:  # noqa: BLE001 - e.g. Home Assistant shutting down
+            save.close()
+            _LOGGER.debug("PGE Cognito cooldown save not scheduled: %s", exc)
+
+    async def _async_save_cognito_rate_limit(self) -> None:
+        if self._retired:
+            return
+        try:
+            await async_save_import_state(self.hass, self.entry.entry_id, self._import_store, critical=False)
+        except Exception as exc:  # noqa: BLE001 - losing it costs at most one login after a restart
+            _LOGGER.debug("PGE Cognito cooldown save failed: %s", exc)
+
+    def restore_cognito_rate_limit(self) -> None:
+        """Re-apply a Cognito cooldown saved before a restart, when it is still running."""
+        until = _parse_store_dt(self._import_store.cognito_rate_limit_until)
+        if until is None or until.tzinfo is None:
+            self._import_store.cognito_rate_limit_until = None
+            return
+        if self.auth_manager.restore_cognito_rate_limit_until(until):
+            _LOGGER.info("PGE Cognito cooldown restored until %s", until.isoformat())
+            return
+        self._import_store.cognito_rate_limit_until = None
+
     async def async_get_usage_with_auth_retry(
         self,
         start: datetime,
@@ -957,14 +998,14 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Keeps the surrounding sync/backfill job running across mid-request
         token expiry by renewing under the auth lock and retrying once.
         """
-        await self.auth_manager.ensure_valid_token()
+        sent_token = await self.auth_manager.ensure_valid_token()
         self.persist_auth_to_entry()
         try:
             return await self.client.get_usage(resolution, start, end, self.account_key)
         except PGEAuthenticationError:
             if self.auth_manager.auth_mode != "credential":
                 raise
-            await self.auth_manager.force_renew()
+            await self.auth_manager.force_renew(rejected_token=sent_token)
             self.persist_auth_to_entry()
             return await self.client.get_usage(resolution, start, end, self.account_key)
 
@@ -974,14 +1015,14 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         end: datetime,
     ):
         """Monthly paged fetch with the same renew+retry semantics as hourly."""
-        await self.auth_manager.ensure_valid_token()
+        sent_token = await self.auth_manager.ensure_valid_token()
         self.persist_auth_to_entry()
         try:
             return await self.client.get_monthly_usage_paged(start, end, self.account_key)
         except PGEAuthenticationError:
             if self.auth_manager.auth_mode != "credential":
                 raise
-            await self.auth_manager.force_renew()
+            await self.auth_manager.force_renew(rejected_token=sent_token)
             self.persist_auth_to_entry()
             return await self.client.get_monthly_usage_paged(start, end, self.account_key)
 

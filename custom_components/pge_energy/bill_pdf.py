@@ -165,7 +165,7 @@ async def async_download_bill_pdf(
                 if resp.status == 401:
                     if not renewed:
                         renewed = True
-                        await auth.force_renew()
+                        await auth.force_renew(rejected_token=token)
                         continue
                     raise PGEAuthenticationError("Token expired or invalid")
                 if resp.status == 403:
@@ -195,6 +195,7 @@ async def async_download_bill_pdf(
                         return None
                     raise PGEConnectionError("Response is not a PDF")
                 hosts.mark_success(origin, reason="bill PDF download succeeded")
+                auth.note_token_accepted(token)
                 return data
         except (TimeoutError, aiohttp.ClientError) as exc:
             exclude.add(origin)

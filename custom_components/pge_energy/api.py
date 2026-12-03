@@ -684,6 +684,10 @@ class PGEApiClient:
                 continue
             else:
                 self._hosts.mark_success(origin, reason="usage request succeeded")
+                if self._auth_manager is not None and not data.get("errors"):
+                    # Resets the login budget. A reply with GraphQL errors is not
+                    # counted: some of those are classified as auth failures.
+                    self._auth_manager.note_token_accepted(token)
                 if self._capture_graphql_diagnostics and not data.get("errors"):
                     try:
                         self._log_usage_capture(data, resolution, list_field, start, end, account_key)

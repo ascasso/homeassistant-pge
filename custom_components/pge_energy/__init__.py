@@ -62,6 +62,7 @@ from .const import (
 from .coordinator import PGECoordinator, clear_refresh_admission
 from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
 from .device_lookup import async_device_for_entry
+from .exceptions import PGEAuthenticationError, PGERateLimitError
 from .options import (
     get_entry_option,
     history_incomplete,
@@ -298,6 +299,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
         # A parked import-state write is still draining on slow storage: retry
         # setup rather than hydrating stale checkpoint data mid-write.
         raise ConfigEntryNotReady("PGE import state write still draining on slow storage") from exc
+    # A restart inside a Cognito cooldown must not try another password login.
+    coordinator.restore_cognito_rate_limit()
 
     # Bill PDFs used to sit under www/ (served at /local/ without login). Move
     # this account's files to the private folder before anything can read
@@ -864,7 +867,13 @@ async def _async_retry_failed_ranges(
     for iso in failed:
         day = date.fromisoformat(iso)
         try:
-            _, intervals = await async_fetch_hourly_day(coordinator, day)
+            try:
+                _, intervals = await async_fetch_hourly_day(coordinator, day)
+            except (PGEAuthenticationError, PGERateLimitError) as exc:
+                # Every later day would hit the same rejection and ask for
+                # another login. Stop; the days stay failed for the next retry.
+                _LOGGER.warning("Retry of failed days stopped at %s: %s", iso, exc)
+                return
             clipped = clip_hourly_to_local_day(day, intervals or [])
             ok_complete, reason = validate_hourly_day(day, clipped, clip_boundary=False)
             if is_invalid_closed_day(ok_complete, reason):
@@ -982,6 +991,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool
             tariff_coord = hass.data.get(DOMAIN, {}).get(tariff_key)
             if tariff_coord is not None:
                 hass.data[DOMAIN].pop(tariff_key, None)
+            # The login budget and Cognito cooldown live under their own key
+            # (LOGIN_BUDGET_DATA_KEY) and are kept, so a reload cannot reset them.
             hass.data.pop(DOMAIN, None)
             async_teardown_panel(hass)
             if hass.services.has_service(DOMAIN, "refresh"):

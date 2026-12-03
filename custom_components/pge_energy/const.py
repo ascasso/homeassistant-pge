@@ -181,6 +181,27 @@ COGNITO_RATE_LIMIT_UNTIL_KEY = "cognito_rate_limit_until"
 COGNITO_RATE_LIMIT_DEFAULT_SECONDS = 60.0
 COGNITO_RATE_LIMIT_LOCKOUT_SECONDS = 900.0
 COGNITO_RATE_LIMIT_MAX_SECONDS = 900.0
+# Login budget (fork issue 46). Shared per login email under its own hass.data
+# key, which entry unload never drops, so a reload keeps the budget and the
+# Cognito cooldown above.
+LOGIN_BUDGET_DATA_KEY = f"{DOMAIN}_login_budget"
+# A token this process obtained less than this long ago and then rejected is
+# not renewed again: a second login seconds after the first cannot fix a
+# rejection that the first one did not. A forced login at the start of a job
+# inside this window reuses that token too.
+TOKEN_FRESH_WINDOW_SECONDS = 60.0
+# Renewals forced by rejected tokens, in a row with no accepted request in
+# between, before forced renewals pause. Two lets one real mid-job expiry
+# and one more renewal through.
+TOKEN_RENEWAL_MAX_UNACCEPTED = 2
+# How long forced renewals pause once that limit is reached. Same length as
+# the Cognito password lockout. After the pause one more login is allowed.
+TOKEN_RENEWAL_COOLDOWN_SECONDS = 900.0
+# Lifetime assumed for a token whose expiry the token exchange did not return,
+# counted from when this process obtained it. Nothing documents the real
+# lifetime of the Apigee bearer, so this stays short. Without it an unknown
+# expiry counts as expired and every request would log in first.
+TOKEN_UNKNOWN_EXPIRY_LIFETIME_SECONDS = 300.0
 
 # Backfill hang recovery (progress watchdog + hard release + tier/save bounds).
 BACKFILL_STALL_TIMEOUT = timedelta(minutes=30)
