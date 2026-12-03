@@ -26,3 +26,7 @@ outputs/
 .venv
 
 qa-screenshots/
+
+# JetBrains IDEs
+.idea/
+*.iml
