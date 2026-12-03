@@ -116,12 +116,6 @@ disable_error_code = [
 ]
 
 [[tool.mypy.overrides]]
-module = "custom_components.pge_energy.diagnostics"
-disable_error_code = [
-  "attr-defined",  # 1
-]
-
-[[tool.mypy.overrides]]
 module = "custom_components.pge_energy.portal_auth"
 disable_error_code = [
   "arg-type",  # 1
@@ -130,9 +124,9 @@ disable_error_code = [
 [[tool.mypy.overrides]]
 module = "custom_components.pge_energy.statistics"
 disable_error_code = [
-  "arg-type",  # 13
+  "arg-type",  # 11
   "no-untyped-def",  # 1
-  "operator",  # 2
+  "operator",  # 1
 ]
 
 [[tool.mypy.overrides]]

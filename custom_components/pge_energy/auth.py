@@ -352,7 +352,7 @@ class PGEAuthManager:
             encrypted_sa_id=self._encrypted_sa_id,
         )
 
-    def is_token_expired(self, *, skew_seconds: int | None = None) -> bool:
+    def is_token_expired(self, *, skew_seconds: float | None = None) -> bool:
         """Return True when the bearer should be treated as unusable."""
         if skew_seconds is None:
             skew_seconds = TOKEN_EXPIRY_SKEW_SECONDS

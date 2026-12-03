@@ -175,7 +175,9 @@ def run_mypy_without_baseline(text: str) -> str:
             text=True,
             check=False,
         )
-    if result.returncode not in (0, 1):
+    # Exit 1 means mypy found errors, but `python -m mypy` also exits 1 when
+    # mypy is not installed; without this check every entry read as clean.
+    if result.returncode not in (0, 1) or (result.returncode == 1 and not parse_errors(result.stdout)):
         raise RuntimeError(f"mypy failed with exit code {result.returncode}:\n{result.stdout}{result.stderr}")
     return result.stdout
 

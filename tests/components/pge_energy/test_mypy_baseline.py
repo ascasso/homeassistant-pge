@@ -1,10 +1,12 @@
 """Logic of scripts/check_mypy_baseline.py. mypy itself runs in scripts/run_tests.sh and CI, not here."""
 
+import subprocess
 from collections import Counter
 from pathlib import Path
 
 import pytest
 
+import scripts.check_mypy_baseline as baseline_script
 from scripts.check_mypy_baseline import (
     PYPROJECT,
     ROOT,
@@ -14,6 +16,7 @@ from scripts.check_mypy_baseline import (
     module_for_path,
     parse_errors,
     render_baseline,
+    run_mypy_without_baseline,
 )
 
 PYPROJECT_TEXT = """\
@@ -133,3 +136,24 @@ def test_real_baseline_names_existing_modules_and_has_counts():
         path = Path(ROOT, *module.split("."))
         assert path.with_suffix(".py").is_file() or (path / "__init__.py").is_file(), module
         assert all(count > 0 for count in codes.values()), module
+
+
+def _completed(returncode: int, stdout: str, stderr: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+def test_run_fails_when_mypy_is_not_installed(monkeypatch):
+    # `python -m mypy` without mypy exits 1, the same code as "errors found";
+    # read as no errors, every baseline entry looked clean.
+    monkeypatch.setattr(
+        baseline_script.subprocess,
+        "run",
+        lambda *a, **k: _completed(1, "", "/usr/bin/python: No module named mypy\n"),
+    )
+    with pytest.raises(RuntimeError, match="No module named mypy"):
+        run_mypy_without_baseline(PYPROJECT_TEXT)
+
+
+def test_run_returns_output_when_mypy_reports_errors(monkeypatch):
+    monkeypatch.setattr(baseline_script.subprocess, "run", lambda *a, **k: _completed(1, OUTPUT))
+    assert run_mypy_without_baseline(PYPROJECT_TEXT) == OUTPUT
