@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 from datetime import UTC, date, datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
@@ -41,6 +42,9 @@ _BILL_PDF_DIR = "pge_energy"
 _BILLS_SUBDIR = "bills"
 _LEGACY_WWW_DIR = "www"
 _FILENAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_(?:detailed|simplified)\.pdf$")
+# One migration at a time: every entry setup sweeps the same ``www/pge_energy``
+# folder, and two sweeps moving the same file would report false failures.
+_MIGRATION_LOCK = threading.Lock()
 # ``tempfile.mkstemp(prefix=f".{filename}.")`` leftovers of an interrupted write.
 _TEMP_FILENAME_RE = re.compile(r"^\.\d{4}-\d{2}-\d{2}_(?:detailed|simplified)\.pdf\.[A-Za-z0-9_]+$")
 
@@ -245,7 +249,10 @@ async def async_gc_bill_pdf_files(
 
 
 async def async_migrate_legacy_bill_pdfs(hass: HomeAssistant, account_key: str) -> dict[str, int]:
-    """Move this account's bill PDFs out of ``www/`` (served at ``/local/`` without login).
+    """Move bill PDFs out of ``www/`` (served at ``/local/`` without login).
+
+    This account first, then every other account folder left under
+    ``www/pge_energy/`` (removed or disabled entries).
 
     Runs on every entry setup and is a cheap no-op once the old folder is gone.
     A failure is logged and never raised, so setup continues. An old file is
@@ -270,7 +277,7 @@ async def async_migrate_legacy_bill_pdfs(hass: HomeAssistant, account_key: str) 
         )
     if stats["failed"] or stats["left"]:
         _LOGGER.warning(
-            "%s file(s) remain under www/pge_energy/<account_key>/bills (%s could not be moved, %s were not "
+            "%s item(s) remain under www/pge_energy (%s could not be moved, %s were not "
             "written by this integration). They stay reachable at /local/ without login; move or delete them "
             "by hand",
             stats["failed"] + stats["left"],
@@ -412,8 +419,32 @@ def _copy_bill_pdf_atomic(source: Path, dest: Path) -> None:
         raise
 
 
+def _legacy_account_keys(root: Path) -> list[str]:
+    """Account folders still present under ``www/pge_energy/``."""
+    legacy_root = root / _LEGACY_WWW_DIR / _BILL_PDF_DIR
+    if legacy_root.is_symlink() or not legacy_root.is_dir():
+        return []
+    keys: list[str] = []
+    for child in sorted(legacy_root.iterdir()):
+        if child.is_symlink() or not child.is_dir():
+            continue
+        try:
+            _validate_account_key(child.name)
+        except ValueError:
+            continue
+        keys.append(child.name)
+    return keys
+
+
 def _migrate_legacy_bill_pdfs_sync(root: Path, account_key: str) -> dict[str, int]:
-    """Move one account's PDFs from ``www/pge_energy/<key>/bills`` to the private root.
+    """Move bill PDFs from ``www/pge_energy/<key>/bills`` to the private root.
+
+    The entry's own account goes first. Every other account folder under
+    ``www/pge_energy/`` follows: an entry that was removed, disabled, or
+    re-added under another key never runs setup for its old folder, and its
+    files would stay reachable at ``/local/`` without login. A sibling entry
+    that is loaded keeps working, because its stored relpaths are the same at
+    the new root.
 
     Idempotent. ``moved`` counts files copied and then deleted from ``www/``.
     ``already_present`` counts old copies deleted because the new location
@@ -424,10 +455,25 @@ def _migrate_legacy_bill_pdfs_sync(root: Path, account_key: str) -> dict[str, in
     """
     stats = {"moved": 0, "already_present": 0, "failed": 0, "left": 0}
     _validate_account_key(account_key)
+    with _MIGRATION_LOCK:
+        _migrate_legacy_account_sync(root, account_key, stats)
+        for other_key in _legacy_account_keys(root):
+            if other_key == account_key:
+                continue
+            try:
+                _migrate_legacy_account_sync(root, other_key, stats)
+            except (ValueError, OSError) as exc:
+                stats["failed"] += 1
+                _LOGGER.debug("Bill PDF move failed for another account folder: %s", exc.__class__.__name__)
+    return stats
+
+
+def _migrate_legacy_account_sync(root: Path, account_key: str, stats: dict[str, int]) -> None:
+    """Move one account's PDFs out of ``www/`` and add the counts to ``stats``."""
     www_root = root / _LEGACY_WWW_DIR
     legacy_dir = www_root / _BILL_PDF_DIR / account_key / _BILLS_SUBDIR
     if legacy_dir.is_symlink() or not legacy_dir.is_dir():
-        return stats
+        return
     resolved_legacy = legacy_dir.resolve()
     if not resolved_legacy.is_relative_to(www_root.resolve()):
         raise ValueError("legacy bill PDF path escapes www")
@@ -472,4 +518,3 @@ def _migrate_legacy_bill_pdfs_sync(root: Path, account_key: str) -> dict[str, in
             directory.rmdir()
         except OSError:
             break
-    return stats

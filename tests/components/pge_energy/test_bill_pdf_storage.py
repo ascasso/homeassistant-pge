@@ -215,16 +215,55 @@ def test_migration_without_www_is_a_no_op(tmp_path: Path):
     assert not (tmp_path / "www").exists()
 
 
-def test_migration_touches_only_its_own_account(tmp_path: Path):
+def test_migration_also_moves_other_accounts_left_under_www(tmp_path: Path):
+    """A removed or disabled entry never runs setup, so its folder is swept too."""
     (_legacy_dir(tmp_path) / FILENAME).write_bytes(PDF_BYTES)
     other = _legacy_dir(tmp_path, OTHER_KEY)
     (other / FILENAME).write_bytes(PDF_BYTES + b"other")
 
-    _migrate_legacy_bill_pdfs_sync(tmp_path, ACCOUNT_KEY)
+    stats = _migrate_legacy_bill_pdfs_sync(tmp_path, ACCOUNT_KEY)
 
-    assert (other / FILENAME).read_bytes() == PDF_BYTES + b"other"
-    assert not _bills_dir(tmp_path, OTHER_KEY).exists()
-    assert not (tmp_path / "www" / "pge_energy" / ACCOUNT_KEY).exists()
+    assert stats == {"moved": 2, "already_present": 0, "failed": 0, "left": 0}
+    assert (_bills_dir(tmp_path) / FILENAME).read_bytes() == PDF_BYTES
+    assert (_bills_dir(tmp_path, OTHER_KEY) / FILENAME).read_bytes() == PDF_BYTES + b"other"
+    # The integration's folder is gone; www/ itself belongs to the user and stays.
+    assert not (tmp_path / "www" / "pge_energy").exists()
+    assert (tmp_path / "www").is_dir()
+    # The sibling entry's own setup then finds nothing left to do.
+    assert _migrate_legacy_bill_pdfs_sync(tmp_path, OTHER_KEY) == {
+        "moved": 0,
+        "already_present": 0,
+        "failed": 0,
+        "left": 0,
+    }
+
+
+def test_migration_sweeps_other_accounts_when_its_own_folder_is_gone(tmp_path: Path):
+    other = _legacy_dir(tmp_path, OTHER_KEY)
+    (other / FILENAME).write_bytes(PDF_BYTES)
+    (tmp_path / "www" / "pge_energy" / "notes.txt").write_text("not ours")
+
+    stats = _migrate_legacy_bill_pdfs_sync(tmp_path, ACCOUNT_KEY)
+
+    assert stats["moved"] == 1
+    assert (_bills_dir(tmp_path, OTHER_KEY) / FILENAME).read_bytes() == PDF_BYTES
+    assert not (tmp_path / "www" / "pge_energy" / OTHER_KEY).exists()
+    # A file the integration did not write stays, and so does its folder.
+    assert (tmp_path / "www" / "pge_energy" / "notes.txt").read_text() == "not ours"
+
+
+def test_migration_skips_a_symlinked_account_folder(tmp_path: Path):
+    outside = tmp_path / "outside" / "bills"
+    outside.mkdir(parents=True)
+    (outside / FILENAME).write_bytes(PDF_BYTES)
+    legacy_root = tmp_path / "www" / "pge_energy"
+    legacy_root.mkdir(parents=True)
+    (legacy_root / OTHER_KEY).symlink_to(outside.parent, target_is_directory=True)
+
+    stats = _migrate_legacy_bill_pdfs_sync(tmp_path, ACCOUNT_KEY)
+
+    assert stats == {"moved": 0, "already_present": 0, "failed": 0, "left": 0}
+    assert (outside / FILENAME).read_bytes() == PDF_BYTES
 
 
 def test_migration_keeps_the_old_file_when_the_copy_fails(tmp_path: Path):
