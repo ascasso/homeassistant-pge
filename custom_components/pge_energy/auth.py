@@ -463,10 +463,9 @@ class PGEAuthManager:
         self._cognito_rate_limit_until = until
         set_shared_cognito_rate_limit_until(self._hass, self._email, until)
         _LOGGER.warning(
-            "PGE Cognito rate-limit cooldown until %s (%.0fs) for %s",
+            "PGE Cognito rate-limit cooldown until %s (%.0fs)",
             until.isoformat(),
             delay,
-            normalize_auth_email(self._email) or "unknown",
         )
         callback = self.on_cognito_rate_limited
         if callback is not None:
@@ -527,11 +526,7 @@ class PGEAuthManager:
             budget.unaccepted_renewals = min(budget.unaccepted_renewals, TOKEN_RENEWAL_MAX_UNACCEPTED - 1)
         age = budget.token_age(rejected_token)
         if age is not None and age < TOKEN_FRESH_WINDOW_SECONDS:
-            _LOGGER.warning(
-                "PGE rejected a token obtained %.0fs ago; not logging in again for %s",
-                age,
-                normalize_auth_email(self._email) or "unknown",
-            )
+            _LOGGER.warning("PGE rejected a token obtained %.0fs ago; not logging in again", age)
             raise PGETokenRejectedError(
                 f"PGE rejected a token obtained {age:.0f}s ago",
                 retry_after=TOKEN_FRESH_WINDOW_SECONDS - age,
@@ -539,10 +534,9 @@ class PGEAuthManager:
         if budget.unaccepted_renewals >= TOKEN_RENEWAL_MAX_UNACCEPTED:
             budget.renewal_cooldown_until = _monotonic() + TOKEN_RENEWAL_COOLDOWN_SECONDS
             _LOGGER.warning(
-                "PGE rejected %s renewed token(s) in a row with no accepted request; pausing logins for %.0fs for %s",
+                "PGE rejected %s renewed token(s) in a row with no accepted request; pausing logins for %.0fs",
                 budget.unaccepted_renewals,
                 TOKEN_RENEWAL_COOLDOWN_SECONDS,
-                normalize_auth_email(self._email) or "unknown",
             )
             raise PGETokenRejectedError(
                 f"PGE keeps rejecting new tokens; logins paused for {TOKEN_RENEWAL_COOLDOWN_SECONDS:.0f}s",

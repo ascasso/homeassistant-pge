@@ -69,7 +69,7 @@ Fixtures:
 - Usage GraphQL authentication is classified to a fixed category (`unauthenticated`, rejected access token, or generic authentication). The server message is not copied into the exception, because it can contain emails, ids, tokens, or passwords.
 - Poll `update_interval` stretches to remaining cooldown when longer than the normal/catch-up schedule.
 - Concurrent `force_renew` waiters coalesce onto one Cognito login when a peer already replaced the token.
-- Renewals after a rejected token are limited by the login budget; see `ARCHITECTURE.md`, Login budget.
+- Renewals after a rejected token are limited by the login budget; see `ARCHITECTURE.md`, Login budget. A poll that the budget stops (`PGETokenRejectedError`) keeps retained data and does not request reauth, because the login itself worked.
 
 ## Documentation status (checked 2026-12-02)
 

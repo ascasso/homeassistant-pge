@@ -181,7 +181,6 @@ CATCHUP_RETRY_HOURS = 2
 # Live probe (2026-07-29): TooManyRequestsException under ~20-way parallel USER_PASSWORD_AUTH;
 # no Retry-After header. Password lockout message is NotAuthorizedException
 # "Password attempts exceeded" after 5 wrong passwords (AWS exponential lockout, max ~15m).
-COGNITO_RATE_LIMIT_UNTIL_KEY = "cognito_rate_limit_until"
 COGNITO_RATE_LIMIT_DEFAULT_SECONDS = 60.0
 COGNITO_RATE_LIMIT_LOCKOUT_SECONDS = 900.0
 COGNITO_RATE_LIMIT_MAX_SECONDS = 900.0

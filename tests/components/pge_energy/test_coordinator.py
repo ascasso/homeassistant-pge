@@ -15,6 +15,7 @@ from custom_components.pge_energy.exceptions import (
     PGECaptchaUnsupportedError,
     PGEConnectionError,
     PGESchemaError,
+    PGETokenRejectedError,
 )
 from custom_components.pge_energy.models import UsageInterval, UsageResolution, UsageResponse
 from custom_components.pge_energy.statistics import ImportBaselineResult
@@ -1154,6 +1155,94 @@ async def test_poll_captcha_keeps_data_without_reauth(where):
     else:
         assert coord.client.get_usage.await_count == 1
         coord.auth_manager.force_renew.assert_not_called()
+
+
+_TOKEN_REJECTED_REASON = "PGE rejected a token obtained 3s ago"
+_TOKEN_REJECTED_DETAIL = f"Authentication failed: {_TOKEN_REJECTED_REASON} [PGETokenRejectedError]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["initial", "proactive", "renew"])
+async def test_poll_rejected_token_keeps_data_without_reauth(where):
+    """The login budget stopping a poll is not a reason to ask for the password."""
+    coord = _make_coordinator(auth_mode="credential")
+    prior = _retain_usage(coord)
+    tasks = _bind_reauth(coord)
+    rejected = PGETokenRejectedError(_TOKEN_REJECTED_REASON, retry_after=57.0)
+    if where == "initial":
+        coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=rejected)
+    elif where == "proactive":
+        coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=["tok", rejected])
+    else:
+        coord.client.get_usage = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
+        coord.auth_manager.force_renew = AsyncMock(side_effect=rejected)
+
+    try:
+        data = await coord._async_update_data()
+    finally:
+        await _drain(tasks)
+
+    assert data["stale"] is True
+    assert data["intervals"] == prior
+    assert coord.recent_intervals == prior
+    assert coord.lifetime_energy_kwh == 123.0
+    assert tasks == []
+    coord.hass.config_entries.flow.async_init.assert_not_called()
+    assert coord._reauth_requested is False
+    assert coord._last_api_error == _TOKEN_REJECTED_DETAIL
+    if where == "renew":
+        assert coord.client.get_usage.await_count == 1
+        coord.auth_manager.force_renew.assert_awaited_once()
+    else:
+        coord.client.get_usage.assert_not_called()
+        coord.auth_manager.force_renew.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_plain_auth_error_after_renewal_still_asks_for_the_password():
+    """The contrast case: an auth error that is not a budget stop opens the prompt."""
+    coord = _make_coordinator(auth_mode="credential")
+    _retain_usage(coord)
+    tasks = _bind_reauth(coord)
+    coord.client.get_usage = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
+    coord.auth_manager.force_renew = AsyncMock(side_effect=PGEAuthenticationError("PGE login not authorized"))
+
+    try:
+        data = await coord._async_update_data()
+    finally:
+        await _drain(tasks)
+
+    assert data["stale"] is True
+    coord.hass.config_entries.flow.async_init.assert_awaited_once()
+    assert coord._reauth_requested is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["initial", "renew"])
+async def test_rejected_token_without_retained_state_is_update_failure(where):
+    """With nothing downloaded yet it is a failed update, not a reauthentication."""
+    from homeassistant.exceptions import ConfigEntryAuthFailed
+
+    coord = _make_coordinator(auth_mode="credential")
+    tasks = _bind_reauth(coord)
+    coord.entry.async_start_reauth_if_available = MagicMock()
+    rejected = PGETokenRejectedError(_TOKEN_REJECTED_REASON, retry_after=57.0)
+    if where == "initial":
+        coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=rejected)
+    else:
+        coord.client.get_usage = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
+        coord.auth_manager.force_renew = AsyncMock(side_effect=rejected)
+
+    await coord._async_refresh(log_failures=False)
+    await _drain(tasks)
+
+    assert isinstance(coord.last_exception, UpdateFailed)
+    assert not isinstance(coord.last_exception, ConfigEntryAuthFailed)
+    assert _TOKEN_REJECTED_DETAIL in str(coord.last_exception)
+    assert tasks == []
+    coord.hass.config_entries.flow.async_init.assert_not_called()
+    coord.entry.async_start_reauth_if_available.assert_not_called()
+    assert coord.last_update_success is False
 
 
 @pytest.mark.asyncio

@@ -465,8 +465,8 @@ def _start_backfill_task(
 
 
 def _coordinator_for_entry(hass: HomeAssistant, entry_id: str) -> PGECoordinator | None:
-    # The domain dict also holds the tariff updater and the Cognito cooldown
-    # bucket, so only an account coordinator counts as a match.
+    # The domain dict also holds the tariff updater, so only an account
+    # coordinator counts as a match.
     coordinator = hass.data.get(DOMAIN, {}).get(entry_id)
     return coordinator if isinstance(coordinator, PGECoordinator) else None
 
@@ -552,7 +552,7 @@ def _async_setup_services(hass: HomeAssistant) -> None:
                 _LOGGER.error("Unknown entry_id for refresh: %s", entry_id)
             return
         for eid, coordinator in list(hass.data.get(DOMAIN, {}).items()):
-            # Skip the tariff updater and the cooldown bucket that share this dict.
+            # Skip the tariff updater, which shares this dict.
             if not isinstance(coordinator, PGECoordinator) or coordinator.sync_job_in_progress:
                 continue
             await async_start_manual_refresh(hass, eid)

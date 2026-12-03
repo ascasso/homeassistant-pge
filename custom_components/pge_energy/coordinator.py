@@ -55,6 +55,7 @@ from .exceptions import (
     PGEPasswordRejectedError,
     PGERateLimitError,
     PGESchemaError,
+    PGETokenRejectedError,
 )
 from .models import (
     DataFreshness,
@@ -1174,6 +1175,25 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             hard_exc=exc,
         )
 
+    async def _async_soft_fail_token_rejected(
+        self,
+        exc: PGETokenRejectedError,
+        *,
+        tracking: bool,
+    ) -> dict[str, Any]:
+        """Soft-fail a poll that the login budget stopped.
+
+        PGE rejected a token it had just issued, or logins are paused after
+        several such rejections. The login itself worked, so the stored
+        password is not the problem and the user is not asked for it.
+        """
+        return await self._async_soft_fail_poll(
+            self._auth_failure_message(exc),
+            tracking=tracking,
+            auth_failed=False,
+            hard_exc=exc,
+        )
+
     def _apply_post_poll_update_interval(self) -> None:
         """Prefer configured schedule, catch-up, or Cognito cooldown — whichever is later."""
         cognito_remaining = self.auth_manager.cognito_rate_limit_remaining_seconds()
@@ -1294,6 +1314,8 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         except PGEPasswordRejectedError as exc:
             return await self._async_soft_fail_password_rejected(exc, tracking=tracking)
+        except PGETokenRejectedError as exc:
+            return await self._async_soft_fail_token_rejected(exc, tracking=tracking)
         except PGEAuthenticationError as exc:
             return await self._async_soft_fail_poll(
                 self._auth_failure_message(exc),
@@ -1355,6 +1377,8 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             except PGEPasswordRejectedError as exc:
                 return await self._async_soft_fail_password_rejected(exc, tracking=tracking)
+            except PGETokenRejectedError as exc:
+                return await self._async_soft_fail_token_rejected(exc, tracking=tracking)
             except PGEAuthenticationError as exc:
                 return await self._async_soft_fail_poll(
                     self._auth_failure_message(exc),

@@ -177,8 +177,10 @@ async def test_non_admin_call_changes_nothing(hass: HomeAssistant, hass_read_onl
 def two_accounts(hass: HomeAssistant, services, started) -> tuple[FakeCoordinator, FakeCoordinator]:
     a, b = FakeCoordinator(hass, ENTRY_A), FakeCoordinator(hass, ENTRY_B)
     domain = hass.data[DOMAIN]
-    # The domain dict also holds the tariff updater and the Cognito cooldown
-    # bucket; the tariff updater sits between the accounts, as in a live setup.
+    # The domain dict also holds the tariff updater, which sits between the
+    # accounts as in a live setup. Before the login budget got its own
+    # hass.data key, the Cognito cooldown bucket was here too; keep one such
+    # entry, so any value that is not a coordinator is covered.
     domain[ENTRY_A] = a
     domain[f"{DOMAIN}_tariff_updater"] = object()
     domain["cognito_rate_limit_until"] = {"someone@example.com": 0.0}

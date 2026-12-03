@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import logging
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -146,6 +147,31 @@ async def test_consecutive_rejections_open_cooldown_then_allow_one_probe(clock):
         with pytest.raises(PGETokenRejectedError):
             await mgr.force_renew(rejected_token=token)
         assert login.await_count == TOKEN_RENEWAL_MAX_UNACCEPTED + 1
+
+
+@pytest.mark.asyncio
+async def test_budget_and_cooldown_warnings_do_not_name_the_login(clock, caplog):
+    """SECURITY.md lists email addresses under never log."""
+    caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy")
+    mgr = _manager("old", expires_at=_future(), email="Owner.Name@Example.com")
+    with patch(LOGIN, _login_mock()):
+        token = await mgr.force_renew(rejected_token="old")
+        with pytest.raises(PGETokenRejectedError):
+            await mgr.force_renew(rejected_token=token)
+        clock.advance(TOKEN_FRESH_WINDOW_SECONDS + 1)
+        token = await mgr.force_renew(rejected_token=token)
+        clock.advance(TOKEN_FRESH_WINDOW_SECONDS + 1)
+        with pytest.raises(PGETokenRejectedError):
+            await mgr.force_renew(rejected_token=token)
+    mgr.mark_cognito_rate_limited(120)
+
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any("PGE rejected a token obtained" in message for message in warnings)
+    assert any("pausing logins" in message for message in warnings)
+    assert any("rate-limit cooldown until" in message for message in warnings)
+    logged = caplog.text.lower()
+    assert "owner.name" not in logged
+    assert "example.com" not in logged
 
 
 @pytest.mark.asyncio
