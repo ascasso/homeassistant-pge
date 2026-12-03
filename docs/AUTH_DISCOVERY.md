@@ -46,6 +46,15 @@ Fixtures:
 - Poll `update_interval` stretches to remaining cooldown when longer than the normal/catch-up schedule.
 - Concurrent `force_renew` waiters coalesce onto one Cognito login when a peer already replaced the token.
 
+## Documentation status (checked 2026-12-02)
+
+A web search on that date found no PGE developer portal, API reference, or published schema for this API.
+
+- The API Evangelist listing ([apis.io](https://apis.io/apis/portland-general-electric/portland-general-electric-api/), [GitHub](https://github.com/api-evangelist/portland-general-electric)) is a third-party catalog entry, not PGE's. Its README says "This is not our API". It lists the base URL `https://api.portlandgeneral.com` but no endpoints, schema, or auth description, and the documentation host it names, `developer.portlandgeneral.com`, does not resolve (NXDOMAIN on public resolvers). Do not use it as a source.
+- `pge.com` and its Share My Data API belong to Pacific Gas and Electric in California, a different utility. Search results mix the two.
+
+Request shapes therefore come only from live capture and the portal's public assets.
+
 ## Related docs
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — runtime auth / soft-fail flows
