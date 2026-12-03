@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -626,6 +627,7 @@ async def async_login_or_refresh(
     password: str | None,
     refresh_credential: str | None,
     host_resolver: ApiHostResolver | None = None,
+    on_password_rejected: Callable[[], None] | None = None,
 ) -> PortalAuthResult:
     """Obtain a fresh Apigee bearer token.
 
@@ -649,6 +651,12 @@ async def async_login_or_refresh(
 
     Without a refresh credential the password-step error propagates unchanged.
     When the refresh credential fails too, the error keeps both causes.
+
+    ``on_password_rejected`` is called as soon as Cognito definitely rejects the
+    password, before the refresh credential is tried. The refresh can end in a
+    connection error, a throttle or a challenge, and each of those keeps its own
+    type and meaning; without the call the reject would be lost with it and the
+    caller would send the same password again at the next renewal.
     """
     if not email:
         raise PGEAuthenticationError("Email is required for PGE credential auth")
@@ -661,6 +669,8 @@ async def async_login_or_refresh(
             try:
                 auth_result = await _cognito_password_auth(session, email=email, password=password)
             except PGEPasswordRejectedError:
+                if on_password_rejected is not None:
+                    on_password_rejected()
                 if not refresh_credential:
                     raise
                 password_rejected = True

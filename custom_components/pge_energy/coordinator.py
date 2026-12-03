@@ -266,6 +266,10 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Keep a Cognito cooldown in the Store so a restart inside it does not
         # try another password login.
         auth_manager.on_cognito_rate_limited = self.note_cognito_rate_limited
+        # Write a password reject to the entry as soon as it is known. The
+        # renewal that found it can still fail for another reason, and no
+        # other write would follow before a restart.
+        auth_manager.on_password_rejected = self.persist_auth_to_entry
 
     @property
     def has_retained_state(self) -> bool:
@@ -1163,9 +1167,10 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> dict[str, Any]:
         """Soft-fail a poll whose renewal had no usable credential left.
 
-        The auth manager already stopped sending the password. Persist that now:
-        no token was renewed, so nothing else writes the entry, and a restart
-        would otherwise send the rejected password once more.
+        The auth manager already stopped sending the password and wrote that
+        to the entry when it learned of the reject. The write is repeated
+        here because it costs nothing when the entry already says so, and a
+        restart must never send the rejected password once more.
         """
         self.persist_auth_to_entry()
         return await self._async_soft_fail_poll(

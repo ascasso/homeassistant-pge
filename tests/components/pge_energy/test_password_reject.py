@@ -29,10 +29,13 @@ from custom_components.pge_energy.const import (
 from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
 from custom_components.pge_energy.exceptions import (
     PGEAuthenticationError,
+    PGECaptchaUnsupportedError,
+    PGEConnectionError,
     PGEPasswordRejectedError,
+    PGERateLimitError,
 )
 from custom_components.pge_energy.models import UsageResolution, UsageResponse
-from custom_components.pge_energy.portal_auth import PortalAuthResult
+from custom_components.pge_energy.portal_auth import PortalAuthResult, async_login_or_refresh
 from custom_components.pge_energy.statistics import ImportBaselineResult
 from custom_components.pge_energy.store import ImportStoreData
 from custom_components.pge_energy.time_util import local_day_bounds, today_local
@@ -396,12 +399,20 @@ class _Portal:
     """Cognito stand-in below ``async_login_or_refresh``: counts what was sent.
 
     ``password_error`` is what the Cognito password step raises; ``None`` means
-    Cognito accepted the password.
+    Cognito accepted the password. ``refresh_error`` is what the refresh step
+    raises while it is set (a connection error, a throttle, a challenge).
     """
 
-    def __init__(self, *, password_error: Exception | None = None, refresh_ok: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        password_error: Exception | None = None,
+        refresh_ok: bool = True,
+        refresh_error: Exception | None = None,
+    ) -> None:
         self.password_error = password_error
         self.refresh_ok = refresh_ok
+        self.refresh_error = refresh_error
         self.passwords: list[str] = []
         self.refreshes: list[str] = []
 
@@ -416,6 +427,8 @@ class _Portal:
 
     async def refresh(self, _session, *, refresh_credential, host_resolver=None):
         self.refreshes.append(refresh_credential)
+        if self.refresh_error is not None:
+            raise self.refresh_error
         if not self.refresh_ok:
             raise PGEAuthenticationError("PGE refresh credential rejected")
         return _result(token=f"rf-bearer-{len(self.refreshes)}")
@@ -551,16 +564,162 @@ async def test_accepted_password_still_resets_the_reauth_latch():
     assert coord.entry.data[CONF_PASSWORD_REJECTED] is False
 
 
-# --- A refusal that is not a definite reject keeps the refresh fallback -------
-
-_REFUSAL_CAUSES = ["PGE account appears locked", "PGE account appears disabled", "PGE login not authorized"]
-
-
 def _retain(coord: PGECoordinator) -> list:
     prior = _full_day_intervals(today_local() - timedelta(days=1))
     coord._recent_intervals = list(prior)
     coord.data = {"intervals": list(prior), "failed_days": []}
     return prior
+
+
+# --- The reject is kept when the refresh then fails for another reason --------
+
+_OTHER_REFRESH_FAILURES = [
+    PGEConnectionError("PGE API unreachable"),
+    PGERateLimitError("PGE Cognito rate limited", retry_after=60.0),
+    PGECaptchaUnsupportedError("PGE login requires CAPTCHA/device challenge; unsupported"),
+]
+_OTHER_REFRESH_IDS = ["connection", "throttle", "challenge"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh_error", _OTHER_REFRESH_FAILURES, ids=_OTHER_REFRESH_IDS)
+async def test_login_reports_the_reject_before_a_refresh_that_fails_for_another_reason(refresh_error):
+    portal = _Portal(password_error=_WRONG_PASSWORD, refresh_error=refresh_error)
+    seen: list[str] = []
+    with portal.patches(), pytest.raises(type(refresh_error)) as err:
+        await async_login_or_refresh(
+            email=EMAIL,
+            password=OLD_PASSWORD,
+            refresh_credential=REFRESH,
+            on_password_rejected=lambda: seen.append("rejected"),
+        )
+    # The refresh error keeps its own type and meaning (cooldown, challenge) ...
+    assert err.value is refresh_error
+    # ... and the caller still learned that the password was rejected.
+    assert seen == ["rejected"]
+    assert portal.passwords == [OLD_PASSWORD]
+    assert portal.refreshes == [REFRESH]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh", [REFRESH, None], ids=["refresh works", "no refresh credential"])
+async def test_login_reports_a_reject_once_in_the_ordinary_cases(refresh):
+    portal = _Portal(password_error=_WRONG_PASSWORD)
+    seen: list[str] = []
+    with portal.patches():
+        if refresh is None:
+            with pytest.raises(PGEPasswordRejectedError):
+                await async_login_or_refresh(
+                    email=EMAIL,
+                    password=OLD_PASSWORD,
+                    refresh_credential=None,
+                    on_password_rejected=lambda: seen.append("rejected"),
+                )
+        else:
+            result = await async_login_or_refresh(
+                email=EMAIL,
+                password=OLD_PASSWORD,
+                refresh_credential=refresh,
+                on_password_rejected=lambda: seen.append("rejected"),
+            )
+            assert result.password_rejected is True
+    assert seen == ["rejected"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("password_error", [None, PGEAuthenticationError("PGE account appears locked")])
+async def test_login_does_not_report_a_reject_without_one(password_error):
+    portal = _Portal(password_error=password_error)
+    seen: list[str] = []
+    with portal.patches():
+        result = await async_login_or_refresh(
+            email=EMAIL,
+            password=OLD_PASSWORD,
+            refresh_credential=REFRESH,
+            on_password_rejected=lambda: seen.append("rejected"),
+        )
+    assert seen == []
+    assert result.password_rejected is False
+
+
+@pytest.mark.asyncio
+async def test_manager_keeps_the_reject_when_the_refresh_has_no_connection():
+    portal = _Portal(password_error=_WRONG_PASSWORD, refresh_error=PGEConnectionError("PGE API unreachable"))
+    mgr = _manager()
+    saved: list[bool] = []
+    mgr.on_password_rejected = lambda: saved.append(mgr.persistable_auth_data()[CONF_PASSWORD_REJECTED])
+    with portal.patches():
+        with pytest.raises(PGEConnectionError):
+            await mgr.ensure_valid_token(force=True)
+        assert mgr.password_rejected is True
+        # The owner of the entry was told at once, with the flag already set.
+        assert saved == [True]
+        portal.refresh_error = None
+        await mgr.ensure_valid_token(force=True)
+        await mgr.force_renew()
+    # The rejected password went out once and never again.
+    assert portal.passwords == [OLD_PASSWORD]
+    assert portal.refreshes == [REFRESH, REFRESH, REFRESH]
+    assert saved == [True]
+
+
+@pytest.mark.asyncio
+async def test_manager_keeps_the_reject_when_the_refresh_is_throttled():
+    portal = _Portal(
+        password_error=_WRONG_PASSWORD,
+        refresh_error=PGERateLimitError("PGE Cognito rate limited", retry_after=60.0),
+    )
+    mgr = _manager()
+    with portal.patches(), pytest.raises(PGERateLimitError):
+        await mgr.ensure_valid_token(force=True)
+    assert mgr.password_rejected is True
+    assert mgr.persistable_auth_data()[CONF_PASSWORD_REJECTED] is True
+    # The throttle still opens its cooldown.
+    assert mgr.cognito_rate_limit_remaining_seconds() > 0
+
+
+@pytest.mark.asyncio
+async def test_a_failing_save_does_not_break_the_login_path():
+    portal = _Portal(password_error=_WRONG_PASSWORD)
+    mgr = _manager()
+    mgr.on_password_rejected = MagicMock(side_effect=RuntimeError("entry gone"))
+    with portal.patches():
+        await mgr.ensure_valid_token(force=True)
+    assert mgr.password_rejected is True
+    assert mgr.access_token == "rf-bearer-1"
+
+
+@pytest.mark.asyncio
+async def test_poll_writes_the_reject_to_the_entry_even_when_the_refresh_fails(caplog):
+    """Review finding on fork pull request 59."""
+    caplog.set_level(logging.DEBUG)
+    portal = _Portal(password_error=_WRONG_PASSWORD, refresh_error=PGEConnectionError("PGE API unreachable"))
+    coord = _coordinator(_manager())
+    prior = _retain(coord)
+    with portal.patches():
+        first = await _poll(coord)
+        # The poll failed on the connection, so no prompt yet ...
+        assert first["stale"] is True
+        assert coord.recent_intervals == prior
+        coord.hass.config_entries.flow.async_init.assert_not_awaited()
+        # ... but the entry already says not to send this password again.
+        assert coord.entry.data[CONF_PASSWORD_REJECTED] is True
+        assert coord.entry.data[CONF_PASSWORD] == OLD_PASSWORD
+
+        portal.refresh_error = None
+        second = await _poll(coord)
+
+    assert portal.passwords == [OLD_PASSWORD]
+    assert portal.refreshes == [REFRESH, REFRESH]
+    assert second.get("stale") is not True
+    coord.hass.config_entries.flow.async_init.assert_awaited_once()
+    assert len(_reject_warnings(caplog)) == 1
+    _assert_no_secrets(caplog, coord)
+
+
+# --- A refusal that is not a definite reject keeps the refresh fallback -------
+
+_REFUSAL_CAUSES = ["PGE account appears locked", "PGE account appears disabled", "PGE login not authorized"]
 
 
 @pytest.mark.asyncio

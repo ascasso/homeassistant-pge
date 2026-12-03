@@ -254,6 +254,8 @@ class PGEAuthManager:
         self._private_login_budget = LoginBudget()
         # Set by the coordinator to persist a Cognito cooldown in its Store.
         self.on_cognito_rate_limited: Callable[[datetime], None] | None = None
+        # Set by the coordinator to write a password reject to the entry at once.
+        self.on_password_rejected: Callable[[], None] | None = None
         self._encrypted_person_id = encrypted_person_id
         self._account_id = account_id
         self._email = email
@@ -613,6 +615,19 @@ class PGEAuthManager:
             self._note_login(forced_by_rejection=True)
             return self._token.access_token
 
+    def _remember_password_rejected(self) -> None:
+        """Stop sending the stored password and let the owner of the entry save that."""
+        if self._password_rejected:
+            return
+        self._password_rejected = True
+        callback = self.on_password_rejected
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception as exc:  # noqa: BLE001 - saving must never break the login path
+            _LOGGER.debug("Could not persist the PGE password reject: %s", type(exc).__name__)
+
     async def _async_renew_credential(self) -> None:
         """Renew access token using stored email/password (preferred) or refresh.
 
@@ -641,16 +656,20 @@ class PGEAuthManager:
                 password=password,
                 refresh_credential=self._refresh_credential,
                 host_resolver=self.host_resolver,
+                # Called before the refresh credential is tried, so the reject
+                # is kept whatever the refresh ends in (connection error,
+                # throttle, challenge).
+                on_password_rejected=self._remember_password_rejected,
             )
         except PGERateLimitError as exc:
             self.mark_cognito_rate_limited(exc.retry_after)
             raise
         except PGEPasswordRejectedError:
-            self._password_rejected = True
+            self._remember_password_rejected()
             raise
 
         if result.password_rejected:
-            self._password_rejected = True
+            self._remember_password_rejected()
         self._token = PGEToken(
             access_token=result.access_token,
             expires_at=result.expires_at,
