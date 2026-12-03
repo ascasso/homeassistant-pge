@@ -755,7 +755,7 @@ bash scripts/run_tests.sh
 
 Local CLI testing reuses the production `api` / `auth` / `portal_auth` modules with an opt-in `.env` (gitignored, never auto-loaded): [`docs/LIVE_TESTING.md`](docs/LIVE_TESTING.md).
 
-A merge to `main` publishes the HACS release. The Release workflow waits until CI and Prek succeeded for that push, then publishes the manifest version as Latest. The pull request must bump that version first, because HACS will not offer a tag that already exists.
+Development happens on `develop`. A merge of `develop` into `stable` publishes the HACS release. The Release workflow waits until CI and Prek succeeded for that push, then publishes the manifest version as Latest. Bump that version on `develop` first, because HACS will not offer a tag that already exists.
 
 ## Security
 

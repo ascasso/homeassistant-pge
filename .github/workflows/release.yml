@@ -2,7 +2,7 @@ name: Release
 
 on:
   push:
-    branches: [main]
+    branches: [stable]
 
 permissions:
   contents: write
@@ -46,7 +46,7 @@ jobs:
           for _ in $(seq 1 40); do
             status="$(gh api --method GET --paginate --slurp \
               "repos/$GITHUB_REPOSITORY/actions/runs" \
-              -f head_sha="$RELEASE_SHA" -f event=push -f branch=main -F per_page=100 \
+              -f head_sha="$RELEASE_SHA" -f event=push -f branch=stable -F per_page=100 \
               | python3 scripts/check_release_ci.py --status "$RELEASE_SHA")"
             case "$status" in
               ready) exit 0 ;;
@@ -67,8 +67,8 @@ jobs:
           VERSION="$(python3 -c "import json; print(json.load(open('custom_components/pge_energy/manifest.json'))['version'])")"
           CONST_VERSION="$(python3 -c "import pathlib,re; s=pathlib.Path('custom_components/pge_energy/const.py').read_text(); print(re.search(r'^VERSION = \"([^\"]+)\"', s, re.M).group(1))")"
           test "$VERSION" = "$CONST_VERSION"
-          git fetch origin main --no-tags
-          git merge-base --is-ancestor "$RELEASE_SHA" origin/main
+          git fetch origin stable --no-tags
+          git merge-base --is-ancestor "$RELEASE_SHA" origin/stable
           git fetch --tags origin
           TAG="v$VERSION"
           if git rev-parse --verify -q "refs/tags/$TAG^{commit}" >/dev/null; then
@@ -106,7 +106,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add custom_components/pge_energy/const.py custom_components/pge_energy/manifest.json custom_components/pge_energy/frontend README.md
           git commit -m "Release v$NEXT"
-          git push origin "HEAD:main"
+          git push origin "HEAD:stable"
           NEW="$(git rev-parse HEAD)"
           NOTES="release_notes_v${NEXT}.md"
           if [[ ! -f "$NOTES" ]]; then

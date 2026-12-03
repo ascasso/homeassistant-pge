@@ -114,7 +114,7 @@ Bare `homeassistant.restart` from the UI **exits** this process (no Supervisor) 
 
 | Module | Role |
 | ------ | ---- |
-| `.github/workflows/release.yml` | Publishes a HACS Latest release on every push to `main`. It waits for green CI and Prek on that SHA. A new manifest version is published at that commit. An already-published version is bumped one patch and published by the next run. |
+| `.github/workflows/release.yml` | Publishes a HACS Latest release on every push to `stable`, the fork's release branch. It waits for green CI and Prek on that SHA. A new manifest version is published at that commit. An already-published version is bumped one patch and published by the next run. |
 | `portal_auth.py` | Email/password login/refresh (Cognito + Apigee) |
 | `auth.py` | Auth manager, snapshots, immutable account key + encrypted billing ids |
 | `api.py` | GraphQL client + monthly paging + error classification |
