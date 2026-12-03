@@ -47,12 +47,15 @@ from .const import (
 from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
 from .exceptions import (
     PGEAuthenticationError,
+    PGECaptchaUnsupportedError,
     PGEConnectionError,
     PGEDiscoveryIncompleteError,
     PGEGraphQLError,
     PGEMfaUnsupportedError,
+    PGEPasswordRejectedError,
     PGERateLimitError,
     PGESchemaError,
+    PGETokenRejectedError,
 )
 from .models import (
     DataFreshness,
@@ -245,6 +248,8 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._initial_refresh_suppressed = False
         # Debounce reauth flows so a flapping Cognito blip does not spam the UI.
         self._reauth_requested = False
+        # The password-reject warning is logged once per coordinator.
+        self._password_reject_reported = False
 
         super().__init__(
             hass,
@@ -258,6 +263,13 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.tod = TodPricingCoordinator(hass, entry, self)
         # Peak Time Rebate event coordinator (manual schedule + detection).
         self.ptr = PtrEventCoordinator(hass, entry, self)
+        # Keep a Cognito cooldown in the Store so a restart inside it does not
+        # try another password login.
+        auth_manager.on_cognito_rate_limited = self.note_cognito_rate_limited
+        # Write a password reject to the entry as soon as it is known. The
+        # renewal that found it can still fail for another reason, and no
+        # other write would follow before a restart.
+        auth_manager.on_password_rejected = self.persist_auth_to_entry
 
     @property
     def has_retained_state(self) -> bool:
@@ -945,6 +957,44 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # options change, so this write does not schedule another setup.
         self.hass.config_entries.async_update_entry(self.entry, data=merged)
 
+    def note_cognito_rate_limited(self, until: datetime) -> None:
+        """Record a Cognito cooldown in the Store; the save runs in the background.
+
+        Called from inside the login path, so it never raises and never waits.
+        """
+        if self._retired:
+            return
+        self._import_store.cognito_rate_limit_until = until.isoformat()
+        save = self._async_save_cognito_rate_limit()
+        try:
+            self.hass.async_create_background_task(
+                save,
+                name=f"{DOMAIN}_cognito_cooldown_save_{self.entry.entry_id[:8]}",
+                eager_start=False,
+            )
+        except Exception as exc:  # noqa: BLE001 - e.g. Home Assistant shutting down
+            save.close()
+            _LOGGER.debug("PGE Cognito cooldown save not scheduled: %s", exc)
+
+    async def _async_save_cognito_rate_limit(self) -> None:
+        if self._retired:
+            return
+        try:
+            await async_save_import_state(self.hass, self.entry.entry_id, self._import_store, critical=False)
+        except Exception as exc:  # noqa: BLE001 - losing it costs at most one login after a restart
+            _LOGGER.debug("PGE Cognito cooldown save failed: %s", exc)
+
+    def restore_cognito_rate_limit(self) -> None:
+        """Re-apply a Cognito cooldown saved before a restart, when it is still running."""
+        until = _parse_store_dt(self._import_store.cognito_rate_limit_until)
+        if until is None or until.tzinfo is None:
+            self._import_store.cognito_rate_limit_until = None
+            return
+        if self.auth_manager.restore_cognito_rate_limit_until(until):
+            _LOGGER.info("PGE Cognito cooldown restored until %s", until.isoformat())
+            return
+        self._import_store.cognito_rate_limit_until = None
+
     async def async_get_usage_with_auth_retry(
         self,
         start: datetime,
@@ -957,14 +1007,16 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Keeps the surrounding sync/backfill job running across mid-request
         token expiry by renewing under the auth lock and retrying once.
         """
-        await self.auth_manager.ensure_valid_token()
+        sent_token = await self.auth_manager.ensure_valid_token()
         self.persist_auth_to_entry()
         try:
             return await self.client.get_usage(resolution, start, end, self.account_key)
+        except (PGECaptchaUnsupportedError, PGEMfaUnsupportedError):
+            raise
         except PGEAuthenticationError:
             if self.auth_manager.auth_mode != "credential":
                 raise
-            await self.auth_manager.force_renew()
+            await self.auth_manager.force_renew(rejected_token=sent_token)
             self.persist_auth_to_entry()
             return await self.client.get_usage(resolution, start, end, self.account_key)
 
@@ -974,14 +1026,16 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         end: datetime,
     ):
         """Monthly paged fetch with the same renew+retry semantics as hourly."""
-        await self.auth_manager.ensure_valid_token()
+        sent_token = await self.auth_manager.ensure_valid_token()
         self.persist_auth_to_entry()
         try:
             return await self.client.get_monthly_usage_paged(start, end, self.account_key)
+        except (PGECaptchaUnsupportedError, PGEMfaUnsupportedError):
+            raise
         except PGEAuthenticationError:
             if self.auth_manager.auth_mode != "credential":
                 raise
-            await self.auth_manager.force_renew()
+            await self.auth_manager.force_renew(rejected_token=sent_token)
             self.persist_auth_to_entry()
             return await self.client.get_monthly_usage_paged(start, end, self.account_key)
 
@@ -1040,6 +1094,10 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         When retained usage/billing/history exists, return the previous payload
         so entities stay available. Only raise when there is nothing to show yet
         (first setup) or MFA permanently blocks the account.
+
+        CAPTCHA passes auth_failed=False. A device challenge stops this attempt
+        but is not evidence the stored password is wrong, so it must not open
+        a credential reauth flow or clear one that is already pending.
         """
         self._last_api_error = message
         if tracking:
@@ -1066,6 +1124,80 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if auth_failed:
             raise ConfigEntryAuthFailed(message) from hard_exc
         raise UpdateFailed(message) from hard_exc
+
+    @staticmethod
+    def _auth_failure_message(exc: BaseException) -> str:
+        """Safe cause plus class. Integration-authored messages only; no traceback."""
+        reason = str(exc).strip() or type(exc).__name__
+        return f"Authentication failed: {reason} [{type(exc).__name__}]"
+
+    @staticmethod
+    def _captcha_failure_message(exc: BaseException) -> str:
+        reason = str(exc).strip() or type(exc).__name__
+        return (
+            "Automated login cannot complete this CAPTCHA/device challenge; "
+            "re-entering the same password will not resolve it. "
+            f"{reason} [{type(exc).__name__}]"
+        )
+
+    def _note_password_rejected(self) -> None:
+        """Tell the user once that PGE refused the stored password.
+
+        Polls keep working on the refresh credential, so nothing else would
+        surface the problem until that credential expires too. The reauth
+        latch stays set while the reject is remembered, so this opens one
+        prompt, not one per poll.
+        """
+        if not self._password_reject_reported:
+            self._password_reject_reported = True
+            _LOGGER.warning(
+                "PGE rejected the stored password for entry %s. Polls continue on the "
+                "refresh credential and the password is not sent again. Enter the "
+                "current password in the reauthentication prompt or in Configure > "
+                "Update credentials",
+                str(self.entry.entry_id)[:8],
+            )
+        self._request_reauth()
+
+    async def _async_soft_fail_password_rejected(
+        self,
+        exc: PGEPasswordRejectedError,
+        *,
+        tracking: bool,
+    ) -> dict[str, Any]:
+        """Soft-fail a poll whose renewal had no usable credential left.
+
+        The auth manager already stopped sending the password and wrote that
+        to the entry when it learned of the reject. The write is repeated
+        here because it costs nothing when the entry already says so, and a
+        restart must never send the rejected password once more.
+        """
+        self.persist_auth_to_entry()
+        return await self._async_soft_fail_poll(
+            self._auth_failure_message(exc),
+            tracking=tracking,
+            auth_failed=True,
+            hard_exc=exc,
+        )
+
+    async def _async_soft_fail_token_rejected(
+        self,
+        exc: PGETokenRejectedError,
+        *,
+        tracking: bool,
+    ) -> dict[str, Any]:
+        """Soft-fail a poll that the login budget stopped.
+
+        PGE rejected a token it had just issued, or logins are paused after
+        several such rejections. The login itself worked, so the stored
+        password is not the problem and the user is not asked for it.
+        """
+        return await self._async_soft_fail_poll(
+            self._auth_failure_message(exc),
+            tracking=tracking,
+            auth_failed=False,
+            hard_exc=exc,
+        )
 
     def _apply_post_poll_update_interval(self) -> None:
         """Prefer configured schedule, catch-up, or Cognito cooldown — whichever is later."""
@@ -1149,13 +1281,27 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             force_login = self.auth_manager.auth_mode == "credential" and not backfill_running
             await self.auth_manager.ensure_valid_token(force=force_login)
             self.persist_auth_to_entry()
-            self._reauth_requested = False
+            if self.auth_manager.password_rejected:
+                # This token came from the refresh credential. Keep the reauth
+                # latch set, or every poll would open a new prompt.
+                self._note_password_rejected()
+            else:
+                self._reauth_requested = False
         except PGEMfaUnsupportedError as exc:
             # MFA is unsupported permanently — surface reauth/setup failure.
             if tracking:
                 self.fail_sync_job(str(exc))
                 await self.async_persist_sync_progress()
             raise ConfigEntryAuthFailed(str(exc)) from exc
+        except PGECaptchaUnsupportedError as exc:
+            # Challenge blocks authenticated progress. It does not prove the
+            # password is wrong, so keep history and do not prompt for it.
+            return await self._async_soft_fail_poll(
+                self._captcha_failure_message(exc),
+                tracking=tracking,
+                auth_failed=False,
+                hard_exc=exc,
+            )
         except PGEDiscoveryIncompleteError as exc:
             return await self._async_soft_fail_poll(
                 str(exc),
@@ -1171,9 +1317,13 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 auth_failed=False,
                 hard_exc=exc,
             )
+        except PGEPasswordRejectedError as exc:
+            return await self._async_soft_fail_password_rejected(exc, tracking=tracking)
+        except PGETokenRejectedError as exc:
+            return await self._async_soft_fail_token_rejected(exc, tracking=tracking)
         except PGEAuthenticationError as exc:
             return await self._async_soft_fail_poll(
-                "Authentication failed",
+                self._auth_failure_message(exc),
                 tracking=tracking,
                 auth_failed=True,
                 hard_exc=exc,
@@ -1215,9 +1365,28 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             iso = day.isoformat()
             try:
                 response = await self.async_get_usage_with_auth_retry(day_start, request_end)
+            except PGEMfaUnsupportedError as exc:
+                # A 401 renewal inside this loop never reaches the poll-start
+                # handler. MFA is permanent, so fail the same way it does there
+                # instead of soft-failing as an ordinary credential error.
+                if tracking:
+                    self.fail_sync_job(str(exc))
+                    await self.async_persist_sync_progress()
+                raise ConfigEntryAuthFailed(str(exc)) from exc
+            except PGECaptchaUnsupportedError as exc:
+                return await self._async_soft_fail_poll(
+                    self._captcha_failure_message(exc),
+                    tracking=tracking,
+                    auth_failed=False,
+                    hard_exc=exc,
+                )
+            except PGEPasswordRejectedError as exc:
+                return await self._async_soft_fail_password_rejected(exc, tracking=tracking)
+            except PGETokenRejectedError as exc:
+                return await self._async_soft_fail_token_rejected(exc, tracking=tracking)
             except PGEAuthenticationError as exc:
                 return await self._async_soft_fail_poll(
-                    "Authentication failed",
+                    self._auth_failure_message(exc),
                     tracking=tracking,
                     auth_failed=True,
                     hard_exc=exc,

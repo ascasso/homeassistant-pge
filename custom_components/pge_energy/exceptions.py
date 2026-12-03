@@ -6,6 +6,18 @@ class PGEAuthenticationError(PGEError):
     pass
 
 
+class PGETokenRejectedError(PGEAuthenticationError):
+    """PGE rejected a token this process just obtained, or forced renewals are paused.
+
+    Raised instead of logging in again, so a persistent rejection cannot turn
+    into one login per request.
+    """
+
+    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 class PGEAuthorizationError(PGEError):
     pass
 
@@ -46,6 +58,17 @@ class PGEMfaUnsupportedError(PGEAuthenticationError):
 
 class PGECaptchaUnsupportedError(PGEAuthenticationError):
     """Login requires CAPTCHA/device challenge — unsupported."""
+
+
+class PGEPasswordRejectedError(PGEAuthenticationError):
+    """PGE definitely refused the stored password.
+
+    Raised only by the password login, and only when Cognito says the username
+    or password is wrong, the user does not exist, or a password reset or a new
+    password is required. Sending the same password again cannot succeed and
+    counts toward Cognito's lockout, so it must not be retried until the user
+    enters new credentials.
+    """
 
 
 class PGEDiscoveryIncompleteError(PGEError):

@@ -28,6 +28,7 @@ from .const import (
 )
 from .coordinator import PGECoordinator
 from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
+from .exceptions import PGEAuthenticationError, PGERateLimitError
 from .models import UsageInterval, UsageResolution
 from .options import (
     compute_hourly_date_range,
@@ -43,6 +44,13 @@ from .usage_direction import explicit_gap_intervals, importable_energy_intervals
 _LOGGER = logging.getLogger(__name__)
 
 BACKFILL_DELAY_BETWEEN_CHUNKS = 0.5
+
+# Errors that end the whole backfill job. Every later day or tier would hit
+# the same rejection and ask for another login (or another Cognito attempt),
+# so continuing turns one failure into hundreds of logins. Includes MFA,
+# CAPTCHA and token-rejected subclasses, and GraphQL HTTP 429 as well as the
+# Cognito throttle.
+BACKFILL_STOP_ERRORS: tuple[type[Exception], ...] = (PGEAuthenticationError, PGERateLimitError)
 
 
 def _include_cost(coordinator: PGECoordinator) -> bool:
@@ -351,7 +359,11 @@ async def async_fetch_hourly_day(
     coordinator: PGECoordinator,
     day: date,
 ) -> tuple[date, list[UsageInterval]]:
-    """Fetch one local day at HOURLY resolution (empty list on transport failure)."""
+    """Fetch one local day at HOURLY resolution (empty list on transport failure).
+
+    Authentication and rate-limit errors propagate (``BACKFILL_STOP_ERRORS``):
+    callers stop instead of moving on to the next day.
+    """
     day_start, day_end = local_day_bounds(day)
     request_end = day_end - timedelta(milliseconds=1)
     try:
@@ -360,6 +372,8 @@ async def async_fetch_hourly_day(
             request_end,
             resolution=UsageResolution.HOURLY,
         )
+    except BACKFILL_STOP_ERRORS:
+        raise
     except Exception as exc:
         _LOGGER.warning("Hourly backfill fetch failed for %s: %s", day, exc)
         return day, []
@@ -394,7 +408,17 @@ async def _async_backfill_hourly(
     coordinator.update_sync_progress(phase=SYNC_PHASE_HOURLY)
     for idx in range(0, len(pending), concurrency):
         batch = pending[idx : idx + concurrency]
-        fetched = await asyncio.gather(*[_bounded(d) for d in batch])
+        # return_exceptions: wait for every fetch of the batch to finish before
+        # stopping, so no fetch keeps running (and renewing) after the job ended.
+        outcomes = await asyncio.gather(*[_bounded(d) for d in batch], return_exceptions=True)
+        stop_exc = next((o for o in outcomes if isinstance(o, BACKFILL_STOP_ERRORS)), None)
+        if stop_exc is not None:
+            # The batch is not imported; its days stay incomplete for the next job.
+            raise stop_exc
+        other_exc = next((o for o in outcomes if isinstance(o, BaseException)), None)
+        if other_exc is not None:
+            raise other_exc
+        fetched = [o for o in outcomes if not isinstance(o, BaseException)]
         results = {day: intervals for day, intervals in fetched}
 
         batch_intervals: list[UsageInterval] = []
@@ -509,6 +533,8 @@ async def _async_backfill_daily(
                 req_end,
                 resolution=UsageResolution.DAILY,
             )
+        except BACKFILL_STOP_ERRORS:
+            raise
         except Exception as exc:
             _LOGGER.warning("Daily backfill fetch failed for %s..%s: %s", need_start, need_end, exc)
             for day in month_incomplete:
@@ -593,6 +619,8 @@ async def _async_backfill_monthly(
         await coordinator.auth_manager.ensure_valid_token(force=coordinator.auth_manager.auth_mode == "credential")
         coordinator.persist_auth_to_entry()
         response = await coordinator.async_get_monthly_usage_with_auth_retry(req_start, req_end)
+    except BACKFILL_STOP_ERRORS:
+        raise
     except Exception as exc:
         _LOGGER.warning("Monthly backfill fetch failed for %s..%s: %s", incomplete[0], fetch_end_day, exc)
         for day in incomplete:
@@ -686,6 +714,28 @@ async def _async_backfill_monthly(
     return False
 
 
+async def _async_stop_backfill(
+    coordinator: PGECoordinator,
+    days: list[date],
+    exc: Exception,
+) -> None:
+    """End the job after an authentication or rate-limit error.
+
+    Days not yet completed stay incomplete and are not marked failed: they
+    did not fail on their own, and the next backfill (resume at setup, auto
+    backfill, or a manual start) fetches every incomplete day again. The
+    targets stay set so a resume after the next setup continues the range.
+    """
+    store = coordinator.import_store
+    remaining = sum(1 for d in days if d.isoformat() not in store.completed_local_dates)
+    kind = "rate limited" if isinstance(exc, PGERateLimitError) else "authentication failed"
+    reason = f"{kind} ({exc})"
+    message = f"Backfill stopped: {reason}; {remaining} day(s) left for the next sync"
+    _LOGGER.error("PGE %s", message)
+    coordinator.fail_sync_job(message)
+    await coordinator.async_persist_sync_progress()
+
+
 async def async_backfill_range(
     hass: HomeAssistant,
     entry_id: str,
@@ -760,6 +810,9 @@ async def async_backfill_range(
             )
         except TimeoutError:
             _LOGGER.error("Hourly tier exceeded %s — continuing to daily", BACKFILL_TIER_TIMEOUT)
+        except BACKFILL_STOP_ERRORS as exc:
+            await _async_stop_backfill(coordinator, days, exc)
+            return
 
     # A closed day inside the hourly window that hourly could not validate stays on
     # the hourly tier: PGE is still publishing it. Completing it with a coarse
@@ -799,6 +852,9 @@ async def async_backfill_range(
             )
         except TimeoutError:
             _LOGGER.error("Daily tier exceeded %s — continuing to monthly", BACKFILL_TIER_TIMEOUT)
+        except BACKFILL_STOP_ERRORS as exc:
+            await _async_stop_backfill(coordinator, days, exc)
+            return
 
     marker_retained = fatal_stop or coordinator.import_store.dirty_from is not None
     remaining = [] if marker_retained else [d for d in days if d.isoformat() not in store.completed_local_dates]
@@ -818,6 +874,9 @@ async def async_backfill_range(
             )
         except TimeoutError:
             _LOGGER.error("Monthly tier exceeded %s — leaving remaining days incomplete", BACKFILL_TIER_TIMEOUT)
+        except BACKFILL_STOP_ERRORS as exc:
+            await _async_stop_backfill(coordinator, days, exc)
+            return
 
     remaining = [d for d in days if d.isoformat() not in store.completed_local_dates]
     # Drop stale failures that were later completed. Days outside this job's range

@@ -4,6 +4,8 @@ import asyncio
 import hashlib
 import logging
 import secrets
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -12,7 +14,6 @@ from .const import (
     AUTH_MODE_CREDENTIAL,
     COGNITO_RATE_LIMIT_DEFAULT_SECONDS,
     COGNITO_RATE_LIMIT_MAX_SECONDS,
-    COGNITO_RATE_LIMIT_UNTIL_KEY,
     CONF_ACCOUNT_ID,
     CONF_BEARER_TOKEN,
     CONF_ENCRYPTED_ACCOUNT_NUMBER,
@@ -20,12 +21,18 @@ from .const import (
     CONF_ENCRYPTED_PREMISE_ID,
     CONF_ENCRYPTED_SA_ID,
     CONF_PASSWORD,
+    CONF_PASSWORD_REJECTED,
     CONF_REFRESH_CREDENTIAL,
     CONF_TOKEN_EXPIRES_AT,
     DOMAIN,
+    LOGIN_BUDGET_DATA_KEY,
     TOKEN_EXPIRY_SKEW_SECONDS,
+    TOKEN_FRESH_WINDOW_SECONDS,
+    TOKEN_RENEWAL_COOLDOWN_SECONDS,
+    TOKEN_RENEWAL_MAX_UNACCEPTED,
+    TOKEN_UNKNOWN_EXPIRY_LIFETIME_SECONDS,
 )
-from .exceptions import PGEAuthenticationError, PGERateLimitError
+from .exceptions import PGEAuthenticationError, PGEPasswordRejectedError, PGERateLimitError, PGETokenRejectedError
 from .models import PGEAccount, PGEIdentity, PGEToken
 
 _LOGGER = logging.getLogger(__name__)
@@ -73,32 +80,124 @@ def _cap_retry_after(seconds: float | None) -> float:
     return min(delay, COGNITO_RATE_LIMIT_MAX_SECONDS)
 
 
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+def _token_fingerprint(token: str) -> str:
+    # Keyed by a hash so the shared budget never holds a usable bearer.
+    return hashlib.sha256(token.encode()).hexdigest()[:16]
+
+
+@dataclass(slots=True)
+class _IssuedToken:
+    obtained_monotonic: float
+    obtained_at: datetime
+
+
+# Tokens remembered per email. Each entry only needs its current token, and a
+# login can serve several entries, so a small bound is plenty.
+_MAX_ISSUED_TOKENS = 16
+
+
+class LoginBudget:
+    """Login state for one PGE login email that outlives a config-entry reload.
+
+    A reload builds a new ``PGEAuthManager``; keeping this state outside it
+    stops a reload from resetting the renewal count, the pause, or the
+    Cognito cooldown.
+    """
+
+    def __init__(self) -> None:
+        self.cognito_rate_limit_until: datetime | None = None
+        # Logins forced by a rejected token since the last accepted request.
+        self.unaccepted_renewals = 0
+        # Monotonic deadline; forced renewals raise until then.
+        self.renewal_cooldown_until: float | None = None
+        self._issued: dict[str, _IssuedToken] = {}
+
+    def note_issued(self, token: str) -> None:
+        if not token:
+            return
+        key = _token_fingerprint(token)
+        self._issued.pop(key, None)
+        self._issued[key] = _IssuedToken(obtained_monotonic=_monotonic(), obtained_at=datetime.now(UTC))
+        while len(self._issued) > _MAX_ISSUED_TOKENS:
+            self._issued.pop(next(iter(self._issued)))
+
+    def issued(self, token: str | None) -> _IssuedToken | None:
+        """When this process obtained ``token`` by a login, or None."""
+        if not token:
+            return None
+        return self._issued.get(_token_fingerprint(token))
+
+    def token_age(self, token: str | None) -> float | None:
+        issued = self.issued(token)
+        if issued is None:
+            return None
+        return _monotonic() - issued.obtained_monotonic
+
+    def note_accepted(self) -> None:
+        self.unaccepted_renewals = 0
+        self.renewal_cooldown_until = None
+
+    def renewal_cooldown_remaining(self) -> float:
+        if self.renewal_cooldown_until is None:
+            return 0.0
+        return max(0.0, self.renewal_cooldown_until - _monotonic())
+
+
+def _login_budget_bucket(hass: Any, *, create: bool) -> dict[str, LoginBudget] | None:
+    if hass is None:
+        return None
+    data = getattr(hass, "data", None)
+    if not isinstance(data, dict):
+        return None
+    bucket = data.get(LOGIN_BUDGET_DATA_KEY)
+    if isinstance(bucket, dict):
+        return bucket
+    if not create:
+        return None
+    bucket = {}
+    data[LOGIN_BUDGET_DATA_KEY] = bucket
+    return bucket
+
+
+def get_login_budget(hass: Any, email: str | None, *, create: bool = True) -> LoginBudget | None:
+    """Shared login budget for an email; None without hass or email."""
+    key = normalize_auth_email(email)
+    if key is None:
+        return None
+    bucket = _login_budget_bucket(hass, create=create)
+    if bucket is None:
+        return None
+    budget = bucket.get(key)
+    if isinstance(budget, LoginBudget):
+        return budget
+    if not create:
+        return None
+    budget = LoginBudget()
+    bucket[key] = budget
+    return budget
+
+
 def get_shared_cognito_rate_limit_until(hass: Any, email: str | None) -> datetime | None:
     """Return the domain-wide Cognito cooldown for a login email, if any."""
-    key = normalize_auth_email(email)
-    if hass is None or key is None:
+    budget = get_login_budget(hass, email, create=False)
+    if budget is None:
         return None
-    bucket = hass.data.get(DOMAIN, {}).get(COGNITO_RATE_LIMIT_UNTIL_KEY)
-    if not isinstance(bucket, dict):
-        return None
-    until = bucket.get(key)
-    return until if isinstance(until, datetime) else None
+    return budget.cognito_rate_limit_until
 
 
 def set_shared_cognito_rate_limit_until(hass: Any, email: str | None, until: datetime) -> None:
     """Publish Cognito cooldown so every entry with the same email backs off."""
-    key = normalize_auth_email(email)
-    if hass is None or key is None:
+    budget = get_login_budget(hass, email)
+    if budget is None:
         return
-    domain_data = hass.data.setdefault(DOMAIN, {})
-    bucket = domain_data.setdefault(COGNITO_RATE_LIMIT_UNTIL_KEY, {})
-    if not isinstance(bucket, dict):
-        bucket = {}
-        domain_data[COGNITO_RATE_LIMIT_UNTIL_KEY] = bucket
-    prev = bucket.get(key)
-    if isinstance(prev, datetime) and prev > until:
+    prev = budget.cognito_rate_limit_until
+    if prev is not None and prev > until:
         return
-    bucket[key] = until
+    budget.cognito_rate_limit_until = until
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,11 +218,17 @@ class PGEAuthManager:
     single sync/backfill job. Credential mode therefore:
 
     1. Prefers email/password login when a password is stored
-    2. Proactively renews when expiry is unknown or near
+    2. Proactively renews when expiry is near; a token with no known expiry
+       is assumed to live ``TOKEN_UNKNOWN_EXPIRY_LIFETIME_SECONDS`` from when
+       this process obtained it
     3. Supports forced renewal (401 mid-request) under a lock so concurrent
        day fetches share one login and continue the running sync
     4. Respects Cognito InitiateAuth throttle / password-attempt lockout with a
        shared per-email cooldown (no Cognito calls while cooling down)
+    5. Keeps a renewal budget per email (``LoginBudget``): a token obtained
+       less than ``TOKEN_FRESH_WINDOW_SECONDS`` ago is never replaced, and
+       renewals forced by rejected tokens pause after
+       ``TOKEN_RENEWAL_MAX_UNACCEPTED`` in a row with no accepted request
     """
 
     def __init__(
@@ -141,13 +246,25 @@ class PGEAuthManager:
         encrypted_premise_id: str | None = None,
         encrypted_sa_id: str | None = None,
         hass: Any | None = None,
+        password_rejected: bool = False,
     ) -> None:
         self._token = PGEToken(access_token=token, expires_at=token_expires_at)
+        # Used only without hass or email (CLI, tests); otherwise the budget is
+        # shared per email under hass.data so a reload keeps it.
+        self._private_login_budget = LoginBudget()
+        # Set by the coordinator to persist a Cognito cooldown in its Store.
+        self.on_cognito_rate_limited: Callable[[datetime], None] | None = None
+        # Set by the coordinator to write a password reject to the entry at once.
+        self.on_password_rejected: Callable[[], None] | None = None
         self._encrypted_person_id = encrypted_person_id
         self._account_id = account_id
         self._email = email
         self._password = password
         self._refresh_credential = refresh_credential
+        # Set once PGE definitely rejected the stored password. Renewals then
+        # use only the refresh credential until new credentials are saved,
+        # which builds a new manager with this False.
+        self._password_rejected = bool(password_rejected)
         self._auth_mode = auth_mode
         self._encrypted_account_number = encrypted_account_number
         self._encrypted_premise_id = encrypted_premise_id
@@ -240,11 +357,30 @@ class PGEAuthManager:
         """Return True when the bearer should be treated as unusable."""
         if skew_seconds is None:
             skew_seconds = TOKEN_EXPIRY_SKEW_SECONDS
-        if self._token.expires_at is None:
-            # Unknown expiry: credential mode must re-login. Legacy manual-token
-            # entries (no longer creatable) treat the pasted bearer as sticky.
-            return self._auth_mode == AUTH_MODE_CREDENTIAL
-        return datetime.now(UTC) >= (self._token.expires_at - timedelta(seconds=skew_seconds))
+        expires_at = self._token.expires_at
+        issued = self._login_budget().issued(self._token.access_token)
+        if expires_at is not None and issued is not None and expires_at <= issued.obtained_at:
+            # An expiry already past when the token arrived (clock difference,
+            # changed format) cannot be right. Trusting it would log in again
+            # before every request, so treat it as unknown.
+            expires_at = None
+        if expires_at is None:
+            if self._auth_mode != AUTH_MODE_CREDENTIAL:
+                # Legacy manual-token entries (no longer creatable) treat the
+                # pasted bearer as sticky.
+                return False
+            if issued is None:
+                # Loaded from the entry or set from outside: nothing says how
+                # old it is, so renew before use.
+                return True
+            # No skew here: the assumed lifetime is already a short guess.
+            return _monotonic() - issued.obtained_monotonic >= TOKEN_UNKNOWN_EXPIRY_LIFETIME_SECONDS
+        if issued is not None:
+            # A token that lives shorter than twice the skew would count as
+            # expired the moment it arrives and every request would log in.
+            lifetime = (expires_at - issued.obtained_at).total_seconds()
+            skew_seconds = min(skew_seconds, lifetime / 2)
+        return datetime.now(UTC) >= (expires_at - timedelta(seconds=skew_seconds))
 
     def update_token(self, token: str, expires_at: datetime | None = None) -> None:
         self._token = PGEToken(access_token=token, expires_at=expires_at)
@@ -273,12 +409,20 @@ class PGEAuthManager:
     def refresh_credential(self) -> str | None:
         return self._refresh_credential
 
-    def persistable_auth_data(self) -> dict[str, str]:
+    @property
+    def password_rejected(self) -> bool:
+        """True while PGE's reject of the stored password is remembered."""
+        return self._password_rejected
+
+    def persistable_auth_data(self) -> dict[str, Any]:
         """Fields safe to merge into config entry data after renewal."""
-        data: dict[str, str] = {
+        data: dict[str, Any] = {
             CONF_BEARER_TOKEN: self._token.access_token,
             CONF_ENCRYPTED_PERSON_ID: self._encrypted_person_id,
             CONF_ACCOUNT_ID: self._account_id,
+            # Always explicit: the entry merge cannot delete a key, and a restart
+            # must not send a password PGE already rejected.
+            CONF_PASSWORD_REJECTED: self._password_rejected,
         }
         if self._token.expires_at is not None:
             data[CONF_TOKEN_EXPIRES_AT] = self._token.expires_at.isoformat()
@@ -321,12 +465,91 @@ class PGEAuthManager:
         self._cognito_rate_limit_until = until
         set_shared_cognito_rate_limit_until(self._hass, self._email, until)
         _LOGGER.warning(
-            "PGE Cognito rate-limit cooldown until %s (%.0fs) for %s",
+            "PGE Cognito rate-limit cooldown until %s (%.0fs)",
             until.isoformat(),
             delay,
-            normalize_auth_email(self._email) or "unknown",
         )
+        callback = self.on_cognito_rate_limited
+        if callback is not None:
+            try:
+                callback(until)
+            except Exception as exc:  # noqa: BLE001 - persisting must never break the login path
+                _LOGGER.debug("Could not persist PGE Cognito cooldown: %s", exc)
         return until
+
+    def restore_cognito_rate_limit_until(self, until: datetime) -> bool:
+        """Re-apply a cooldown saved before a restart; False when already over."""
+        if until <= datetime.now(UTC):
+            return False
+        current = self._cognito_rate_limit_until
+        if current is None or until > current:
+            self._cognito_rate_limit_until = until
+        set_shared_cognito_rate_limit_until(self._hass, self._email, until)
+        return True
+
+    def _login_budget(self) -> LoginBudget:
+        return get_login_budget(self._hass, self._email) or self._private_login_budget
+
+    def token_renewal_cooldown_remaining_seconds(self) -> float:
+        """Seconds until renewals forced by rejected tokens may run again."""
+        return self._login_budget().renewal_cooldown_remaining()
+
+    def note_token_accepted(self, token: str | None) -> None:
+        """A request sent with ``token`` was accepted; the renewal count starts over.
+
+        Any accepted token counts: it shows that PGE accepts this login's
+        tokens, so the rejections before it were ordinary expiries.
+        """
+        if not token:
+            return
+        self._login_budget().note_accepted()
+
+    def _is_fresh(self, token: str | None) -> bool:
+        age = self._login_budget().token_age(token)
+        return age is not None and age < TOKEN_FRESH_WINDOW_SECONDS
+
+    def _raise_if_renewals_paused(self) -> None:
+        remaining = self._login_budget().renewal_cooldown_remaining()
+        if remaining <= 0:
+            return
+        raise PGETokenRejectedError(
+            f"PGE keeps rejecting new tokens; logins paused for {remaining:.0f}s",
+            retry_after=remaining,
+        )
+
+    def _check_renewal_budget(self, rejected_token: str) -> None:
+        """Raise instead of logging in when a renewal cannot help or is over budget."""
+        budget = self._login_budget()
+        self._raise_if_renewals_paused()
+        if budget.renewal_cooldown_until is not None:
+            # The pause is over. Allow one more login; if its token is rejected
+            # as well, the next forced renewal pauses again.
+            budget.renewal_cooldown_until = None
+            budget.unaccepted_renewals = min(budget.unaccepted_renewals, TOKEN_RENEWAL_MAX_UNACCEPTED - 1)
+        age = budget.token_age(rejected_token)
+        if age is not None and age < TOKEN_FRESH_WINDOW_SECONDS:
+            _LOGGER.warning("PGE rejected a token obtained %.0fs ago; not logging in again", age)
+            raise PGETokenRejectedError(
+                f"PGE rejected a token obtained {age:.0f}s ago",
+                retry_after=TOKEN_FRESH_WINDOW_SECONDS - age,
+            )
+        if budget.unaccepted_renewals >= TOKEN_RENEWAL_MAX_UNACCEPTED:
+            budget.renewal_cooldown_until = _monotonic() + TOKEN_RENEWAL_COOLDOWN_SECONDS
+            _LOGGER.warning(
+                "PGE rejected %s renewed token(s) in a row with no accepted request; pausing logins for %.0fs",
+                budget.unaccepted_renewals,
+                TOKEN_RENEWAL_COOLDOWN_SECONDS,
+            )
+            raise PGETokenRejectedError(
+                f"PGE keeps rejecting new tokens; logins paused for {TOKEN_RENEWAL_COOLDOWN_SECONDS:.0f}s",
+                retry_after=TOKEN_RENEWAL_COOLDOWN_SECONDS,
+            )
+
+    def _note_login(self, *, forced_by_rejection: bool) -> None:
+        budget = self._login_budget()
+        budget.note_issued(self._token.access_token)
+        if forced_by_rejection:
+            budget.unaccepted_renewals += 1
 
     def _raise_if_cognito_rate_limited(self) -> None:
         remaining = self.cognito_rate_limit_remaining_seconds()
@@ -341,9 +564,13 @@ class PGEAuthManager:
     async def ensure_valid_token(self, *, force: bool = False) -> str:
         """Return a usable access token, renewing when needed.
 
-        ``force=True`` always re-authenticates (use at the start of a sync job).
-        Otherwise renews when expired / near expiry / unknown expiry in
-        credential mode. Concurrent callers share one renewal via the lock.
+        ``force=True`` re-authenticates (use at the start of a sync job) unless
+        this process obtained the current token less than
+        ``TOKEN_FRESH_WINDOW_SECONDS`` ago; a job that starts right after
+        another reuses that token. Otherwise renews when expired or near
+        expiry in credential mode. Concurrent callers share one renewal via
+        the lock. While forced renewals are paused, a needed login raises
+        ``PGETokenRejectedError`` without any network call.
         """
         async with self._lock:
             self._raise_if_cognito_rate_limited()
@@ -351,7 +578,11 @@ class PGEAuthManager:
                 return self._token.access_token
 
             if self._auth_mode == AUTH_MODE_CREDENTIAL:
+                if self._is_fresh(self._token.access_token):
+                    return self._token.access_token
+                self._raise_if_renewals_paused()
                 await self._async_renew_credential()
+                self._note_login(forced_by_rejection=False)
                 return self._token.access_token
 
             # Legacy AUTH_MODE_MANUAL_TOKEN entries cannot renew.
@@ -359,47 +590,86 @@ class PGEAuthManager:
                 raise PGEAuthenticationError("Token expired - reauthentication required")
             return self._token.access_token
 
-    async def force_renew(self) -> str:
+    async def force_renew(self, rejected_token: str | None = None) -> str:
         """Force one renewal attempt (e.g. after GraphQL 401 mid-sync).
 
-        Coalesces concurrent waiters: if another caller already replaced the
-        token while this waiter held the lock queue, reuse that token.
+        ``rejected_token`` is the token the failed request was sent with.
+        When a different, usable token is current (another caller renewed in
+        the meantime), it is returned without a login. Callers that pass
+        nothing compare against the token current at call time, as before.
+
+        A rejected token that this process obtained moments ago is not
+        renewed, and renewals pause after too many in a row with no accepted
+        request; both raise ``PGETokenRejectedError``.
         """
-        prior = self._token.access_token
+        prior = self._token.access_token if rejected_token is None else rejected_token
         async with self._lock:
             self._raise_if_cognito_rate_limited()
-            if self._token.access_token != prior and not self.is_token_expired():
-                return self._token.access_token
-            if self._auth_mode == AUTH_MODE_CREDENTIAL:
-                await self._async_renew_credential()
-                return self._token.access_token
-            raise PGEAuthenticationError("Token expired - reauthentication required")
+            current = self._token.access_token
+            if current != prior and (not self.is_token_expired() or self._is_fresh(current)):
+                return current
+            if self._auth_mode != AUTH_MODE_CREDENTIAL:
+                raise PGEAuthenticationError("Token expired - reauthentication required")
+            self._check_renewal_budget(prior)
+            await self._async_renew_credential()
+            self._note_login(forced_by_rejection=True)
+            return self._token.access_token
+
+    def _remember_password_rejected(self) -> None:
+        """Stop sending the stored password and let the owner of the entry save that."""
+        if self._password_rejected:
+            return
+        self._password_rejected = True
+        callback = self.on_password_rejected
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception as exc:  # noqa: BLE001 - saving must never break the login path
+            _LOGGER.debug("Could not persist the PGE password reject: %s", type(exc).__name__)
 
     async def _async_renew_credential(self) -> None:
-        """Renew access token using stored email/password (preferred) or refresh."""
+        """Renew access token using stored email/password (preferred) or refresh.
+
+        After a definite password reject the password is not sent again: it
+        cannot succeed, and every wrong attempt counts toward Cognito's
+        password lockout for the owner's account.
+        """
         from . import portal_auth
 
         self._raise_if_cognito_rate_limited()
 
-        if not self._password and not self._refresh_credential:
+        password = None if self._password_rejected else self._password
+        if not password and not self._refresh_credential:
+            if self._password_rejected:
+                raise PGEPasswordRejectedError("PGE rejected the stored password; update PGE credentials")
             raise PGEAuthenticationError("No stored password or refresh credential — update PGE credentials")
 
         _LOGGER.info(
             "Renewing PGE bearer token (password=%s refresh=%s)",
-            bool(self._password),
+            bool(password),
             bool(self._refresh_credential),
         )
         try:
             result = await portal_auth.async_login_or_refresh(
                 email=self._email or "",
-                password=self._password,
+                password=password,
                 refresh_credential=self._refresh_credential,
                 host_resolver=self.host_resolver,
+                # Called before the refresh credential is tried, so the reject
+                # is kept whatever the refresh ends in (connection error,
+                # throttle, challenge).
+                on_password_rejected=self._remember_password_rejected,
             )
         except PGERateLimitError as exc:
             self.mark_cognito_rate_limited(exc.retry_after)
             raise
+        except PGEPasswordRejectedError:
+            self._remember_password_rejected()
+            raise
 
+        if result.password_rejected:
+            self._remember_password_rejected()
         self._token = PGEToken(
             access_token=result.access_token,
             expires_at=result.expires_at,
