@@ -73,7 +73,6 @@ def _record(account_key: str, filename: str) -> BillPdfFileRecord:
         relpath=f"pge_energy/{account_key}/bills/{filename}",
         source_sha256="0" * 64,
         byte_size=len(PDF_BYTES),
-        page_count=None,
         fetched_at="2026-07-14T00:00:00+00:00",
     )
 

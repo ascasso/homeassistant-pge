@@ -2,18 +2,14 @@
 
 ## Quiet expected log warnings
 
-`pypdf` may emit layout-extraction warnings from `pypdf._text_extraction._layout_mode._fixed_width_page` during bill-PDF parse. Since 0.8.2 the integration retains rotated stub text (`layout_mode_strip_rotated=False`) and installs a targeted `logging.Filter` for the two accounted-for `Rotated text discovered…` messages (exact strings only — other `pypdf` warnings still surface). `Limiting excessive whitespace…` can still appear and remains informational. The integration also logs some caught-and-retried soft-failures at warning level that resolve on the next poll.
+The integration logs some caught-and-retried soft-failures at warning level that resolve on the next poll. Bill PDFs are no longer parsed (0.13), so the `pypdf` layout warnings of bill-PDF parsing no longer appear; `pypdf` is still used to read the tariff price summary.
 
 To keep Settings → System → Logs focused on actionable entries, filter remaining noise with HA's native `logger` integration in `configuration.yaml` (config-only — survives HACS updates and is easily reversible):
 
 ```yaml
 logger:
   filters:
-    pypdf._text_extraction._layout_mode._fixed_width_page:
-      - "Limiting excessive whitespace.*"
     custom_components.pge_energy.billing_sync:
-      - "soft-failed.*"
-    custom_components.pge_energy.bill_pdf_sync:
       - "soft-failed.*"
     custom_components.pge_energy.coordinator:
       - "finished outside the normal path.*"
@@ -21,7 +17,7 @@ logger:
       - "already in progress"
 ```
 
-Restart Home Assistant for the filters to apply. Auth failures, reauth prompts, backfill/statistics errors, and other actionable messages are intentionally **not** filtered. If a future `pypdf` version renames its logger so the filter stops matching, the blunt fallback is `logger: logs: pypdf: critical` (safe here — `pypdf` is only used by this integration).
+Restart Home Assistant for the filters to apply. Auth failures, reauth prompts, backfill/statistics errors, and other actionable messages are intentionally **not** filtered. A filter left from an older version for `pypdf._text_extraction._layout_mode._fixed_width_page` or `custom_components.pge_energy.bill_pdf_sync` matches nothing any more and can be removed.
 
 ## `sqlite3.IntegrityError: UNIQUE constraint failed: statistics.metadata_id, statistics.start_ts`
 

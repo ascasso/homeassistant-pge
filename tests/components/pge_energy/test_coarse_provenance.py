@@ -510,6 +510,7 @@ async def test_setup_builds_the_record_before_the_first_poll_and_the_auto_backfi
     with (
         patch("custom_components.pge_energy.async_cleanup_orphaned_billing_entity_mirrors", AsyncMock()),
         patch("custom_components.pge_energy.async_clear_bill_avg_temp_entity_statistics", AsyncMock()),
+        patch("custom_components.pge_energy.async_remove_bill_pdf_parse_artifacts", AsyncMock()),
         patch("custom_components.pge_energy.async_migrate_signed_usage_split", AsyncMock()),
         patch("custom_components.pge_energy._async_maybe_start_auto_backfill", _step("auto_backfill")),
     ):

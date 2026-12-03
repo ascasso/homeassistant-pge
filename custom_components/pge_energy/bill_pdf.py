@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import filecmp
+import hashlib
 import logging
 import os
 import re
@@ -22,7 +23,6 @@ from homeassistant.helpers import aiohttp_client
 from .api_host import MAX_AUTH_ATTEMPTS, bill_pdf_url, host_detail, resolver_from_client
 from .auth import PGEAuthManager
 from .bill_pdf_models import BillPdfFileRecord, BillPdfForm
-from .bill_pdf_parser import sha256_pdf, validate_pdf_bytes
 from .const import BILL_PDF_MAX_BYTES, BILL_PDF_URL_BASE, PGE_PORTAL_ORIGIN, PGE_PORTAL_REFERER
 from .exceptions import PGEAuthenticationError, PGEAuthorizationError, PGEConnectionError
 
@@ -105,8 +105,15 @@ def bill_pdf_authenticated_url(entry_id: str, relpath: str) -> str:
 
 
 def validate_bill_pdf_response(data: bytes) -> None:
-    """Reject invalid or oversized PDF payloads before write/parse."""
-    validate_pdf_bytes(data)
+    """Reject a payload that is not a PDF or is over the size limit before it is written."""
+    if not data.startswith(b"%PDF-"):
+        raise ValueError("response is not a PDF")
+    if len(data) > BILL_PDF_MAX_BYTES:
+        raise ValueError(f"PDF exceeds {BILL_PDF_MAX_BYTES} byte safety limit")
+
+
+def sha256_pdf(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 async def async_download_bill_pdf(
@@ -225,7 +232,6 @@ async def async_write_bill_pdf(
         relpath=bill_pdf_full_relpath(account_key, bill_date, form),
         source_sha256=sha256_pdf(data),
         byte_size=len(data),
-        page_count=None,
         fetched_at=datetime.now(UTC).isoformat(),
     )
 
@@ -237,6 +243,19 @@ async def async_read_bill_pdf(
 ) -> bytes:
     """Read a retained bill PDF after path traversal checks."""
     return await hass.async_add_executor_job(_read_bill_pdf_sync, bill_pdf_root(hass), account_key, relpath)
+
+
+async def async_bill_pdf_exists(hass: HomeAssistant, account_key: str, relpath: str) -> bool:
+    """Whether a retained bill PDF is on disk, by an existence check only (the file is not read).
+
+    A stored path that fails the path checks, or that cannot be checked,
+    counts as absent.
+    """
+    try:
+        await hass.async_add_executor_job(_resolve_bill_pdf_path, bill_pdf_root(hass), account_key, relpath)
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 async def async_gc_bill_pdf_files(

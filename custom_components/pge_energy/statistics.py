@@ -44,6 +44,7 @@ from .const import (
     ENTITY_UNIQUE_RETURN,
     ENTITY_UNIQUE_TEMPERATURE,
     ENTRY_STATISTIC_SUFFIXES,
+    LEGACY_BILL_PDF_STATISTIC_SUFFIXES,
     MONTHLY_LUMP_MIN_COST,
     MONTHLY_LUMP_MIN_KWH,
     STATISTIC_ID_SUFFIX_COMPENSATION,
@@ -186,8 +187,15 @@ def _get_statistic_id(account_key: str, suffix: str) -> str:
 
 
 def entry_statistic_ids(account_key: str) -> list[str]:
-    """Return every external statistic id owned by one config entry."""
-    return [_get_statistic_id(account_key, suffix) for suffix in ENTRY_STATISTIC_SUFFIXES]
+    """Return every external statistic id owned by one config entry.
+
+    Includes the bill PDF parser's statistics that 0.13 removed, so an entry
+    removed before its upgrade clean-up ran leaves none of them behind.
+    """
+    return [
+        _get_statistic_id(account_key, suffix)
+        for suffix in (*ENTRY_STATISTIC_SUFFIXES, *LEGACY_BILL_PDF_STATISTIC_SUFFIXES)
+    ]
 
 
 async def async_clear_entry_statistics(hass: HomeAssistant, account_key: str) -> bool:

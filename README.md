@@ -73,9 +73,7 @@ _Usage — hourly kWh bars with a cost series, grid flow for solar accounts, plu
 
 ![Billing and programs — balance, amount due, current bill, program enrollments, lifetime totals](./assets/readme/billing-programs.svg)
 
-- **Bill PDFs (opt-in)** — download statement PDFs, parse them locally with `pypdf`, reconcile against GraphQL, and import 18 statement-dated statistics.
-
-![Bill PDF pipeline — download, parse, reconcile, import](./assets/readme/bill-pdf.svg)
+- **Bill PDFs (opt-in)** — download statement PDFs, keep them in the Home Assistant config folder, and open them from the panel with an admin login.
 
 - **Multi-account discovery** — one PGE login automatically discovers all active accounts; each gets its own config entry, device, and statistics.
 
@@ -642,7 +640,9 @@ The estimate sensors are PGE's projection (`getEnergyTrackerData`) and will not 
 
 ### Bill PDFs (opt-in)
 
-Enable **Download bill PDFs** in Configure → Sync settings (requires billing import; default **off**). After each billing sync the integration downloads eligible statement PDFs to `<config>/pge_energy/<account_key>/bills/`, parses them locally with `pypdf`, reconciles amount/kWh/period against GraphQL (**fail-closed** on mismatch), and imports 18 statement-dated `_bill_pdf_*` statistics. GraphQL billing sensors remain canonical; the PDF line-item sensors are disabled by default to reduce clutter.
+Enable **Download bill PDFs** in Configure → Sync settings (requires billing import; default **off**). After each billing sync the integration downloads the statement PDFs that the retention setting keeps to `<config>/pge_energy/<account_key>/bills/`. The PDFs are stored and opened, not read: the bill amounts come from the GraphQL billing sensors. A file already on disk is not downloaded again. When PGE has no PDF for a statement yet, or a download fails, that statement is tried again after 12 hours, then after a wait that doubles each time up to once a week; `download_bill_pdf` with `force` tries at once. With retention **Latest**, the previous statement's file stays until the new one is downloaded.
+
+Versions before 0.13 also parsed the PDFs. On the first start of 0.13 the integration removes the 17 entities and 18 `pge_energy:<account_key>_bill_pdf_*` statistics that parsing created, once per entry. This cannot be undone.
 
 > A bill PDF opens only with an **admin** Home Assistant login. The folder is not under `www/`, so nothing is served at `/local/…`. **View bill PDF** in the panel opens the file through a signed link that works for 60 seconds. The `pdf_url` sensor attribute is the API path `/api/pge_energy/bill_pdf/<entry_id>/<file>`, which also needs that login. Versions up to 0.12.21 stored the PDFs under `www/pge_energy/`, reachable without login; at start the integration moves every account's files out of `www/` and deletes the old copies. A saved `/local/pge_energy/…` link stops working. See [`SECURITY.md`](SECURITY.md).
 
@@ -656,8 +656,7 @@ All long-running services require `entry_id`. Every service is **admin only**: a
 | `pge_energy.backfill`                | Tiered hourly → daily → monthly backfill over `start_date`–`end_date`    |
 | `pge_energy.retry_failed_ranges`     | Retry previously failed import ranges                                    |
 | `pge_energy.reset_import_checkpoint` | Reset the backfill watermark (does not delete recorder history)          |
-| `pge_energy.download_bill_pdf`       | Download a specific statement PDF (`bill_date`; optional `form`/`force`) |
-| `pge_energy.reparse_bill_pdfs`       | Reparse retained PDFs only (no network)                                  |
+| `pge_energy.download_bill_pdf`       | Download a specific statement PDF (`bill_date`; optional `force`)        |
 | `pge_energy.set_ptr_event`           | Schedule a manual Peak Time Rebate window (`start_date`, `end_date`)     |
 | `pge_energy.clear_ptr_event`         | Remove the scheduled Peak Time Rebate window                             |
 | `pge_energy.acknowledge_ptr_event`   | Acknowledge a detected Peak Time Rebate event                            |
@@ -729,7 +728,7 @@ Time-of-Day rates are resolved per poll: manual overrides → effective-dated on
 
 If PGE moves their API host, set `PGE_API_HOST` to an `https://` origin on `portlandgeneral.com`, or enter that origin under Configure, Sync settings, API host. Hosts outside that domain are ignored unless `PGE_API_HOST_ALLOW_FOREIGN=1`, which is unsupported.
 
-Common issues, including quiet expected log warnings (`pypdf` layout warnings, caught soft-failures), `sqlite3.IntegrityError: UNIQUE constraint failed` on pre-0.7.4 installs, and the logger filters that keep Settings → System → Logs focused, are collected in [`docs/HA_TROUBLESHOOTING.md`](docs/HA_TROUBLESHOOTING.md).
+Common issues, including quiet expected log warnings (caught soft-failures), `sqlite3.IntegrityError: UNIQUE constraint failed` on pre-0.7.4 installs, and the logger filters that keep Settings → System → Logs focused, are collected in [`docs/HA_TROUBLESHOOTING.md`](docs/HA_TROUBLESHOOTING.md).
 
 ## Development
 

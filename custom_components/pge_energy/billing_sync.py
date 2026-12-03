@@ -172,7 +172,7 @@ async def async_run_billing_sync(
         coordinator.lifetime_payments_usd = payments
         coordinator.lifetime_billed_usd = billed
 
-        # 7) Optional bill PDF download / parse / statistics ---------------
+        # 7) Optional bill PDF download ------------------------------------
         await async_sync_bill_pdfs(hass, coordinator)
 
         success = datetime.now(UTC)

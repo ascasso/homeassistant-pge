@@ -17,9 +17,9 @@ Settings → Devices & Services → **Portland General Electric Energy Usage** �
 | Include diagnostics | on | Expose diagnostic sensors (auth expiry, last API error, sync progress, etc.). |
 | Enable diagnostic capture (`capture_graphql_diagnostics`) | off | Bounded PGE GraphQL contract capture for issue #5 / program probes. Logs sanitized interval rows plus allowlisted schema discovery. Usage values remain private; enable only while testing and disable afterward. Does not alter imports or statistics. |
 | Import billing & programs (`include_billing`) | on | Soft-fail billing/programs sync after usage poll. |
-| Download bill PDFs (`download_bill_pdfs`) | off | Opt-in portal PDF fetch to `<config>/pge_energy/…` (admin login required to open a file; nothing under `www/`). Requires `include_billing`. Parsing and 18 `_bill_pdf_*` statistics import run automatically when enabled. |
+| Download bill PDFs (`download_bill_pdfs`) | off | Opt-in portal PDF fetch to `<config>/pge_energy/…` (admin login required to open a file; nothing under `www/`). Requires `include_billing`. The files are stored, not parsed. |
 | Bill PDF form (`bill_pdf_form`) | `detailed` | `detailed` or `simplified` (maps to portal REST flags). |
-| Bill PDF retention (`bill_pdf_retention`) | `latest` | Binary file retention: `latest`, `all_imported`, or `rolling_n`. Normalized Store records and recorder history are kept independently. |
+| Bill PDF retention (`bill_pdf_retention`) | `latest` | File retention: `latest`, `all_imported`, or `rolling_n`. Counts the newest statements that have a file, so `latest` keeps the previous file until the new one is downloaded. |
 | Bill PDF rolling count (`bill_pdf_rolling_count`) | `12` | When retention is `rolling_n`, keep this many newest statement PDF files. |
 | Backfill concurrency | `2` | Parallel day fetches during backfill. |
 | TOD rate overrides (`tod_rate_off_peak` / `_mid_peak` / `_on_peak` / `_basic_service`) | blank | Optional USD/kWh overrides. Leave blank to use last portal rate, then built-in defaults. Empty boxes must validate (blank is allowed — do not require a float). |
@@ -50,7 +50,7 @@ After start, a persistent notification links to the device (`PGE <accountnum>`).
 | Sensor          | Role                                                                                                                                       |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | Sync status     | `idle` / `refreshing` / `backfilling` / `complete` / `failed`                                                                              |
-| Sync phase      | `idle` / `correction` / `hourly` / `daily` / `monthly` / billing phases / `downloading_pdfs` / `parsing_pdfs` / `importing_pdf_statistics` |
+| Sync phase      | `idle` / `correction` / `hourly` / `daily` / `monthly` / billing phases / `downloading_pdfs` |
 | Sync progress   | `0`–`100` %                                                                                                                                |
 | Sync ETA        | Remaining seconds (unknown until enough samples)                                                                                           |
 | Sync detail     | Short line (e.g. `Hourly 42/120`)                                                                                                          |
@@ -64,17 +64,19 @@ ETA is a linear extrapolation from completed work units; tier transitions make e
 
 Email / password only. Account number is read-only after setup. Statistic IDs and immutable `account_key` do not change.
 
-## Bill PDFs (v0.7.0)
+## Bill PDFs (v0.7.0; parsing removed in v0.13.0)
 
-Opt-in download + local parsing of portal statement PDFs. **Default off.**
+Opt-in download of portal statement PDFs, kept to open from the panel. **Default off.** The files are not parsed.
 
-| Surface                   | Notes                                                                                                                                                      |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Configure → Sync settings | Master toggle, form, retention, rolling count.                                                                                                             |
-| Services                  | `pge_energy.download_bill_pdf` (by known `bill_date` from Store index); `pge_energy.reparse_bill_pdfs` (retained files only, no network).                  |
-| Sensors                   | `bill_pdf_parse_status` (diagnostic); 14 disabled-by-default line-item sensors; current bill amount/kWh attributes include PDF link/status when available. |
-| Statistics                | 18 external sum series `pge_energy:<account_key>_bill_pdf_*` (statement-dated). GraphQL `_bill_amount` / `_bill_kwh` remain canonical.                     |
-| Panel `/pge`              | **View bill PDF** button (60-second signed link), parse badge, **Statement details (PDF)** table when a safe normalized record exists.                     |
-| Security                  | PDFs live under `<config>/pge_energy/`, not `www/`. They open only with an admin login (`/api/pge_energy/bill_pdf/…`). See `SECURITY.md`.                  |
+| Surface                   | Notes                                                                                                                                                          |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Configure → Sync settings | Master toggle, form, retention, rolling count.                                                                                                                 |
+| Services                  | `pge_energy.download_bill_pdf` (by known `bill_date` from Store index; `force` downloads again or skips the retry wait).                                       |
+| Sensors                   | None of their own. The current bill amount and kWh sensors carry `pdf_url`, `pdf_path`, and `bill_pdf_form` when a file is retained.                         |
+| Statistics                | None. GraphQL `_bill_amount` / `_bill_kwh` are the bill history.                                                                                               |
+| Panel `/pge`              | **View bill PDF** button with the statement date (60-second signed link).                                                                                      |
+| Security                  | PDFs live under `<config>/pge_energy/`, not `www/`. They open only with an admin login (`/api/pge_energy/bill_pdf/…`). See `SECURITY.md`.                      |
 
-Sync phases when enabled: `downloading_pdfs` → `parsing_pdfs` → `importing_pdf_statistics` (after structured billing). Failures are soft: retained PDFs, last-known normalized data, and GraphQL billing sensors stay available.
+Sync phase when enabled: `downloading_pdfs` (after structured billing). A statement with no PDF yet, or a failed download, is tried again after 12 hours, then after a doubling wait capped at 7 days. Failures are soft: retained PDFs and GraphQL billing sensors stay available.
+
+Upgrading to 0.13.0 removes, once per entry, the 17 entities (Bill PDF parse status and 16 line-item sensors) and the 18 `pge_energy:<account_key>_bill_pdf_*` statistics that parsing created. This cannot be undone.
