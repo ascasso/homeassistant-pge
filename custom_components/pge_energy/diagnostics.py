@@ -6,6 +6,7 @@ from typing import Any
 from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_TOKEN
+from homeassistant.const import __version__ as ha_version
 from homeassistant.core import HomeAssistant
 
 from .api_host import public_hostname, resolver_from_client
@@ -70,7 +71,7 @@ async def async_get_config_entry_diagnostics(
     host = resolver.sticky
     data = {
         "integration_version": VERSION,
-        "ha_version": hass.version,
+        "ha_version": ha_version,
         "auth_mode": entry.data.get(CONF_AUTH_MODE),
         "token_expires_at": str(coordinator.auth_manager.token_expires_at)
         if coordinator.auth_manager.token_expires_at

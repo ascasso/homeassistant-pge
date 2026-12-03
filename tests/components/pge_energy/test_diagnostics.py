@@ -4,6 +4,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from homeassistant.const import __version__ as ha_version
+from homeassistant.core import HomeAssistant
 
 from custom_components.pge_energy.const import (
     CONF_CAPTURE_GRAPHQL_DIAGNOSTICS,
@@ -43,8 +45,9 @@ async def test_diagnostics_reports_safe_capture_status_and_current_version():
     entry.entry_id = "entry-1"
     entry.data = {"email": "private@example.com", "bearer_token": "secret"}
     entry.options = {CONF_CAPTURE_GRAPHQL_DIAGNOSTICS: True}
-    hass = MagicMock()
-    hass.version = "2026.7.0"
+    # A spec'd mock has only the attributes a real instance has. A bare
+    # MagicMock accepted `hass.version`, which does not exist (fork issue 61).
+    hass = MagicMock(spec=HomeAssistant)
     hass.data = {DOMAIN: {entry.entry_id: coordinator}}
 
     with patch(
@@ -55,6 +58,7 @@ async def test_diagnostics_reports_safe_capture_status_and_current_version():
 
     diagnostics = result["diagnostics"]
     assert diagnostics["integration_version"] == VERSION
+    assert diagnostics["ha_version"] == ha_version
     assert diagnostics["api_host"]
     assert diagnostics["last_host_switch"] is None
     assert "secret" not in str(diagnostics["api_host"])
