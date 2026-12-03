@@ -1574,34 +1574,6 @@ export async function createSankey(host, { nodes, links } = {}) {
   );
 }
 
-export async function createTreemap(host, { data } = {}) {
-  const rows = data || [];
-  if (rows.some((row) => Number.isFinite(Number(row?.value)) && Number(row.value) < 0)) {
-    return showChartEmpty(host, "A bill family is negative, so this chart is hidden.");
-  }
-  const ready = rows.filter((row) => Number.isFinite(Number(row?.value)) && Number(row.value) !== 0);
-  if (ready.length < 2) return showChartEmpty(host, "Not enough bill detail.");
-  const { theme, tip } = galleryBase(host);
-  return mount(
-    host,
-    {
-      ...chartMotion(),
-      backgroundColor: theme.bg,
-      tooltip: { ...tip, trigger: "item" },
-      series: [
-        {
-          type: "treemap",
-          data: ready,
-          breadcrumb: { show: false },
-          label: { color: theme.text },
-          itemStyle: { borderColor: theme.bg },
-        },
-      ],
-    },
-    { height: 260 },
-  );
-}
-
 export async function createParallel(host, { dimensions, rows } = {}) {
   const ready = (rows || []).filter((row) => countFinite(row) >= 2);
   if (ready.length < 2) return showChartEmpty(host, "Not enough closed days.");

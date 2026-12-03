@@ -96,16 +96,11 @@ import {
   statementGap,
   statementWindows,
   tempBins,
-  billAnatomyRows,
-  billFamilies,
   duckHourProfiles,
   duckMonthBars,
   hasExport,
-  lineItemShares,
-  treemapSlices,
-  waterfallSteps,
 } from "./chart-series.js?v=0.12.23";
-import { FACTORY_RENDERERS, galleryRecordCurrent, openChartDialog, renderBaseloadHistory, renderBillExplainer, renderBillingCharts, renderInsights, renderLoadShape, renderPdfSolar, renderShiftSimulator, renderTodCharts, renderWeatherMoney, rerenderFactoryHosts, resumeChartDialog, runGalleryFactory, suspendChartDialog } from "./chart-gallery.js?v=0.12.23";
+import { FACTORY_RENDERERS, galleryRecordCurrent, openChartDialog, renderBaseloadHistory, renderBillExplainer, renderBillingCharts, renderInsights, renderLoadShape, renderShiftSimulator, renderSolarCharts, renderTodCharts, renderWeatherMoney, rerenderFactoryHosts, resumeChartDialog, runGalleryFactory, suspendChartDialog } from "./chart-gallery.js?v=0.12.23";
 import {
   createBarChart,
   createLineChart,
@@ -162,11 +157,6 @@ const STYLE = `
   --pge-tod-off: var(--success-color, #1baf7a);
   --pge-tod-mid: var(--warning-color, #eb6834);
   --pge-tod-on: var(--error-color, #e34948);
-  --pge-bill-basic: var(--blue-grey-color, #607d8b);
-  --pge-bill-energy: var(--pge-series-kwh);
-  --pge-bill-delivery: var(--purple-color, #7b61ff);
-  --pge-bill-taxes: var(--amber-color, #ffc107);
-  --pge-bill-other: var(--brown-color, #795548);
   --pge-space-1: 4px;
   --pge-space-2: 8px;
   --pge-space-3: 12px;
@@ -1741,7 +1731,6 @@ class PgeEnergyPanel extends HTMLElement {
     this._kpiSig = "";
     this._billingSummarySig = "";
     this._billingPdfHeaderSig = "";
-    this._billingPdfDetailsSig = "";
     this._renderedTabs = new Set();
     this._fetchCache = new Map();
   }
@@ -2083,7 +2072,7 @@ class PgeEnergyPanel extends HTMLElement {
         if (stale()) return;
         await this._softGallery(() => this._renderBillExplainer());
         if (stale()) return;
-        await this._softGallery(() => this._renderPdfSolar());
+        await this._softGallery(() => this._renderSolarCharts());
         break;
       case "programs":
         if (!primaryRendered) this._renderBillingPrograms(false);
@@ -2271,7 +2260,6 @@ class PgeEnergyPanel extends HTMLElement {
         ${this._figure("chart-program-savings", { eyebrow: "Program savings", title: "Program savings", what: "Year-to-date savings reported by PGE programs.", how: "The line is the reported year-to-date amount, not a sum of bills.", why: "It is the savings figure PGE publishes, separate from your usage estimate.", source: "YTD program savings mean." })}
         ${this._figure("chart-baseload", { eyebrow: "Baseload band", title: "Baseload band", what: "Weekday average by hour with your overnight minimum as a line.", how: "The line is the lowest overnight hour in the weekday average.", why: "Anything above that line is use that turns on and off.", source: "Imported hourly consumption." })}
         ${this._figure("chart-polar", { eyebrow: "24-hour polar clock", title: "24-hour polar clock", what: "Average weekday use around a 24-hour dial.", how: "Noon is at the top. Longer bars are hours you use more.", why: "A clock makes the daily rhythm easier to see than a list of hours.", source: "Imported hourly consumption." })}
-        ${this._figure("chart-treemap", { eyebrow: "Latest statement treemap", title: "Latest statement treemap", what: "Each block's size is that charge's share of the latest bill.", how: "Bigger blocks are a larger share of the latest statement.", why: "You can see what dominated the last bill without reading every line.", source: "Latest PDF statement families." })}
       </section>
       </div>
       <div class="tab-panel" id="panel-billing" data-tab="billing" role="tabpanel" aria-labelledby="tab-billing">
@@ -2734,7 +2722,7 @@ class PgeEnergyPanel extends HTMLElement {
     if (stale()) return;
     await this._softGallery(() => this._renderBillExplainer());
     if (stale()) return;
-    await this._softGallery(() => this._renderPdfSolar());
+    await this._softGallery(() => this._renderSolarCharts());
     if (stale()) return;
     await this._softGallery(() => this._renderWeatherMoney());
   }
@@ -3992,7 +3980,7 @@ class PgeEnergyPanel extends HTMLElement {
     if (stale()) return;
     await this._softGallery(() => this._renderBillExplainer());
     if (stale()) return;
-    await this._softGallery(() => this._renderPdfSolar());
+    await this._softGallery(() => this._renderSolarCharts());
     if (stale()) return;
     await this._softGallery(() => this._renderTodGallery());
     if (stale()) return;
@@ -4204,7 +4192,6 @@ class PgeEnergyPanel extends HTMLElement {
       "Program savings": ["Program savings this year", "Year-to-date savings reported by PGE programs.", "The value is PGE's reported year-to-date savings.", "It is not calculated from your hourly usage."],
       "Baseload band": ["Your always-on floor across the day", "Weekday average by hour with your overnight minimum as a line.", "The line is the overnight floor.", "Use above the line is the part that turns on and off."],
       "24-hour polar clock": ["Your day as a clock", "Average weekday use around a 24-hour dial.", "Longer bars are hours you usually use more.", "The clock makes the daily rhythm easy to scan."],
-      "Latest statement treemap": ["Your latest bill as blocks", "Each block's size is that charge's share of the latest bill.", "Bigger blocks are a larger share.", "You can see what dominated the last bill."],
     };
     const row = known[technical];
     if (!row) {
@@ -4407,8 +4394,7 @@ class PgeEnergyPanel extends HTMLElement {
         ${figure("chart-statement-portal", "Statement vs portal estimate", "Approximate statement window. Billed amount against summed PGE usage estimate.")}
         ${figure("chart-bill-imported", "Bill kWh vs imported kWh", "Approximate statement window. Billed kWh against summed imported kWh.")}
         ${figure("chart-balance-due", "Balance and amount due", "Horizontal: time. Vertical: dollars. Source: account balance and amount due means. Not a cumulative sum.")}
-      </section>
-      <div id="chart-pdf-slot"></div>`;
+      </section>`;
   }
 
   async _renderWeatherMoney() {
@@ -4442,42 +4428,8 @@ class PgeEnergyPanel extends HTMLElement {
   }
 
 
-  async _renderPdfSolar() {
-    await renderPdfSolar(this, {
-      billAnatomyRows,
-      billFamilies,
-      duckHourProfiles,
-      duckMonthBars,
-      hasExport,
-      lineItemShares,
-      treemapSlices,
-      waterfallSteps,
-    });
-    const pdf = this.shadowRoot?.querySelector("#chart-pdf-slot details");
-    if (pdf) this._bindPersistentDetails(pdf.parentElement);
-  }
-
-  _pdfGalleryHtml() {
-    const figure = (id, title, caption) =>
-      this._figure(id, {
-        eyebrow: title,
-        title,
-        what: caption,
-        how: "Read the horizontal axis as time or category and the vertical axis as the amount. A gap means that sample was not published.",
-        why: "The shape of your own history is easier to see than a table of the same numbers.",
-        source: caption,
-      });
-    return `
-      <section class="card chapter" data-chapter="bill-pdf" data-persist="chart_gallery_pdf"${this._detailsOpenAttr("chart_gallery_pdf")}>
-        <header class="chapter-head"><span class="eyebrow"><ha-icon icon="mdi:receipt-text-outline"></ha-icon>What's in your bill</span>
-          <h2 class="chapter-headline" data-chapter-headline="bill-pdf">What's in each bill</h2></header>
-        <div class="metric-toggle" role="group" aria-label="Bill mix">
-          <button type="button" data-bill-mode="dollars" aria-pressed="${this._billAnatomyMode !== "percent"}">$</button>
-          <button type="button" data-bill-mode="percent" aria-pressed="${this._billAnatomyMode === "percent"}">%</button>
-        </div>
-        <div class="chapter-lead">${figure("chart-bill-anatomy", "Stacked bill anatomy", "Horizontal: statement. Vertical: dollars or percent. Basic, energy use, delivery, taxes, and other.")}</div>
-        ${figure("chart-waterfall", "Statement waterfall", "Previous amount due, payment, new charges, amount due.")}
-      </section>`;
+  async _renderSolarCharts() {
+    await renderSolarCharts(this, { duckHourProfiles, duckMonthBars, hasExport });
   }
 
   _fmtWhen(unixSec) {
@@ -5502,19 +5454,15 @@ class PgeEnergyPanel extends HTMLElement {
     host.querySelector("[data-heat-more]")?.addEventListener("change", (ev) => choose(ev.target.value));
   }
 
+  /** "View bill PDF" with the statement date, or nothing when no PDF file is stored. */
   _renderBillPdfHeader() {
     const pdf = this._account?.bill_pdf;
     if (!pdf?.url) return "";
-    const status = pdf.parse_status || "not_downloaded";
-    const badge = this._billPdfStatusLabel(status);
-    const advisories = (pdf.advisories || []).map((a) => this._escape(String(a))).join(", ");
-    const warnings = (pdf.warnings || []).map((w) => this._escape(String(w))).join(", ");
+    const date = this._fmtDate(pdf.bill_date);
     return `
       <div class="bill-pdf-header" style="margin:0 0 12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center">
         <button type="button" class="button" data-bill-pdf-open>View bill PDF</button>
-        <span class="badge">${this._escape(badge)}</span>
-        ${advisories ? `<span class="muted stats-meta">Advisories: ${advisories}</span>` : ""}
-        ${warnings ? `<span class="muted stats-meta">Warnings: ${warnings}</span>` : ""}
+        ${date ? `<span class="muted stats-meta" data-bill-pdf-date>Statement of ${this._escape(date)}</span>` : ""}
         <span class="muted stats-meta" data-bill-pdf-status role="status" aria-live="polite"></span>
       </div>
     `;
@@ -5588,82 +5536,6 @@ class PgeEnergyPanel extends HTMLElement {
       button.disabled = false;
       button.removeAttribute("aria-busy");
     }
-  }
-
-  _billPdfStatusLabel(status) {
-    const labels = {
-      parsed: "Parsed",
-      reconciliation_failed: "Reconciliation failed",
-      parse_failed: "Not parsed",
-      text_unavailable: "Not parsed",
-      download_failed: "Download failed",
-      not_found: "Not found",
-      downloaded: "Downloaded",
-      parser_stale: "Parser update pending",
-      statistics_pending: "Statistics pending",
-      not_downloaded: "PDF not downloaded",
-    };
-    return labels[status] || status;
-  }
-
-  _renderBillPdfStatementDetails() {
-    const pdf = this._account?.bill_pdf;
-    const metrics = pdf?.metrics;
-    if (!metrics || !Object.keys(metrics).length) return "";
-    const groups = [
-      {
-        title: "Account & payment",
-        keys: ["amount_due", "payment_received", "balance_forward", "previous_amount_due"],
-      },
-      {
-        title: "Energy & delivery",
-        keys: [
-          "total_kwh",
-          "energy_delivery_charges",
-          "basic_charge",
-          "energy_use_charge",
-          "transmission_charge",
-          "distribution_charge",
-          "power_cost_adjustment",
-        ],
-      },
-      {
-        title: "Programs & adjustments",
-        keys: [
-          "regulatory_adjustments",
-          "state_pass_throughs",
-          "program_charges",
-          "green_future_charge",
-        ],
-      },
-      {
-        title: "Taxes",
-        keys: ["taxes_and_investments", "local_tax", "public_purpose_charge"],
-      },
-    ];
-    const rows = [];
-    for (const group of groups) {
-      const items = [];
-      for (const key of group.keys) {
-        const metric = metrics[key];
-        if (!metric?.value) continue;
-        const unit = metric.unit === "kWh" ? " kWh" : "";
-        const money = metric.unit === "USD";
-        const num = Number(metric.value);
-        const value = money ? this._fmt(num, "", true) : this._fmt(num, unit);
-        items.push({ label: metric.label || key, value });
-      }
-      if (!items.length) continue;
-      rows.push({ section: group.title });
-      for (const item of items) rows.push(item);
-    }
-    if (!rows.length) return "";
-    return `
-      <details class="usage-accounting">
-        <summary>Statement details (PDF)</summary>
-        <div class="usage-accounting-body">${this._renderSummaryPairs(rows)}</div>
-      </details>
-    `;
   }
 
   // -------------------------------------------------------------------------
@@ -6616,7 +6488,6 @@ class PgeEnergyPanel extends HTMLElement {
       summaryHtml ||
       `<p class="muted stats-meta">No billing values yet — wait for a sync or check Configure → Sync settings.</p>`;
     const headerHtml = this._renderBillPdfHeader();
-    const detailsHtml = this._renderBillPdfStatementDetails();
     billing.innerHTML = `
       <section class="card">
       <h2>Billing ${this._hint("Account balance, statement, and lifetime totals from PGE billing sync. Ledger charts use external statistic ids, including bill kWh, which has no mirrored entity.")}</h2>
@@ -6626,9 +6497,6 @@ class PgeEnergyPanel extends HTMLElement {
         ${summaryContent}
         </div>
       </div>
-      </section>
-      <section class="card">
-        <div id="billing-pdf-details">${detailsHtml}</div>
       </section>
       <section class="card">
         <figure class="chart-card">
@@ -6644,7 +6512,6 @@ class PgeEnergyPanel extends HTMLElement {
     `;
     this._billingSummarySig = summaryContent;
     this._billingPdfHeaderSig = headerHtml;
-    this._billingPdfDetailsSig = detailsHtml;
     this._bindPersistentDetails(billing);
     this._renderProgramsCard(programs, e);
     return true;
@@ -6653,8 +6520,7 @@ class PgeEnergyPanel extends HTMLElement {
   _patchBillingText(summaryHtml) {
     const summary = this.shadowRoot.getElementById("billing-summary");
     const pdfHeader = this.shadowRoot.getElementById("billing-pdf-header");
-    const pdfDetails = this.shadowRoot.getElementById("billing-pdf-details");
-    if (!summary || !pdfHeader || !pdfDetails) return false;
+    if (!summary || !pdfHeader) return false;
     const html =
       summaryHtml ||
       `<p class="muted stats-meta">No billing values yet — wait for a sync or check Configure → Sync settings.</p>`;
@@ -6668,11 +6534,6 @@ class PgeEnergyPanel extends HTMLElement {
     if (headerHtml !== this._billingPdfHeaderSig) {
       this._billingPdfHeaderSig = headerHtml;
       pdfHeader.innerHTML = headerHtml;
-    }
-    const detailsHtml = this._renderBillPdfStatementDetails();
-    if (detailsHtml !== this._billingPdfDetailsSig) {
-      this._billingPdfDetailsSig = detailsHtml;
-      pdfDetails.innerHTML = detailsHtml;
     }
     return true;
   }

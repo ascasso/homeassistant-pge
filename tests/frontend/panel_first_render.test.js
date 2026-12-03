@@ -171,14 +171,14 @@ it("first visits build ToD, Billing, and Programs bodies", async () => {
     _renderLedgerCharts: async () => { calls.push("ledger"); },
     _renderBillingCharts: async () => { calls.push("billing-charts"); },
     _renderBillExplainer: async () => { calls.push("bill-explainer"); },
-    _renderPdfSolar: async () => { calls.push("pdf"); },
+    _renderSolarCharts: async () => { calls.push("solar"); },
   });
   await panel._renderTabGalleries("tod");
   await panel._renderTabGalleries("billing");
   await panel._renderTabGalleries("programs");
   assert.deepEqual(calls, [
     "tod-body", "tod-gallery", "account-body", "ledger", "billing-charts",
-    "bill-explainer", "pdf", "account-body",
+    "bill-explainer", "solar", "account-body",
   ]);
   calls.length = 0;
   panel.shadowRoot = root({ "chart-tod-stacked": {} });
