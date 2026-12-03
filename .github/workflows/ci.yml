@@ -42,6 +42,16 @@ jobs:
         run: |
           uv venv .venv --python 3.14
           uv pip install --python .venv/bin/python -r requirements_test.txt
+      # run_tests.sh runs mypy twice (with and without the baseline); from an
+      # empty cache that took 29 of the suite step's 69 seconds. mypy checks a
+      # restored cache against the sources, so an old one costs time, never
+      # correctness, and the fallback key restores the newest older cache.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .mypy_cache
+          key: mypy-${{ runner.os }}-${{ hashFiles('requirements_test.txt', 'pyproject.toml') }}-${{ hashFiles('custom_components/**/*.py') }}
+          restore-keys: |
+            mypy-${{ runner.os }}-${{ hashFiles('requirements_test.txt', 'pyproject.toml') }}-
       - name: Full test suite
         run: bash scripts/run_tests.sh
 
