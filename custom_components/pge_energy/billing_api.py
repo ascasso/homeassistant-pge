@@ -4,7 +4,7 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 import aiohttp
 
@@ -53,6 +53,15 @@ from .graphql_errors import (
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=5, sock_connect=5)
+
+
+class PaymentHistoryPage(NamedTuple):
+    """One payment history response: parsed events, server total, raw row count."""
+
+    events: list[LedgerEvent]
+    total: int
+    row_count: int
+
 
 # Portal-style origin (account/bill/programs calls originate from the main
 # portal SPA, not the usage widget).
@@ -663,7 +672,30 @@ class PGEBillingApiClient:
         limit: int = 15,
         offset: int = 0,
     ) -> tuple[list[LedgerEvent], int]:
-        """Return a server-paged ledger page plus totalDetailsRecords.
+        """Return a server-paged ledger page plus totalDetailsRecords."""
+        page = await self.fetch_payment_history_page(
+            encrypted_account_number,
+            encrypted_person_id,
+            account_number=account_number,
+            limit=limit,
+            offset=offset,
+        )
+        return page.events, page.total
+
+    async def fetch_payment_history_page(
+        self,
+        encrypted_account_number: str,
+        encrypted_person_id: str = "",
+        *,
+        account_number: str | None = None,
+        limit: int = 15,
+        offset: int = 0,
+    ) -> PaymentHistoryPage:
+        """Return a server-paged ledger page, totalDetailsRecords, and the raw row count.
+
+        ``row_count`` is the number of rows the server sent, before parsing
+        drops malformed ones. A caller paging by offset must advance by it,
+        not by ``limit``: PGE may send fewer rows than requested (fork issue 70).
 
         Uses nested ``AccountDetail.paymentHistory`` (portal charge-summary
         op fails with opaque errors). Matches the bound account by encrypted
@@ -687,7 +719,7 @@ class PGEBillingApiClient:
         if isinstance(accounts, dict):
             accounts = [accounts]
         if not accounts:
-            return [], 0
+            return PaymentHistoryPage([], 0, 0)
         matched = _select_account(
             accounts,
             account_number=account_number,
@@ -695,6 +727,8 @@ class PGEBillingApiClient:
         )
         history = matched.get("paymentHistory") or {}
         rows = history.get("paymentHistoryDetails") or []
+        if not isinstance(rows, list):
+            rows = []
         total = int(history.get("totalDetailsRecords") or len(rows))
 
         events: list[LedgerEvent] = []
@@ -704,7 +738,7 @@ class PGEBillingApiClient:
             event = self._parse_ledger_event(row)
             if event is not None:
                 events.append(event)
-        return events, total
+        return PaymentHistoryPage(events, total, len(rows))
 
     def _parse_ledger_event(self, row: dict[str, Any]) -> LedgerEvent | None:
         event_date = _parse_date(row.get("date"))
