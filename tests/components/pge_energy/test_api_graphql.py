@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from custom_components.pge_energy import api, billing_api
 from custom_components.pge_energy.api import _parse_usage_response
 from custom_components.pge_energy.exceptions import (
     PGEAuthenticationError,
@@ -116,3 +117,25 @@ class TestGraphQLErrors:
         assert generic_text == "GraphQL request failed"
         for sentinel in (email, jwt, password, bearer):
             assert sentinel not in generic_text
+
+
+@pytest.mark.parametrize("client", [api, billing_api])
+@pytest.mark.parametrize(
+    ("code", "path", "suffix"),
+    [
+        ("BAD_USER_INPUT", ["getAccountDetailList", 0, "nested"], " (code BAD_USER_INPUT, field getAccountDetailList)"),
+        ("X" * 40, ["bad field"], f" (code {'X' * 40})"),
+        ("X" * 41, ["valid_field"], " (field valid_field)"),
+        ("BAD\n", ["user@example.com"], ""),
+        (42, "not_a_path_list", ""),
+    ],
+)
+def test_generic_graphql_cause_uses_only_safe_structure(client, code, path, suffix):
+    error = {
+        "message": "Invalid input for user@example.com 0000000000 eyJmock.payload.signature",
+        "extensions": {"code": code},
+        "path": path,
+    }
+    with pytest.raises(PGEGraphQLError) as caught:
+        client._classify_graphql_errors([error])
+    assert str(caught.value) == f"GraphQL request failed{suffix}"

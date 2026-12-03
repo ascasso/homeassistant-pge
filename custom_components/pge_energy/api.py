@@ -30,9 +30,21 @@ from .exceptions import (
     PGEAuthenticationError,
     PGEAuthorizationError,
     PGEConnectionError,
-    PGEGraphQLError,
     PGERateLimitError,
     PGESchemaError,
+)
+from .exceptions import (
+    PGEGraphQLError as PGEGraphQLError,
+)
+from .graphql_errors import (
+    _classify_graphql_errors,
+    _sanitize_error_text,
+)
+from .graphql_errors import (
+    _graphql_authentication_reason as _graphql_authentication_reason,
+)
+from .graphql_errors import (
+    _graphql_authorization_reason as _graphql_authorization_reason,
 )
 from .models import (
     UsageInterval,
@@ -64,9 +76,6 @@ _DIRECTION_FIELD_RE = re.compile(
     r"(?:receiv|return|export|generat|produc|deliver|import|solar|bidirect|netmeter|netenergy|netusage|netkwh|^net$)",
     re.IGNORECASE,
 )
-_EMAIL_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
-_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
-_LONG_ID_RE = re.compile(r"\b\d{8,12}\b")
 _INTROSPECTION_TIMEOUT = aiohttp.ClientTimeout(total=10)
 _INTROSPECTION_QUERY = """
 query PGEAlphaGridIntrospection {
@@ -157,14 +166,6 @@ def _parse_retry_after(value: str | None, *, default: float = 60.0, cap: float =
     return min(cap, max(0.0, delay))
 
 
-def _sanitize_error_text(text: str, *, limit: int = 200) -> str:
-    """Strip likely account/person identifiers before logging."""
-    cleaned = _LONG_ID_RE.sub("[id]", text)
-    cleaned = _JWT_RE.sub("[jwt]", cleaned)
-    cleaned = _EMAIL_RE.sub("[email]", cleaned)
-    return cleaned[:limit]
-
-
 def _sanitize_capture_scalar(value: Any) -> str | int | float | bool | None:
     """Return one bounded scalar suitable for the opt-in usage capture log."""
     if value is None or isinstance(value, bool):
@@ -174,10 +175,7 @@ def _sanitize_capture_scalar(value: Any) -> str | int | float | bool | None:
         return value if len(text) <= _CAPTURE_SCALAR_LIMIT else text[:_CAPTURE_SCALAR_LIMIT]
     if not isinstance(value, str):
         return "[unsupported]"
-    cleaned = _JWT_RE.sub("[jwt]", value)
-    cleaned = _EMAIL_RE.sub("[email]", cleaned)
-    cleaned = _LONG_ID_RE.sub("[id]", cleaned)
-    return cleaned[:_CAPTURE_SCALAR_LIMIT]
+    return _sanitize_error_text(value, limit=_CAPTURE_SCALAR_LIMIT)
 
 
 def _capture_rows(data: dict[str, Any], list_field: str) -> list[dict[str, Any]]:
@@ -313,34 +311,6 @@ def _parse_interval(
         interval_size=raw.get("intervalSize"),
         source_timestamp=None,
     )
-
-
-def _graphql_authentication_reason(joined: str) -> str:
-    """Fixed auth category. Server text is only a classifier, never the message."""
-    if "unauthenticated" in joined or "unauthoriz" in joined:
-        return "GraphQL rejected the session as unauthenticated"
-    if "token" in joined:
-        return "GraphQL rejected the access token"
-    return "GraphQL authentication failed"
-
-
-def _graphql_authorization_reason(joined: str) -> str:
-    """Fixed authorization category. Server text is only a classifier."""
-    if "forbidden" in joined:
-        return "GraphQL rejected the request as forbidden"
-    if "access denied" in joined:
-        return "GraphQL rejected the request as access denied"
-    return "GraphQL rejected the request as not allowed"
-
-
-def _classify_graphql_errors(errors: list[dict[str, Any]]) -> None:
-    messages = " | ".join(str(e.get("message", e)) for e in errors)
-    joined = messages.lower()
-    if any(x in joined for x in ("unauthoriz", "unauthenticated", "token", "auth")):
-        raise PGEAuthenticationError(_graphql_authentication_reason(joined))
-    if any(x in joined for x in ("forbidden", "not allowed", "access denied")):
-        raise PGEAuthorizationError(_graphql_authorization_reason(joined))
-    raise PGEGraphQLError("GraphQL request failed", errors)
 
 
 def _parse_usage_response(
