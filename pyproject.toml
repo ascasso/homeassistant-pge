@@ -27,6 +27,134 @@ line-length = 120
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "UP", "B", "A", "SIM"]
 
+# Type check: `python -m mypy` (or `bash scripts/run_tests.sh`). mypy is pinned in requirements_test.txt and runs
+# against the Home Assistant installed there. `python scripts/check_mypy_baseline.py` also fails when a baseline
+# entry below has become clean or grew, so the baseline can only shrink. See AGENTS.md, "Local checks".
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.14"
+files = ["custom_components/pge_energy"]
 strict = true
+# Three strict flags are off because their errors come from Home Assistant's typing, not from this code, and
+# they hid the errors that matter (None dereferences, wrong argument types, missing attributes):
+# - disallow_any_generics: bare Task, dict and Store annotations (38 errors on 2026-12-03).
+# - implicit_reexport: Home Assistant imports names such as `get_instance` and `websocket_command` through
+#   package __init__ files without an explicit __all__ (23 errors).
+# - warn_return_any: untyped Home Assistant and JSON calls return Any (5 errors).
+disallow_any_generics = false
+implicit_reexport = true
+warn_return_any = false
+
+# Home Assistant 2026.10 installs probatio under the name voluptuous at runtime (install_as_voluptuous), but
+# the real voluptuous stays in the environment, so mypy compares two different Schema classes (19 errors).
+[[tool.mypy.overrides]]
+module = "voluptuous.*"
+follow_imports = "skip"
+
+# Baseline of type errors that exist today (counts as of 2026-12-03). Each module below is still checked for
+# every error code that is not listed for it. Nothing may be added. When a count reaches zero, delete the line
+# (and the block when no line is left). scripts/check_mypy_baseline.py fails on a new error, on a count that
+# grew and on a count that dropped without the number being lowered. `python scripts/check_mypy_baseline.py
+# --emit` prints the blocks for the current state.
+
+[[tool.mypy.overrides]]
+module = "custom_components.pge_energy"
+disable_error_code = [
+  "assignment",  # 1
+  "no-untyped-def",  # 2
+]
+
+[[tool.mypy.overrides]]
+module = "custom_components.pge_energy.api"
+disable_error_code = [
+  "assignment",  # 3
+]
+
+[[tool.mypy.overrides]]
+module = "custom_components.pge_energy.backfill"
+disable_error_code = [
+  "arg-type",  # 2
+]
+
+[[tool.mypy.overrides]]
+module = "custom_components.pge_energy.bill_pdf_statistics"
+disable_error_code = [
+  "arg-type",  # 1
+  "assignment",  # 1
+]
+
+[[tool.mypy.overrides]]
+module = "custom_components.pge_energy.bill_pdf_sync"
+disable_error_code = [
+  "no-untyped-def",  # 4
+]
+
+[[tool.mypy.overrides]]
+module = "custom_components.pge_energy.billing_models"
+disable_error_code = [
+  "call-overload",  # 1
+  "unused-ignore",  # 1
+]
+
+[[tool.mypy.overrides]]
+module = "custom_components.pge_energy.billing_statistics"
+disable_error_code = [
+  "arg-type",  # 1
+  "list-item",  # 1
+]
+
+[[tool.mypy.overrides]]
+module = "custom_components.pge_energy.config_flow"
+disable_error_code = [
+  "override",  # 2
+  "return-value",  # 14
+]
+
+[[tool.mypy.overrides]]
+module = "custom_components.pge_energy.coordinator"
+disable_error_code = [
+  "no-untyped-def",  # 3
+]
+
+[[tool.mypy.overrides]]
+module = "custom_components.pge_energy.diagnostics"
+disable_error_code = [
+  "attr-defined",  # 1
+]
+
+[[tool.mypy.overrides]]
+module = "custom_components.pge_energy.portal_auth"
+disable_error_code = [
+  "arg-type",  # 1
+]
+
+[[tool.mypy.overrides]]
+module = "custom_components.pge_energy.statistics"
+disable_error_code = [
+  "arg-type",  # 13
+  "no-untyped-def",  # 1
+  "operator",  # 2
+]
+
+[[tool.mypy.overrides]]
+module = "custom_components.pge_energy.store"
+disable_error_code = [
+  "arg-type",  # 2
+  "assignment",  # 1
+  "return-value",  # 5
+  "union-attr",  # 2
+]
+
+[[tool.mypy.overrides]]
+module = "custom_components.pge_energy.tariff_store"
+disable_error_code = [
+  "arg-type",  # 1
+  "return-value",  # 1
+]
+
+[[tool.mypy.overrides]]
+module = "custom_components.pge_energy.tariff_updater"
+disable_error_code = [
+  "arg-type",  # 2
+  "assignment",  # 2
+  "union-attr",  # 6
+]

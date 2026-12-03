@@ -168,3 +168,19 @@ def test_workflow_actions_are_pinned_to_a_commit():
     assert seen, "no action reference found; the workflow files moved"
     assert seen == total, "a uses: line has a shape this check does not read"
     assert not problems, problems
+
+
+def test_ci_runs_the_static_checks_with_a_read_only_token():
+    """The type checks of fork issue 49 are wired into CI and into the local suite."""
+    ci = yaml.safe_load((REPO / ".github/workflows/ci.yml").read_text())
+    assert ci["permissions"] == {"contents": "read"}
+    steps = [step.get("run", "") for step in ci["jobs"]["frontend-types"]["steps"]]
+    assert "node scripts/check_frontend_types.mjs" in steps
+    assert ci["jobs"]["frontend-types"]["permissions"] == {"contents": "read"}
+    local = (REPO / "scripts/run_tests.sh").read_text()
+    assert '"$PY" -m mypy\n' in local
+    assert '"$PY" scripts/check_mypy_baseline.py\n' in local
+    # The compiler comes from npm, so the offline local suite must not run it.
+    assert "check_frontend_types" not in local
+    requirements = (REPO / "requirements_test.txt").read_text().splitlines()
+    assert any(re.fullmatch(r"mypy==\d+\.\d+\.\d+", line) for line in requirements)

@@ -58,7 +58,7 @@ python3 -m venv .venv
 bash scripts/run_tests.sh
 ```
 
-`scripts/run_tests.sh` runs component tests, recorder tests, and `scripts/scan_secrets.py`. Prefer sanitized fixtures under `tests/fixtures/` — run `scripts/sanitize_fixture.py` before promoting any live capture.
+`scripts/run_tests.sh` runs component tests, recorder tests, the mypy type check, `node --check`, the frontend tests, and `scripts/scan_secrets.py`. Prefer sanitized fixtures under `tests/fixtures/` — run `scripts/sanitize_fixture.py` before promoting any live capture.
 
 ## Home Assistant UI UAT
 

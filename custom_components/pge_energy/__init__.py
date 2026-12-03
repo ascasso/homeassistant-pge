@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import date, datetime
 from typing import Any
 
@@ -377,7 +377,7 @@ async def _async_maybe_start_auto_backfill(
 
 
 @contextlib.contextmanager
-def _release_reservation_on_failure(coordinator: PGECoordinator):
+def _release_reservation_on_failure(coordinator: PGECoordinator) -> Iterator[None]:
     """Give the backfill slot back when the work after reserving it fails.
 
     A reservation with no task behind it blocks every manual sync until the
