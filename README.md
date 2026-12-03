@@ -8,17 +8,22 @@ Home Assistant custom integration for **Portland General Electric (PGE)** — im
 >
 > **Unsupported / unofficial:** MFA- and CAPTCHA-enabled PGE accounts are not supported (fail closed). The portal API is unofficial and may change without notice. Not affiliated with or endorsed by Portland General Electric.
 
-**Requires Home Assistant 2026.7.0+.**
+**Supported on Home Assistant 2026.11 and later.** Older versions down to 2026.7.0 may still install and work, but they are not tested or supported.
 
 ---
 
 ## Installation
 
-### HACS (recommended)
+The version offered matches the latest GitHub Release, e.g. `0.12.22`.
 
-1. HACS → **⋯** → **Custom repositories**, add `https://github.com/ascasso/homeassistant-pge` with category **Integration**.
-2. Install **Portland General Electric Energy Usage** (version matches the latest GitHub Release, e.g. `0.12.21`).
-3. Restart Home Assistant.
+### Marketplace (recommended)
+
+From Home Assistant 2026.11, HACS is built in as the Marketplace.
+
+1. Settings → **Marketplace** → **Add from link** (upper-right corner). The Marketplace asks you to connect GitHub if you have not done so yet.
+2. Under **GitHub link**, enter `https://github.com/ascasso/homeassistant-pge` and select **Add**. If it asks for a **Type**, choose **Integration** and select **Add** again.
+3. Open **Portland General Electric Energy Usage**, select **Install**, review the version in the dialog, and select **Install** again.
+4. The integration setup page opens when the installation is complete. If a repair under Settings → System → Repairs asks for a restart, restart Home Assistant first.
 
 ### Manual
 
