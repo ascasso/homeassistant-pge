@@ -21,6 +21,8 @@ from .api import PGEApiClient
 from .api_host import apply_configured_host, forget_resolver
 from .auth import PGEAuthManager
 from .backfill import async_backfill_range, async_fetch_hourly_day
+from .bill_pdf import async_migrate_legacy_bill_pdfs
+from .bill_pdf_view import async_setup_bill_pdf_view
 from .billing_statistics import (
     async_cleanup_orphaned_billing_entity_mirrors,
     async_clear_bill_avg_temp_entity_statistics,
@@ -267,6 +269,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
         # setup rather than hydrating stale checkpoint data mid-write.
         raise ConfigEntryNotReady("PGE import state write still draining on slow storage") from exc
 
+    # Bill PDFs used to sit under www/ (served at /local/ without login). Move
+    # this account's files to the private folder before anything can read
+    # them. Local file work only; it soft-fails and never blocks setup on PGE.
+    await async_migrate_legacy_bill_pdfs(hass, coordinator.account_key)
+
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
 
     setup_statistics_sensors(hass, coordinator.account_key)
@@ -285,6 +292,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
         _async_setup_services(hass)
 
     async_setup_websocket(hass)
+    async_setup_bill_pdf_view(hass)
     await async_setup_panel(hass)
 
     # Domain-global tariff updater (shared by all PGE entries).

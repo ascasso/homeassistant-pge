@@ -314,7 +314,8 @@ This speculative GraphQL operation was never verified against a live portal and 
 - **Live matrix (2026-07-28):** three recent bills in both `detailed` and `simplified` form (six PDFs total), including a move/multi-meter statement. All were valid, unencrypted, text-backed letter PDFs (2-4 pages / ~121-145 KB); OCR was not required. Layout extraction keeps rotated payment-stub text (`layout_mode_strip_rotated=False`); a plain variant is still merged for Form XObject coverage. Core fields reconcile across both variants; complementary metric keys merge without double-counting values across variants. Accounted-for pypdf rotation log lines are filtered in `bill_pdf_parser` (exact message match only).
 - **Normalized contract:** statement/due/service dates, amount due, total kWh, multi-service provenance, and 16 USD metric families (balance/payment; energy/delivery totals and primary components; regulatory/pass-through/program/Green Future/tax totals). All six live PDFs reconciled their core amount/kWh/period identity against GraphQL. Missing/mismatched core fields block publication; incomplete known-line-item arithmetic and a GraphQL segment period contained by a multi-service PDF period are explicit non-blocking advisories.
 - **Golden fixtures:** public-sample arithmetic plus digit-tokenized single-service and multi-service layouts cover rotated fallback text, glued labels/values, `for N days`, detailed/simplified variants, multiple meter totals, and complementary extraction modes.
-- **Privacy:** raw PDF text contains account/address data. Runtime Store/WS/diagnostics never persist raw text or PII; committed golden fixtures are digit-tokenized. Files live under `www/pge_energy/…` (`/local/…`, unauthenticated if HA is exposed).
+- **Privacy:** raw PDF text contains account/address data. Runtime Store/WS/diagnostics never persist raw text or PII; committed golden fixtures are digit-tokenized.
+- **Files and access:** files live under `<config>/pge_energy/<account_key>/bills/<YYYY-MM-DD>_<form>.pdf`, outside `www/`. `BillPdfFileRecord.relpath` in Store (`pge_energy/<account_key>/bills/<file>`) is relative to the config directory. The same string was relative to `www/` up to 0.12.21, so the stored index needs no migration. At every entry setup, files still under `www/pge_energy/<account_key>/bills/` are moved to the new folder and the old copies deleted (`async_migrate_legacy_bill_pdfs`, soft-fail). That covers the entry's own account and every other account folder left under `www/pge_energy/`. The only HTTP access is `GET /api/pge_energy/bill_pdf/<entry_id>/<file>` (`bill_pdf_view.py`): admin login required, HTTP 401 otherwise, HTTP 404 for an entry that is not loaded or a file that is not in that entry's index. The current-bill sensor attribute `pdf_url` and `bill_pdf.url` in `pge_energy/accounts` hold that path, never a `/local/…` link. `pdf_path` and `bill_pdf.path` hold the relpath.
 
 ### Bill PDF statistic suffixes (external sum series, statement-dated)
 
@@ -364,6 +365,13 @@ Admin-only commands used by `frontend/pge-panel.js`. Payloads never include pass
 - **Result:** empty ack, then **events** `{ "entries": [ … ] }` on subscribe and whenever any coordinator listener fires.
 - Each entry: `status`, `phase`, `done`, `total`, `percent`, `eta_seconds`, `message`, `error`, freshness timestamps, `auth_expiration`, `last_api_error`.
 - Unsubscribe tears down coordinator listeners on connection close.
+
+### `pge_energy/bill_pdf/sign`
+
+- **Request:** `{ "type": "pge_energy/bill_pdf/sign", "entry_id": "<entry id>", "filename": "<YYYY-MM-DD>_<form>.pdf" }`. `filename` is optional; without it the newest retained PDF of that entry is used.
+- **Result:** `{ "url": "/api/pge_energy/bill_pdf/<entry_id>/<file>?authSig=…", "expires_in": 60 }`. The signature comes from Home Assistant `async_sign_path`, is bound to the calling admin's refresh token and to that exact path, and works for 60 seconds.
+- **Errors:** `not_found` when the entry is not loaded or the file is not in that entry's index; `unauthorized` for a non-admin user or a connection with no user session.
+- The panel calls it for **View bill PDF**, because a browser tab cannot send the login token with a plain link. It signs when the pointer reaches the button, on press, or on keyboard focus, so that the click can open the tab at once (some browsers allow a new tab only while the click is handled). A signed URL is used for one open. If the browser still blocks the tab, the panel shows the signed link next to the button until it expires.
 
 Chart series are **not** served by a custom command — the panel calls Home Assistant’s built-in `recorder/statistics_during_period` with the statistic ids from `accounts`.
 

@@ -281,6 +281,12 @@ async def async_setup_entry(
 
 
 def _bill_pdf_attrs(coordinator: PGECoordinator) -> dict[str, Any]:
+    """Bill PDF attributes for the current-bill sensors.
+
+    ``pdf_url`` is the authenticated API path (admin login required), never a
+    ``/local/`` link. ``pdf_path`` is relative to the Home Assistant config
+    directory.
+    """
     summary = coordinator.bill_pdf_summary or {}
     attrs: dict[str, Any] = {}
     if not summary:
