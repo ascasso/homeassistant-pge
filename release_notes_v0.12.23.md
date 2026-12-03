@@ -33,9 +33,10 @@ This release also limits repeated logins when PGE keeps rejecting a token, repor
 
 **Other**
 - **Download diagnostics** works again. It failed with `AttributeError: 'HomeAssistant' object has no attribute 'version'`.
+- The first start after an upgrade and the removal of an account no longer wait up to a minute for a statistics clean-up that had already finished.
 
 **For contributors**
-- CI runs a Python type check (mypy, with a baseline that can only shrink) and a JavaScript check of the panel modules. CI installs with uv and keeps its caches, which halves the time of the test job.
+- CI runs a Python type check (mypy, with a baseline that can only shrink), a JavaScript check of the panel modules, and an end-to-end test on a real Home Assistant with a fake PGE: setup, the first sync, entity states, statistics, every service, diagnostics, unload and removal. CI installs with uv and keeps its caches, which halves the time of the test job.
 
 This does not change Time of Day or billing calculations.
 
@@ -45,4 +46,4 @@ This does not change Time of Day or billing calculations.
 - A dashboard button that calls a PGE service as a non-admin user stops working. Run the action from an automation or script, or as an admin.
 - A `pge_energy.backfill` call with a date that has no time zone now means Pacific time. Before, it used the server's time zone.
 
-Tracked as #5, #13, #14, #15, #16, #45, #46, #47, #55, #61, #63, #64, #70, #73 and #74.
+Tracked as #5, #13, #14, #15, #16, #45, #46, #47, #55, #61, #63, #64, #65, #70, #73 and #74.

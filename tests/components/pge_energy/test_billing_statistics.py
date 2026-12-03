@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import threading
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -191,11 +193,27 @@ class TestAsyncImport:
             assert by_suffix[STATISTIC_ID_SUFFIX_BILL_KWH] is None
 
 
+def _clear_on_recorder_thread() -> MagicMock:
+    """Stand-in for ``async_clear_statistics`` that calls ``on_done`` on another thread.
+
+    The real recorder runs ``on_done`` on its own thread (fork issue 65).
+    """
+
+    def _clear(_ids: list[str], *, on_done=None) -> None:
+        if on_done is not None:
+            worker = threading.Thread(target=on_done, name="Recorder")
+            worker.start()
+            worker.join()
+
+    return MagicMock(side_effect=_clear)
+
+
 @pytest.mark.asyncio
 async def test_billing_mirror_cleanup_runs_once():
     hass = MagicMock()
+    hass.loop = asyncio.get_running_loop()
     store = ImportStoreData(account_key="key", billing_mirror_cleanup_done=False)
-    clear = MagicMock(side_effect=lambda ids, *, on_done=None: on_done() if on_done else None)
+    clear = _clear_on_recorder_thread()
     instance = MagicMock()
     instance.async_clear_statistics = clear
 
@@ -234,8 +252,9 @@ async def test_billing_mirror_cleanup_runs_once():
 @pytest.mark.asyncio
 async def test_bill_avg_temp_mirror_cleanup_runs_once():
     hass = MagicMock()
+    hass.loop = asyncio.get_running_loop()
     store = ImportStoreData(account_key="key", bill_avg_temp_mirror_cleanup_done=False)
-    clear = MagicMock(side_effect=lambda ids, *, on_done=None: on_done() if on_done else None)
+    clear = _clear_on_recorder_thread()
     instance = MagicMock()
     instance.async_clear_statistics = clear
 
