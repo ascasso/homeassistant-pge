@@ -60,6 +60,7 @@ def _coordinator(options: dict[str, Any] | None = None) -> SimpleNamespace:
         auth_manager=MagicMock(),
         sync_job_in_progress=False,
         bill_pdf_summary={},
+        async_save_store=AsyncMock(return_value=True),
     )
 
 
@@ -90,12 +91,7 @@ class _Portal:
 @pytest.fixture
 def portal() -> Any:
     fake = _Portal()
-    save = AsyncMock()
-    with (
-        patch.object(bill_pdf_sync, "async_download_bill_pdf", fake),
-        patch.object(bill_pdf_sync, "async_save_import_state", save),
-    ):
-        fake.save = save
+    with patch.object(bill_pdf_sync, "async_download_bill_pdf", fake):
         yield fake
 
 
@@ -130,7 +126,7 @@ async def test_skipped_unless_billing_and_downloads_are_on(tmp_path: Path, porta
     _index(coordinator, NEW)
     assert await _sync(_hass(tmp_path), coordinator) == {"skipped": True}
     assert portal.calls == []
-    portal.save.assert_not_awaited()
+    coordinator.async_save_store.assert_not_awaited()
 
 
 async def test_downloads_writes_and_indexes(tmp_path: Path, portal) -> None:
@@ -148,7 +144,7 @@ async def test_downloads_writes_and_indexes(tmp_path: Path, portal) -> None:
     assert len(record.source_sha256) == 64
     assert coordinator.import_store.bill_pdf_last_success is not None
     assert coordinator.import_store.bill_pdf_last_error is None
-    portal.save.assert_awaited_once()
+    coordinator.async_save_store.assert_awaited_once()
 
 
 async def test_existing_file_is_kept_without_a_download_or_a_read(tmp_path: Path, portal) -> None:

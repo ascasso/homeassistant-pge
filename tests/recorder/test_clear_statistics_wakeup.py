@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import Any
 
 import pytest
@@ -38,7 +39,7 @@ from custom_components.pge_energy.billing_statistics import (
 )
 from custom_components.pge_energy.const import DOMAIN, ENTITY_UNIQUE_BILL_AVG_TEMPERATURE
 from custom_components.pge_energy.statistics import async_clear_entry_statistics
-from custom_components.pge_energy.store import ImportStoreData
+from custom_components.pge_energy.store import ImportStoreData, async_save_import_state
 
 ACCOUNT_KEY = "wakeupkey0000000"
 ENTRY_ID = "wakeup_entry"
@@ -59,7 +60,7 @@ async def _billing_mirrors(hass: HomeAssistant) -> bool:
         _register_sensor(hass, suffix)
     store = ImportStoreData(account_key=ACCOUNT_KEY)
     result = await async_cleanup_orphaned_billing_entity_mirrors(
-        hass, entry_id=ENTRY_ID, account_key=ACCOUNT_KEY, store=store
+        hass, save_store=partial(async_save_import_state, hass, ENTRY_ID, store), account_key=ACCOUNT_KEY, store=store
     )
     assert store.billing_mirror_cleanup_done is True
     return result
@@ -69,7 +70,7 @@ async def _bill_avg_temperature(hass: HomeAssistant) -> bool:
     _register_sensor(hass, ENTITY_UNIQUE_BILL_AVG_TEMPERATURE)
     store = ImportStoreData(account_key=ACCOUNT_KEY)
     result = await async_clear_bill_avg_temp_entity_statistics(
-        hass, entry_id=ENTRY_ID, account_key=ACCOUNT_KEY, store=store
+        hass, save_store=partial(async_save_import_state, hass, ENTRY_ID, store), account_key=ACCOUNT_KEY, store=store
     )
     assert store.bill_avg_temp_mirror_cleanup_done is True
     return result

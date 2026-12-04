@@ -13,6 +13,7 @@ from custom_components.pge_energy.import_transaction import ImportOutcome, async
 from custom_components.pge_energy.models import UsageInterval, UsageResolution
 from custom_components.pge_energy.statistics import ImportBaselineResult
 from custom_components.pge_energy.store import ImportStoreData
+from tests.save_store import bind_save
 
 pytestmark = pytest.mark.asyncio
 
@@ -88,13 +89,13 @@ async def _run(
     intervals: list[UsageInterval],
     complete_days: tuple[str, ...] = (),
 ) -> Any:
+    bind_save(coord, recorder.save)
     return await async_import_locked(
         object(),
         "entry1",
         coord,
         intervals,
         include_cost=True,
-        save_state=recorder.save,
         import_statistics=recorder.import_,
         complete_days=complete_days,
     )

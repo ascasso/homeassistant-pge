@@ -31,9 +31,8 @@ _LOGGER = logging.getLogger(__name__)
 
 PRE_IMPORT_SAVE_ATTEMPTS = 2
 
-# The callers pass their module's ``async_save_import_state`` and
-# ``async_import_with_baseline``, so each module's tests patch their own names.
-SaveState = Callable[..., Awaitable[bool | None]]
+# The callers pass their module's ``async_import_with_baseline``, so each
+# module's tests patch their own name. Saves go through the coordinator.
 ImportStatistics = Callable[..., Awaitable[ImportBaselineResult]]
 
 
@@ -65,7 +64,6 @@ async def async_import_locked(
     intervals: list[UsageInterval],
     *,
     include_cost: bool,
-    save_state: SaveState,
     import_statistics: ImportStatistics,
     complete_days: Iterable[str] = (),
     skip_completed_days: Iterable[str] = (),
@@ -84,7 +82,6 @@ async def async_import_locked(
         coordinator,
         intervals,
         include_cost=include_cost,
-        save_state=save_state,
         import_statistics=import_statistics,
         complete_days=complete_days,
         skip_completed_days=frozenset(skip_completed_days),
@@ -103,7 +100,6 @@ async def _async_transaction(
     intervals: list[UsageInterval],
     *,
     include_cost: bool,
-    save_state: SaveState,
     import_statistics: ImportStatistics,
     complete_days: Iterable[str],
     skip_completed_days: frozenset[str],
@@ -134,7 +130,7 @@ async def _async_transaction(
         if any(iv.resolution is not UsageResolution.HOURLY for iv in intervals):
             staged = stage_coarse_totals(store, intervals, include_cost=include_cost)
         store.dirty_from = min(iv.start for iv in intervals).isoformat()
-        if not await _async_save_marker(hass, entry_id, store, save_state):
+        if not await _async_save_marker(entry_id, coordinator):
             # Not on disk: drop it from memory too, so a later save cannot
             # write a marker no import stands behind.
             store.dirty_from = None
@@ -175,20 +171,15 @@ async def _async_transaction(
         # Queued while still holding the lock. Until it lands, disk keeps the
         # marker and the next start repeats a harmless repair.
         with contextlib.suppress(TimeoutError):
-            await save_state(hass, entry_id, store, critical=False)
+            await coordinator.async_save_store(critical=False)
         return ImportAttempt(ImportOutcome.OK, result=result)
 
 
-async def _async_save_marker(
-    hass: HomeAssistant,
-    entry_id: str,
-    store: ImportStoreData,
-    save_state: SaveState,
-) -> bool:
+async def _async_save_marker(entry_id: str, coordinator: PGECoordinator) -> bool:
     """Inline durable save, retried once; False when the marker is not on disk."""
     for _attempt in range(PRE_IMPORT_SAVE_ATTEMPTS):
         try:
-            saved = await save_state(hass, entry_id, store)
+            saved = await coordinator.async_save_store()
         except TimeoutError:
             # A known-stalled write parked this payload; a retry would only
             # reopen the same window.

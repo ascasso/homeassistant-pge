@@ -96,7 +96,7 @@ class _Recorder:
 def recorder(monkeypatch) -> _Recorder:
     rec = _Recorder()
     monkeypatch.setattr(backfill, "async_import_with_baseline", rec)
-    monkeypatch.setattr(backfill, "async_save_import_state", AsyncMock())
+    monkeypatch.setattr("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock())
     monkeypatch.setattr(backfill, "BACKFILL_DELAY_BETWEEN_CHUNKS", 0)
     return rec
 

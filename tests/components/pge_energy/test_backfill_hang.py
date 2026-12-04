@@ -31,6 +31,7 @@ from custom_components.pge_energy.statistics import ImportBaselineResult, async_
 from custom_components.pge_energy.store import ImportStoreData, async_save_import_state
 from custom_components.pge_energy.time_util import PGE_TZ, local_day_bounds, today_local
 from tests.loaded_entries import add_loaded_entry
+from tests.save_store import bind_save
 
 
 def _make_coordinator() -> PGECoordinator:
@@ -300,10 +301,6 @@ async def test_cancelled_error_retains_targets():
 
     with (
         patch(
-            "custom_components.pge_energy.async_save_import_state",
-            AsyncMock(),
-        ),
-        patch(
             "custom_components.pge_energy.async_backfill_range",
             hang_range,
         ),
@@ -402,10 +399,6 @@ async def test_tier_timeout_continues_to_daily(monkeypatch):
             monthly,
         ),
         patch(
-            "custom_components.pge_energy.backfill.async_save_import_state",
-            AsyncMock(),
-        ),
-        patch(
             "custom_components.pge_energy.coordinator.async_save_import_state",
             AsyncMock(),
         ),
@@ -497,12 +490,8 @@ async def test_pre_try_zombie_window_on_initial_save_timeout():
 
     with (
         patch(
-            "custom_components.pge_energy.async_save_import_state",
-            AsyncMock(side_effect=TimeoutError()),
-        ),
-        patch(
             "custom_components.pge_energy.coordinator.async_save_import_state",
-            AsyncMock(),
+            AsyncMock(side_effect=TimeoutError()),
         ),
     ):
         await _async_run_backfill(coord.hass, coord.entry.entry_id, coord, start, end)
@@ -566,7 +555,6 @@ async def test_orphan_does_not_clear_successor_targets():
             raise
 
     with (
-        patch("custom_components.pge_energy.async_save_import_state", AsyncMock()),
         patch("custom_components.pge_energy.async_backfill_range", hang),
         patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock()),
     ):
@@ -680,10 +668,6 @@ async def test_hourly_backfill_fetches_newest_incomplete_day_first():
             fake_fetch,
         ),
         patch(
-            "custom_components.pge_energy.backfill.async_save_import_state",
-            AsyncMock(),
-        ),
-        patch(
             "custom_components.pge_energy.coordinator.async_save_import_state",
             AsyncMock(),
         ),
@@ -712,10 +696,7 @@ async def test_backfill_exit_requests_tip_refresh():
             "custom_components.pge_energy.async_run_billing_sync",
             AsyncMock(),
         ),
-        patch(
-            "custom_components.pge_energy.async_save_import_state",
-            AsyncMock(),
-        ),
+        patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock()),
     ):
         await _async_run_backfill(coord.hass, coord.entry.entry_id, coord, start, end)
     coord.async_request_refresh.assert_awaited()
@@ -744,7 +725,7 @@ async def test_batch_checkpoint_transaction_holds_import_lock(monkeypatch):
         events.append(("import", coord.import_lock.locked()))
         return ImportBaselineResult(1)
 
-    monkeypatch.setattr(backfill, "async_save_import_state", _rec_save)
+    bind_save(coord, _rec_save)
     monkeypatch.setattr(backfill, "async_import_with_baseline", _rec_import)
 
     ok = await backfill._async_import_batch(MagicMock(), "entry1", coord, [interval])
@@ -804,7 +785,7 @@ async def test_retry_rebinds_store_replaced_by_reset_during_fetch(monkeypatch):
     monkeypatch.setattr(pge_root, "validate_hourly_day", lambda *a, **k: (True, ""))
     monkeypatch.setattr(pge_root, "is_invalid_closed_day", lambda ok, reason: not ok)
     monkeypatch.setattr(pge_root, "async_import_with_baseline", _rec_import)
-    monkeypatch.setattr(pge_root, "async_save_import_state", _rec_save)
+    bind_save(coord, _rec_save)
 
     await pge_root._async_retry_failed_ranges(MagicMock(), coord)
 
@@ -833,7 +814,7 @@ async def test_batch_defers_when_store_discards_stale_critical_save(monkeypatch)
     async def _rec_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
         return False  # store layer discarded the save as stale
 
-    monkeypatch.setattr(backfill, "async_save_import_state", _rec_save)
+    bind_save(coord, _rec_save)
     monkeypatch.setattr(backfill, "async_import_with_baseline", record_import)
 
     ok = await backfill._async_import_batch(MagicMock(), "entry1", coord, [interval])
@@ -863,7 +844,7 @@ async def test_batch_fatal_on_import_error_retains_marker(monkeypatch):
     async def _boom(hass, account_key, intervals, **kwargs):  # noqa: ARG001
         raise RuntimeError("recorder exploded mid-import")
 
-    monkeypatch.setattr(backfill, "async_save_import_state", _rec_save)
+    bind_save(coord, _rec_save)
     monkeypatch.setattr(backfill, "async_import_with_baseline", _boom)
 
     ok = await backfill._async_import_batch(MagicMock(), "entry1", coord, [interval])
@@ -892,7 +873,7 @@ async def test_batch_defers_when_recovery_marker_retained(monkeypatch):
         end=datetime(2024, 1, 2, tzinfo=UTC),
     )
     record_import = AsyncMock(return_value=SimpleNamespace(cost_failed_days=[]))
-    monkeypatch.setattr(backfill, "async_save_import_state", AsyncMock())
+    bind_save(coord, AsyncMock())
     monkeypatch.setattr(backfill, "async_import_with_baseline", record_import)
 
     ok = await backfill._async_import_batch(MagicMock(), "entry1", coord, [interval])
@@ -939,7 +920,6 @@ async def test_hourly_fatal_stops_daily_and_monthly_tiers(monkeypatch):
         patch.object(backfill, "validate_hourly_day", lambda *a, **k: (True, "")),
         patch.object(backfill, "is_invalid_closed_day", lambda ok, reason: not ok),
         patch.object(backfill, "async_import_with_baseline", _boom),
-        patch.object(backfill, "async_save_import_state", AsyncMock()),
         patch.object(backfill, "_async_backfill_daily", daily),
         patch.object(backfill, "_async_backfill_monthly", monthly),
         patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock()),
@@ -972,7 +952,7 @@ async def test_batch_defers_when_generation_stale(monkeypatch):
         end=datetime(2024, 1, 2, tzinfo=UTC),
     )
     record_import = AsyncMock(return_value=SimpleNamespace(cost_failed_days=[]))
-    monkeypatch.setattr(backfill, "async_save_import_state", AsyncMock())
+    bind_save(coord, AsyncMock())
     monkeypatch.setattr(backfill, "async_import_with_baseline", record_import)
 
     ok = await backfill._async_import_batch(MagicMock(), "entry1", coord, [interval])
@@ -1029,7 +1009,7 @@ async def test_retry_stops_after_import_failure_keeping_marker(monkeypatch):
     monkeypatch.setattr(pge_root, "validate_hourly_day", lambda *a, **k: (True, ""))
     monkeypatch.setattr(pge_root, "is_invalid_closed_day", lambda ok, reason: not ok)
     monkeypatch.setattr(pge_root, "async_import_with_baseline", _boom)
-    monkeypatch.setattr(pge_root, "async_save_import_state", AsyncMock())
+    bind_save(coord, AsyncMock())
 
     await pge_root._async_retry_failed_ranges(MagicMock(), coord)
 
@@ -1072,7 +1052,7 @@ async def test_retry_skips_when_recovery_marker_already_pending(monkeypatch):
     monkeypatch.setattr(pge_root, "validate_hourly_day", lambda *a, **k: (True, ""))
     monkeypatch.setattr(pge_root, "is_invalid_closed_day", lambda ok, reason: not ok)
     monkeypatch.setattr(pge_root, "async_import_with_baseline", record_import)
-    monkeypatch.setattr(pge_root, "async_save_import_state", AsyncMock())
+    bind_save(coord, AsyncMock())
 
     await pge_root._async_retry_failed_ranges(MagicMock(), coord)
 
@@ -1100,7 +1080,6 @@ async def test_daily_fatal_stops_monthly_tier_even_after_repair(monkeypatch):
         patch.object(backfill, "compute_hourly_date_range", lambda *a, **k: None),
         patch.object(backfill, "_async_backfill_daily", daily),
         patch.object(backfill, "_async_backfill_monthly", monthly),
-        patch.object(backfill, "async_save_import_state", AsyncMock()),
         patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock()),
     ):
         await async_backfill_range(coord.hass, coord.entry.entry_id, coord, start, end)
@@ -1172,7 +1151,6 @@ async def test_gapped_hourly_frontier_skips_coarse_tiers(monkeypatch):
     with (
         patch.object(backfill, "async_fetch_hourly_day", fake_fetch),
         patch.object(backfill, "_async_import_batch", capture_batch),
-        patch.object(backfill, "async_save_import_state", AsyncMock()),
         patch.object(coord, "async_get_usage_with_auth_retry", fake_daily),
         patch.object(coord, "async_get_monthly_usage_with_auth_retry", fake_monthly),
         patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock()),
