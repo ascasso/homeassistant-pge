@@ -111,7 +111,7 @@ disable_error_code = [
 [[tool.mypy.overrides]]
 module = "custom_components.pge_energy.statistics"
 disable_error_code = [
-  "arg-type",  # 11
+  "arg-type",  # 10
   "no-untyped-def",  # 1
   "operator",  # 1
 ]

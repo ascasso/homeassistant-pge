@@ -4,7 +4,7 @@ import asyncio
 import logging
 import math
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
@@ -863,11 +863,15 @@ async def async_verify_statistic_states(
     *,
     start: datetime,
     end: datetime,
+    expected_sums: Mapping[datetime, float] | None = None,
 ) -> None:
     """Re-read hour rows and require exact state matches for expected starts.
 
     Distinguishes a missing row (write never landed) from a present row with a
     stale ``state`` (dropped/partial update or infrastructure fault).
+    ``expected_sums`` also checks ``sum`` (relative tolerance 1e-9): Home
+    Assistant swallows a failed row update, and a rewrite that only moves the
+    sum leaves the old state in place.
     """
     if not expected_states:
         return
@@ -888,6 +892,16 @@ async def async_verify_statistic_states(
         if abs(actual - expected) > 1e-9:
             raise RuntimeError(
                 f"Recorder state stale {statistic_id} @ {key.isoformat()}: expected={expected} actual={actual}"
+            )
+    for row_start, expected_sum in (expected_sums or {}).items():
+        key = row_start.astimezone(UTC)
+        row = mapped.get(key)
+        if row is None:
+            raise RuntimeError(f"Recorder row absent {statistic_id} @ {key.isoformat()} (expected sum={expected_sum})")
+        actual_sum = float(row.get("sum") or 0.0)
+        if abs(actual_sum - expected_sum) > 1e-9 * max(1.0, abs(expected_sum)):
+            raise RuntimeError(
+                f"Recorder sum stale {statistic_id} @ {key.isoformat()}: expected={expected_sum} actual={actual_sum}"
             )
 
 
@@ -944,7 +958,7 @@ async def async_ack_external_statistics(
     start: datetime,
     end: datetime,
 ) -> None:
-    """Wait for the recorder queue, verify states, and re-issue the write on mismatch.
+    """Wait for the recorder queue, verify states and sums, and re-issue the write on mismatch.
 
     Re-reading alone cannot converge when ``import_statistics`` dropped the job
     (HA swallows SQLAlchemyError inside ``_update_statistics`` and still returns
@@ -952,6 +966,7 @@ async def async_ack_external_statistics(
     """
     if not expected_states:
         return
+    expected_sums = {row["start"].astimezone(UTC): float(row["sum"]) for row in stats if row.get("sum") is not None}
     last_error: Exception | None = None
     for attempt in range(STATISTICS_ACK_WRITE_ATTEMPTS):
         await async_wait_recorder_queue(hass)
@@ -962,6 +977,7 @@ async def async_ack_external_statistics(
                 expected_states,
                 start=start,
                 end=end,
+                expected_sums=expected_sums,
             )
             return
         except RuntimeError as exc:
@@ -978,25 +994,28 @@ def _expected_from_stats(stats: list[dict]) -> dict[datetime, float]:
     return {row["start"].astimezone(UTC): float(row["state"]) for row in stats}
 
 
-async def async_repair_suffix_sums(
+async def _async_repair_cumulative_suffix(
     hass: HomeAssistant,
     account_key: str,
     dirty_from: datetime,
     *,
-    account_id: str | None = None,
+    account_id: str | None,
+    statistic_suffix: str,
+    entity_unique_suffix: str,
+    metadata_builder: Callable[[str, str | None], StatisticMetaData],
+    entity_metadata_builder: Callable[[str, str], StatisticMetaData],
+    display_name: str,
 ) -> None:
-    """Rebuild cumulative sums from dirty_from using stored states only."""
-    consumption_id = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_CONSUMPTION)
-    cost_id = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_COST)
-    last = await _async_get_last_stats(hass, consumption_id)
+    """Rebuild one cumulative series' sums from ``dirty_from`` using stored states."""
+    statistic_id = _get_statistic_id(account_key, statistic_suffix)
+    last = await _async_get_last_stats(hass, statistic_id)
     if last is None or last[1] is None:
         return
-    suffix_end = last[1]
-    existing = await _async_get_stats_map(hass, consumption_id, dirty_from, suffix_end + timedelta(hours=1))
+    end = last[1] + timedelta(hours=1)
+    existing = await _async_get_stats_map(hass, statistic_id, dirty_from, end)
     if not existing:
         return
-    anchor = await _async_anchor_sum(hass, consumption_id, dirty_from)
-    running = anchor
+    running = await _async_anchor_sum(hass, statistic_id, dirty_from)
     stats: list[dict] = []
     expected: dict[datetime, float] = {}
     for start in sorted(existing):
@@ -1006,68 +1025,87 @@ async def async_repair_suffix_sums(
         running += state
         stats.append(_stat_row(start, state, running))
         expected[start] = state
-    if stats:
-        cons_meta = _build_consumption_metadata(account_key, account_id)
-        async_add_external_statistics(hass, cons_meta, stats)
-        await async_ack_external_statistics(
-            hass,
-            statistic_id=consumption_id,
-            metadata=cons_meta,
-            stats=stats,
-            expected_states=expected,
-            start=dirty_from,
-            end=suffix_end + timedelta(hours=1),
-        )
-        _async_mirror_entity_statistics(
-            hass,
-            account_key=account_key,
-            unique_suffix=ENTITY_UNIQUE_ENERGY,
-            entity_metadata=_build_entity_consumption_metadata(
-                "sensor._",
-                _entity_statistic_name(),
-            ),
-            stats=stats,
-        )
+    if not stats:
+        return
+    meta = metadata_builder(account_key, account_id)
+    async_add_external_statistics(hass, meta, stats)
+    _async_mirror_entity_statistics(
+        hass,
+        account_key=account_key,
+        unique_suffix=entity_unique_suffix,
+        entity_metadata=entity_metadata_builder("sensor._", display_name),
+        stats=stats,
+    )
+    await async_ack_external_statistics(
+        hass,
+        statistic_id=statistic_id,
+        metadata=meta,
+        stats=stats,
+        expected_states=expected,
+        start=dirty_from,
+        end=end,
+    )
 
-    cost_last = await _async_get_last_stats(hass, cost_id)
-    if cost_last is None or cost_last[1] is None:
-        return
-    cost_existing = await _async_get_stats_map(hass, cost_id, dirty_from, cost_last[1] + timedelta(hours=1))
-    if not cost_existing:
-        return
-    cost_anchor = await _async_anchor_sum(hass, cost_id, dirty_from)
-    cost_running = cost_anchor
-    cost_stats: list[dict] = []
-    cost_expected: dict[datetime, float] = {}
-    for start in sorted(cost_existing):
-        if start < dirty_from:
-            continue
-        state = float(cost_existing[start]["state"])
-        cost_running += state
-        cost_stats.append(_stat_row(start, state, cost_running))
-        cost_expected[start] = state
-    if cost_stats:
-        cost_meta = _build_cost_metadata(account_key, account_id)
-        async_add_external_statistics(hass, cost_meta, cost_stats)
-        _async_mirror_entity_statistics(
-            hass,
-            account_key=account_key,
-            unique_suffix=ENTITY_UNIQUE_COST,
-            entity_metadata=_build_entity_cost_metadata(
-                "sensor._",
-                _entity_statistic_name(cost=True),
-            ),
-            stats=cost_stats,
-        )
-        await async_ack_external_statistics(
-            hass,
-            statistic_id=cost_id,
-            metadata=cost_meta,
-            stats=cost_stats,
-            expected_states=cost_expected,
-            start=dirty_from,
-            end=cost_last[1] + timedelta(hours=1),
-        )
+
+async def async_repair_suffix_sums(
+    hass: HomeAssistant,
+    account_key: str,
+    dirty_from: datetime,
+    *,
+    account_id: str | None = None,
+) -> None:
+    """Rebuild cumulative sums from dirty_from using stored states only.
+
+    Every series with a sum is repaired on its own (an empty or failed series
+    does not skip the others), on the external id and on its mirror. The
+    first ack failure is raised after all of them ran, so the marker stays.
+    """
+    first_error: RuntimeError | None = None
+    for suffix, unique_suffix, builder, entity_builder, name in (
+        (
+            STATISTIC_ID_SUFFIX_CONSUMPTION,
+            ENTITY_UNIQUE_ENERGY,
+            _build_consumption_metadata,
+            _build_entity_consumption_metadata,
+            _entity_statistic_name(),
+        ),
+        (
+            STATISTIC_ID_SUFFIX_RETURN,
+            ENTITY_UNIQUE_RETURN,
+            _build_return_metadata,
+            _build_entity_return_metadata,
+            _entity_statistic_name(return_energy=True),
+        ),
+        (
+            STATISTIC_ID_SUFFIX_COST,
+            ENTITY_UNIQUE_COST,
+            _build_cost_metadata,
+            _build_entity_cost_metadata,
+            _entity_statistic_name(cost=True),
+        ),
+        (
+            STATISTIC_ID_SUFFIX_COMPENSATION,
+            ENTITY_UNIQUE_COMPENSATION,
+            _build_compensation_metadata,
+            _build_entity_compensation_metadata,
+            _entity_statistic_name(compensation=True),
+        ),
+    ):
+        try:
+            await _async_repair_cumulative_suffix(
+                hass,
+                account_key,
+                dirty_from,
+                account_id=account_id,
+                statistic_suffix=suffix,
+                entity_unique_suffix=unique_suffix,
+                metadata_builder=builder,
+                entity_metadata_builder=entity_builder,
+                display_name=name,
+            )
+        except RuntimeError as exc:
+            if first_error is None:
+                first_error = exc
 
     # Temperature is mean-only; rewrite dirty window from stored states (no sum rebuild).
     temp_id = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_TEMPERATURE)
@@ -1101,6 +1139,8 @@ async def async_repair_suffix_sums(
                 start=dirty_from,
                 end=temp_last[1] + timedelta(hours=1),
             )
+    if first_error is not None:
+        raise first_error
 
 
 def _hour_slots(day: date) -> list[datetime]:
