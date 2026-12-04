@@ -251,7 +251,7 @@ Credential login discovers which account numbers belong to the login **before** 
 - **Account match:** multi-account logins return multiple `accounts[]` rows — select by plaintext `accountNumber` and/or `encryptedAccountNumber` for the bound entry; never assume `accounts[0]`. Unmatched targets raise (no silent first-account fallback). List paging limit is 50.
 - **Do not use** `getViewPaymentHistoryChargeSummary` — live portal returns opaque GraphQL errors; nested history is the working path.
 - **WAF note:** keep the paymentHistory field selection compact (one-line selection); some multiline documents have returned HTTP 403 from Apigee.
-- **Refresh after complete:** once the ledger checkpoint is complete, only the newest page is re-read (without its last hour when that hour may continue on the next page); older bill/payment corrections are not re-fetched (reset the import Store to re-page). An empty response to that refresh changes nothing.
+- **Refresh after complete:** once the ledger checkpoint is complete, only the newest page is re-read (without its last hour when that hour may continue on the next page); older bill/payment corrections are not re-fetched (`reset_import_checkpoint` keeps the ledger checkpoint; only a new import Store re-pages). An empty response to that refresh changes nothing.
 
 ### `getEnergyTrackerData` (`EnergyTrackerDataParams`) — open-cycle estimates
 

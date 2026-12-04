@@ -659,7 +659,7 @@ All long-running services require `entry_id`. Every service is **admin only**: a
 | `pge_energy.refresh`                 | Force a poll (optional `entry_id`)                                       |
 | `pge_energy.backfill`                | Tiered hourly → daily → monthly backfill over `start_date`–`end_date`    |
 | `pge_energy.retry_failed_ranges`     | Retry previously failed import ranges                                    |
-| `pge_energy.reset_import_checkpoint` | Reset the backfill watermark (does not delete recorder history)          |
+| `pge_energy.reset_import_checkpoint` | Forget usage import progress (keeps history, bill PDFs, PTR, billing)    |
 | `pge_energy.download_bill_pdf`       | Download a specific statement PDF (`bill_date`; optional `force`)        |
 | `pge_energy.set_ptr_event`           | Schedule a manual Peak Time Rebate window (`start_date`, `end_date`)     |
 | `pge_energy.clear_ptr_event`         | Remove the scheduled Peak Time Rebate window                             |

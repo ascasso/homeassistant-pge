@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -9,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
+from custom_components.pge_energy import store as store_mod
 from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
 from custom_components.pge_energy.exceptions import (
     PGEAuthenticationError,
@@ -17,7 +19,7 @@ from custom_components.pge_energy.exceptions import (
     PGESchemaError,
     PGETokenRejectedError,
 )
-from custom_components.pge_energy.models import UsageInterval, UsageResolution, UsageResponse
+from custom_components.pge_energy.models import SyncProgressSnapshot, UsageInterval, UsageResolution, UsageResponse
 from custom_components.pge_energy.statistics import ImportBaselineResult
 from custom_components.pge_energy.store import ImportStoreData
 from custom_components.pge_energy.time_util import local_day_bounds, today_local
@@ -839,11 +841,11 @@ async def test_reset_checkpoint_waits_for_import_transaction():
     coord = _make_coordinator()
     clear_calls: list[bool] = []
 
-    async def _rec_clear(hass, entry_id):  # noqa: ARG001
+    async def _rec_clear(hass, entry_id, data, *, critical=True):  # noqa: ARG001
         clear_calls.append(coord.import_lock.locked())
 
     with patch(
-        "custom_components.pge_energy.coordinator.async_clear_import_state",
+        "custom_components.pge_energy.coordinator.async_save_import_state",
         AsyncMock(side_effect=_rec_clear),
     ):
         await coord.import_lock.acquire()  # an import transaction is active
@@ -861,18 +863,176 @@ async def test_reset_checkpoint_holds_backfill_reservation():
     """A new backfill cannot reserve the slot while a reset is in flight."""
     coord = _make_coordinator()
 
-    async def _rec_clear(hass, entry_id):  # noqa: ARG001
-        # Mid-reset (slow empty write): the slot must stay reserved.
+    async def _rec_clear(hass, entry_id, data, *, critical=True):  # noqa: ARG001
+        # Mid-reset (slow write): the slot must stay reserved.
         assert coord.try_reserve_backfill() is False
 
     with patch(
-        "custom_components.pge_energy.coordinator.async_clear_import_state",
+        "custom_components.pge_energy.coordinator.async_save_import_state",
         AsyncMock(side_effect=_rec_clear),
     ):
         await coord.async_reset_checkpoint()
 
     assert coord.backfill_in_progress is False  # released afterwards
     assert coord.try_reserve_backfill() is True
+
+
+# Fork issue 87: a checkpoint reset clears usage import progress and keeps the
+# rest of the Store. Every ImportStoreData field must be in exactly one set.
+_RESET_FIELDS = {
+    "target_start",
+    "target_end",
+    "completed_local_dates",
+    "failed_local_dates",
+    "dirty_from",
+    "last_commit",
+    "last_imported_start",
+    "last_imported_end",
+    "sync_status",
+    "sync_phase",
+    "sync_done",
+    "sync_total",
+    "sync_percent",
+    "sync_started_at",
+    "sync_eta_seconds",
+    "sync_message",
+    "sync_error",
+}
+_KEPT_FIELDS = {
+    "schema_version",
+    "account_key",
+    "billing_history_offset",
+    "billing_history_total",
+    "billing_history_complete",
+    "billing_history_empty_runs",
+    "billing_last_success",
+    "billing_failed_pages",
+    "billing_last_error",
+    "billing_mirror_cleanup_done",
+    "bill_avg_temp_mirror_cleanup_done",
+    "signed_usage_split_migration_done",
+    "coarse_kwh_dates",
+    "coarse_cost_dates",
+    "coarse_provenance_migration_done",
+    "bill_pdf_index",
+    "bill_pdf_last_success",
+    "bill_pdf_last_error",
+    "bill_pdf_parse_cleanup_done",
+    "net_metering_snapshot",
+    "rate_compare_snapshot",
+    "account_snapshot",
+    "programs_snapshot",
+    "tracker_estimates",
+    "tip_intervals",
+    "last_successful_update",
+    "newest_interval",
+    "api_host",
+    "cognito_rate_limit_until",
+    "ptr_scheduled_event",
+    "ptr_seen_event_dates",
+    "ptr_detected_event",
+    "ptr_detection_initialized",
+}
+
+
+def _field_default(f: dataclasses.Field):
+    return f.default_factory() if f.default_factory is not dataclasses.MISSING else f.default
+
+
+def _filled_value(f: dataclasses.Field):
+    default = _field_default(f)
+    if isinstance(default, bool):
+        return not default
+    if isinstance(default, int):
+        return default + 7
+    if isinstance(default, list):
+        return [f"{f.name}-item"]
+    if isinstance(default, dict):
+        return {f"{f.name}-key": "daily"}
+    return f"{f.name}-value"
+
+
+@pytest.mark.asyncio
+async def test_reset_checkpoint_clears_import_progress_and_keeps_every_other_field():
+    """Fill every Store field, reset, and check each one was cleared or kept."""
+    fields = dataclasses.fields(ImportStoreData)
+    names = {f.name for f in fields}
+    assert not names - _RESET_FIELDS - _KEPT_FIELDS, "classify the new field as reset or kept"
+    assert not _RESET_FIELDS & _KEPT_FIELDS
+    assert names == _RESET_FIELDS | _KEPT_FIELDS
+    assert set(store_mod.IMPORT_PROGRESS_FIELDS) == _RESET_FIELDS
+
+    coord = _make_coordinator()
+    store = coord._import_store
+    filled = {}
+    for f in fields:
+        filled[f.name] = _filled_value(f)
+        assert filled[f.name] != _field_default(f), f.name
+        setattr(store, f.name, filled[f.name])
+    coord._sync_progress = SyncProgressSnapshot(status="complete", phase="idle", done=3, total=3, percent=100)
+    saved: list[tuple[ImportStoreData, bool]] = []
+
+    async def _rec_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
+        saved.append((data, critical))
+
+    with patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock(side_effect=_rec_save)):
+        await coord.async_reset_checkpoint()
+
+    assert coord.import_store is store  # reset in place, not replaced
+    assert saved == [(store, True)]
+    for f in fields:
+        expected = _field_default(f) if f.name in _RESET_FIELDS else filled[f.name]
+        assert getattr(store, f.name) == expected, f.name
+    # In-memory mirrors of the reset fields follow.
+    assert coord.checkpoint.last_imported_end is None
+    assert coord.failed_ranges == []
+    assert coord.sync_progress.status == "idle"
+    assert coord.sync_progress.done == 0
+
+
+@pytest.mark.asyncio
+async def test_reset_save_lands_after_a_stalled_pre_reset_write(monkeypatch):
+    """A pre-reset write stalls, the reset saves, the stall ends: disk holds the reset."""
+    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 0.05)
+    release = asyncio.Event()
+    disk: list[dict] = []
+
+    class _StallFirstWrite:
+        hass = None
+        writes = 0
+
+        async def async_save(self, payload):
+            self.writes += 1
+            if self.writes == 1:
+                await release.wait()
+            disk.append(payload)
+
+    coord = _make_coordinator()
+    coord.hass.async_create_background_task = lambda target, **_kw: asyncio.get_running_loop().create_task(target)
+    store = coord._import_store
+    store.completed_local_dates = ["2024-06-01"]
+    store.target_start = "2024-06-01T00:00:00-07:00"
+    store.target_end = "2024-06-02T00:00:00-07:00"
+    store.ptr_scheduled_event = {"start": "2024-07-01T17:00:00-07:00"}
+    try:
+        with patch.object(store_mod, "_store_for_entry", return_value=_StallFirstWrite()):
+            with pytest.raises(TimeoutError):
+                await store_mod.async_save_import_state(coord.hass, "entry1", store, critical=True)
+            with pytest.raises(TimeoutError):  # deferred behind the stalled write
+                await coord.async_reset_checkpoint()
+            assert disk == []
+            release.set()
+            follow = store_mod._SAVE_STATES["entry1"].follow_task
+            assert follow is not None
+            await follow
+    finally:
+        store_mod._SAVE_STATES.pop("entry1", None)
+        store_mod._STORES.pop("entry1", None)
+
+    assert disk[0]["completed_local_dates"] == ["2024-06-01"]  # the stalled pre-reset write
+    assert disk[-1]["completed_local_dates"] == []
+    assert disk[-1]["target_start"] is None
+    assert disk[-1]["ptr_scheduled_event"] == {"start": "2024-07-01T17:00:00-07:00"}
 
 
 @pytest.mark.asyncio
@@ -1481,7 +1641,7 @@ async def test_auth_failure_preserves_retained_snapshots():
     coord.async_persist_sync_progress = _timeout_persist
     with (
         patch("custom_components.pge_energy.coordinator.async_import_with_baseline", AsyncMock()) as record_import,
-        patch("custom_components.pge_energy.coordinator.async_clear_import_state", AsyncMock()) as record_clear,
+        patch("custom_components.pge_energy.coordinator.reset_import_progress") as record_clear,
         patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock()) as record_save,
     ):
         data = await _poll(coord)
@@ -1511,7 +1671,7 @@ async def test_auth_failure_preserves_retained_snapshots():
     assert coord._import_store.last_imported_end == before["imported_end"]
     assert "PGE password reset required" in (coord.sync_progress.error or "")
     record_import.assert_not_awaited()
-    record_clear.assert_not_awaited()
+    record_clear.assert_not_called()
     record_save.assert_not_awaited()
 
 

@@ -118,8 +118,6 @@ disable_error_code = [
 [[tool.mypy.overrides]]
 module = "custom_components.pge_energy.store"
 disable_error_code = [
-  "arg-type",  # 2
-  "assignment",  # 1
-  "return-value",  # 5
-  "union-attr",  # 2
+  "return-value",  # 2
+  "union-attr",  # 1
 ]
