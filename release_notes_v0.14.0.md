@@ -90,4 +90,4 @@
   - `test_redirects.py` and `test_host_server_errors.py` run against local servers that stand in for PGE and Cognito.
 - The mypy baseline is down to 51 known errors.
 
-Tracked as #4, #6, #7, #8, #9, #20, #35, #38, #39, #50, #53, #57 and #102, and steps of #52.
+Tracked as #4, #6, #7, #8, #9, #20, #35, #38, #39, #50, #53, #57, #87 and #102, and steps of #52.
