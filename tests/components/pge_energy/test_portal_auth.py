@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiohttp
 import pytest
 
+from custom_components.pge_energy.api_host import ApiHostResolver
+from custom_components.pge_energy.const import PGE_API_HOSTS
 from custom_components.pge_energy.exceptions import (
     PGEAuthenticationError,
     PGECaptchaUnsupportedError,
@@ -826,11 +828,16 @@ class TestDefinitePasswordReject:
             cognito_ok = (200, {"AuthenticationResult": {"RefreshToken": "new"}})
             after_cognito = []
         session = _mock_session_post([cognito_ok, *after_cognito])
+        # One verified host: a discovery 5xx moves the login to the next host
+        # (fork issue 113), and with no other host it ends there.
+        resolver = ApiHostResolver(origins=(PGE_API_HOSTS[0],))
+        resolver.mark_verified_for_tests(PGE_API_HOSTS[0])
         with patch(_CLIENT_SESSION, return_value=session), pytest.raises(error) as caught:
             await async_login_or_refresh(
                 email="user@example.com",
                 password="secret",
                 refresh_credential="must-not-be-used",
+                host_resolver=resolver,
             )
         assert not isinstance(caught.value, PGEPasswordRejectedError)
         assert _auth_flows(session) == ["USER_PASSWORD_AUTH"]

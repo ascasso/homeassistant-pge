@@ -16,6 +16,7 @@ import logging
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -25,7 +26,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from homeassistant.core import HomeAssistant
 
-from custom_components.pge_energy import bill_pdf, portal_auth
+from custom_components.pge_energy import bill_pdf, bill_pdf_sync, portal_auth
 from custom_components.pge_energy.api import PGEApiClient
 from custom_components.pge_energy.api_host import PROBE_IDP_TOKEN, ApiHostResolver
 from custom_components.pge_energy.auth import PGEAuthManager
@@ -43,10 +44,17 @@ from custom_components.pge_energy.const import (
 from custom_components.pge_energy.exceptions import (
     PGEAuthenticationError,
     PGEConnectionError,
+    PGERateLimitError,
     PGERedirectError,
 )
 from custom_components.pge_energy.models import UsageResolution
 
+from .test_bill_pdf_sync import NEW, OLD
+from .test_bill_pdf_sync import _coordinator as _pdf_coordinator
+from .test_bill_pdf_sync import _hass as _pdf_hass
+from .test_bill_pdf_sync import _index as _pdf_index
+from .test_bill_pdf_sync import _on_disk as _pdf_on_disk
+from .test_bill_pdf_sync import _retain as _pdf_retain
 from .test_password_reject import (
     ACCOUNT_ID,
     EMAIL,
@@ -209,7 +217,7 @@ async def test_token_exchange_with_no_host_left_names_the_last_failure(
 # -- Account discovery ----------------------------------------------------------
 
 
-@pytest.mark.parametrize("status", [500, 502, 503, 504, 400, 403, 429])
+@pytest.mark.parametrize("status", [500, 502, 503, 504, 400, 403])
 async def test_discovery_server_error_is_a_connection_error(
     hosts: Any, session: aiohttp.ClientSession, status: int
 ) -> None:
@@ -349,7 +357,11 @@ def _discovery_fails(request: web.Request) -> web.StreamResponse:
     ("respond", "seen_first", "seen_second"),
     [
         (_json(503), [PGE_API_TOKEN_PATH], [PGE_API_TOKEN_PATH]),
-        (_discovery_fails, [PGE_API_TOKEN_PATH, PGE_API_GRAPHQL_PATH], []),
+        (
+            _discovery_fails,
+            [PGE_API_TOKEN_PATH, PGE_API_GRAPHQL_PATH],
+            [PGE_API_TOKEN_PATH, PGE_API_GRAPHQL_PATH],
+        ),
     ],
     ids=["token-exchange", "discovery"],
 )
@@ -378,7 +390,7 @@ async def test_server_errors_at_login_soft_fail_the_poll_without_reauth(
 
     cognito.assert_awaited_once()
     refresh.assert_not_awaited()
-    # Token exchange tried both listed hosts; discovery stayed on the host that issued the bearer.
+    # Both listed hosts were tried; discovery ran only on the host that issued its bearer.
     assert a.seen == seen_first
     assert b.seen == seen_second
     # Soft-failed as a connection failure: data kept, no prompt, no auth message.
@@ -517,3 +529,300 @@ async def test_connection_error_in_a_flow_is_cannot_connect(
     update.assert_not_called()
     assert "Traceback" not in caplog.text
     assert not [r for r in caplog.records if r.exc_info]
+
+
+# -- Fork issue 113: 403 and 429 at login, discovery failover, bill PDF 429, flows --
+
+
+def _status(status: int, *, as_json: bool, retry_after: str | None = None) -> Responder:
+    headers = {"Retry-After": retry_after} if retry_after is not None else None
+
+    def respond(_request: web.Request) -> web.StreamResponse:
+        if as_json:
+            return web.json_response({"message": "refused"}, status=status, headers=headers)
+        return web.Response(status=status, text="<html>refused</html>", headers=headers)
+
+    return respond
+
+
+_REFUSALS = [
+    (403, True),
+    (403, False),
+    (429, True),
+    (429, False),
+]
+_REFUSAL_IDS = ["403-json", "403-text", "429-json", "429-text"]
+
+
+def _assert_refusal(caught: pytest.ExceptionInfo[Exception], status: int) -> None:
+    # Neither is a refused credential, so neither can open reauth.
+    assert not isinstance(caught.value, PGEAuthenticationError)
+    if status == 429:
+        assert isinstance(caught.value, PGERateLimitError)
+        assert caught.value.retry_after == 60.0
+    else:
+        assert isinstance(caught.value, PGEConnectionError)
+    assert f"HTTP {status}" in str(caught.value)
+
+
+def _account_info(_request: web.Request) -> web.StreamResponse:
+    return web.json_response(
+        {
+            "data": {
+                "getAccountInfo": {
+                    "encryptedPersonId": "enc-person",
+                    "accountMeta": {"totalAccounts": 1},
+                    "groups": [{"defaultAccount": {"accountNumber": "1111111111"}}],
+                }
+            }
+        }
+    )
+
+
+def _login_host(discovery: Responder) -> Responder:
+    def respond(request: web.Request) -> web.StreamResponse:
+        if request.path == PGE_API_TOKEN_PATH:
+            return _token_ok(request)
+        return discovery(request)
+
+    return respond
+
+
+async def _complete(session: aiohttp.ClientSession, resolver: ApiHostResolver) -> portal_auth.PortalAuthResult:
+    return await portal_auth._complete_password_login(session, {"IdToken": ID_TOKEN}, host_resolver=resolver)
+
+
+@pytest.mark.parametrize(("status", "as_json"), _REFUSALS, ids=_REFUSAL_IDS)
+async def test_token_exchange_403_or_429_stays_on_the_host_whatever_the_body(
+    hosts: Any, session: aiohttp.ClientSession, status: int, as_json: bool
+) -> None:
+    refusing = await hosts(_status(status, as_json=as_json))
+    other = await hosts(_token_ok)
+    resolver = _resolver(refusing.origin, other.origin)
+
+    with pytest.raises(Exception) as caught:
+        await portal_auth._apigee_exchange_id_token(session, ID_TOKEN, resolver)
+
+    _assert_refusal(caught, status)
+    assert other.seen == []
+    # Not a host failure: the host keeps its place and opens no cooldown.
+    assert resolver.sticky == refusing.origin
+    assert resolver.in_cooldown(refusing.origin) is False
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [("120", 120.0), ("999999", 300.0), ("not-a-date", 60.0)],
+    ids=["seconds", "capped", "unparsable"],
+)
+async def test_token_exchange_429_carries_a_bounded_retry_after(
+    hosts: Any, session: aiohttp.ClientSession, header: str, expected: float
+) -> None:
+    pge = await hosts(_status(429, as_json=False, retry_after=header))
+
+    with pytest.raises(PGERateLimitError) as caught:
+        await portal_auth._apigee_exchange_id_token(session, ID_TOKEN, _resolver(pge.origin))
+
+    assert caught.value.retry_after == expected
+
+
+@pytest.mark.parametrize(("status", "as_json"), _REFUSALS, ids=_REFUSAL_IDS)
+async def test_discovery_403_or_429_stays_on_the_host_whatever_the_body(
+    hosts: Any, session: aiohttp.ClientSession, status: int, as_json: bool
+) -> None:
+    refusing = await hosts(_login_host(_status(status, as_json=as_json)))
+    other = await hosts(_login_host(_account_info))
+    resolver = _resolver(refusing.origin, other.origin)
+
+    with pytest.raises(Exception) as caught:
+        await _complete(session, resolver)
+
+    _assert_refusal(caught, status)
+    assert refusing.seen == [PGE_API_TOKEN_PATH, PGE_API_GRAPHQL_PATH]
+    assert other.seen == []
+    assert resolver.sticky == refusing.origin
+
+
+@pytest.mark.parametrize(("status", "as_json"), _REFUSALS, ids=_REFUSAL_IDS)
+async def test_login_403_or_429_soft_fails_the_poll_without_reauth(hosts: Any, status: int, as_json: bool) -> None:
+    a = await hosts(_status(status, as_json=as_json))
+    b = await hosts(_token_ok)
+    mgr = _manager()
+    mgr.host_resolver = _resolver(a.origin, b.origin)
+    coord = _coordinator(mgr)
+    prior = _retain(coord)
+
+    cognito = AsyncMock(return_value={"IdToken": ID_TOKEN, "RefreshToken": "synthetic-refresh"})
+    refresh = AsyncMock(side_effect=AssertionError("a refusal after the password step must not use the refresh"))
+    with (
+        patch.object(portal_auth, "_cognito_password_auth", cognito),
+        patch.object(portal_auth, "_refresh_with_cognito_token", refresh),
+    ):
+        data = await _poll(coord)
+
+    assert a.seen == [PGE_API_TOKEN_PATH]
+    assert b.seen == []
+    assert data["stale"] is True
+    assert data["intervals"] == prior
+    coord.hass.config_entries.flow.async_init.assert_not_called()
+    assert coord._reauth_requested is False
+    assert mgr.password_rejected is False
+    assert "Authentication failed" not in (coord._last_api_error or "")
+    remaining = mgr.cognito_rate_limit_remaining_seconds()
+    if status == 429:
+        # The caller backs off for the Retry-After default, not the 15-minute lockout.
+        assert 0 < remaining <= 60
+    else:
+        assert remaining == 0
+
+
+@pytest.mark.parametrize(
+    "discovery",
+    [_json(503), _text(503), _redirect],
+    ids=["json-503", "text-503", "redirect"],
+)
+async def test_discovery_host_failure_marks_the_host_and_moves_to_the_next(
+    hosts: Any, session: aiohttp.ClientSession, discovery: Responder
+) -> None:
+    sick = await hosts(_login_host(discovery))
+    healthy = await hosts(_login_host(_account_info))
+    resolver = _resolver(sick.origin, healthy.origin)
+
+    result = await _complete(session, resolver)
+
+    assert result.account_ids == ["1111111111"]
+    # Each bearer went only to the host that issued it.
+    assert sick.seen == [PGE_API_TOKEN_PATH, PGE_API_GRAPHQL_PATH]
+    assert healthy.seen == [PGE_API_TOKEN_PATH, PGE_API_GRAPHQL_PATH]
+    assert resolver._health[sick.origin].consecutive_failures == 1
+    assert resolver.sticky == healthy.origin
+
+
+async def test_discovery_host_failure_on_every_host_names_the_last_failure(
+    hosts: Any, session: aiohttp.ClientSession
+) -> None:
+    only = await hosts(_login_host(_text(503)))
+    resolver = _resolver(only.origin)
+
+    with pytest.raises(PGEConnectionError) as caught:
+        await _complete(session, resolver)
+
+    assert not isinstance(caught.value, PGEAuthenticationError)
+    assert "HTTP 503" in str(caught.value)
+    assert _EMPTY_SWEEP not in str(caught.value)
+    assert only.seen == [PGE_API_TOKEN_PATH, PGE_API_GRAPHQL_PATH]
+    assert resolver._health[only.origin].consecutive_failures == 1
+
+
+@pytest.mark.parametrize("as_json", [True, False], ids=["json", "text"])
+async def test_bill_pdf_429_is_a_rate_limit_and_stays_on_the_host(
+    hosts: Any, session: aiohttp.ClientSession, as_json: bool
+) -> None:
+    limited = await hosts(_status(429, as_json=as_json, retry_after="30"))
+    other = await hosts(lambda _request: web.Response(body=PDF, content_type="application/pdf"))
+    resolver = _resolver(limited.origin, other.origin)
+
+    with pytest.raises(PGERateLimitError) as caught:
+        await _bill_pdf(session, resolver)
+
+    assert caught.value.retry_after == 30.0
+    assert limited.seen == [PGE_API_BILL_PDF_PATH]
+    assert other.seen == []
+    assert resolver.sticky == limited.origin
+
+
+async def test_bill_pdf_429_stops_the_sync_and_keeps_what_it_has(
+    hosts: Any, session: aiohttp.ClientSession, tmp_path: Any
+) -> None:
+    limited = await hosts(_status(429, as_json=False))
+    hass = _pdf_hass(tmp_path)
+    coordinator = _pdf_coordinator(
+        {"include_billing": True, "download_bill_pdfs": True, "bill_pdf_retention": "all_imported"}
+    )
+    _pdf_index(coordinator, OLD)
+    await _pdf_retain(hass, coordinator, OLD)
+    _pdf_index(coordinator, NEW, "2026-08-13")
+    coordinator.auth_manager = _auth(_resolver(limited.origin))
+
+    with (
+        patch.object(bill_pdf.aiohttp_client, "async_get_clientsession", return_value=session),
+        patch.object(bill_pdf_sync, "async_save_import_state", AsyncMock()),
+    ):
+        stats = await bill_pdf_sync.async_sync_bill_pdfs(hass, coordinator)
+
+    # One request, then the sync stopped: no sweep per remaining bill.
+    assert limited.seen == [PGE_API_BILL_PDF_PATH]
+    assert stats["failed"] == 1
+    assert coordinator.import_store.bill_pdf_last_error == "rate_limited"
+    # No retry wait was recorded, so the next sync tries again.
+    assert all(not e.attempts_by_form for e in coordinator.import_store.bill_pdf_index.values())
+    assert _pdf_on_disk(tmp_path) == [f"{OLD}_detailed.pdf"]
+
+
+def _rate_limit() -> PGERateLimitError:
+    return PGERateLimitError("PGE identity provider rate-limited the login", retry_after=60.0)
+
+
+@pytest.mark.parametrize("kind", ["user", "reauth", "options"])
+async def test_rate_limit_in_a_flow_is_rate_limited(kind: str, caplog: pytest.LogCaptureFixture) -> None:
+    entry = _flow_entry()
+    if kind == "reauth":
+        flow, update = _reauth_flow(entry)
+    elif kind == "options":
+        flow, update = _options_flow(entry)
+    else:
+        flow = PGEConfigFlow()
+        update = _bind_flow_hass(flow, entry)
+    user_input = {CONF_ACCOUNT_ID: ACCOUNT_ID, CONF_EMAIL: EMAIL, CONF_PASSWORD: "pw-SENTINEL"}
+    with (
+        caplog.at_level(logging.DEBUG),
+        patch(
+            "custom_components.pge_energy.config_flow.portal_auth.async_login_or_refresh",
+            AsyncMock(side_effect=_rate_limit()),
+        ),
+    ):
+        if kind == "user":
+            result = await flow.async_step_credential(user_input)
+        else:
+            result = await _submit(kind, flow, user_input)
+
+    assert result["type"] == "form"
+    assert result["errors"] == {"base": "rate_limited"}
+    update.assert_not_called()
+    assert not [r for r in caplog.records if r.exc_info]
+
+
+async def test_rate_limit_while_setup_checks_the_account_is_rate_limited() -> None:
+    flow = PGEConfigFlow()
+    _bind_flow_hass(flow, _flow_entry())
+    login = AsyncMock(
+        return_value=portal_auth.PortalAuthResult(
+            access_token=BEARER,
+            encrypted_person_id="enc-person",
+            account_ids=[ACCOUNT_ID],
+            expires_at=None,
+            refresh_credential=None,
+        )
+    )
+    with (
+        patch("custom_components.pge_energy.config_flow.portal_auth.async_login_or_refresh", login),
+        patch(
+            "custom_components.pge_energy.config_flow._validate_usage_for_account",
+            AsyncMock(side_effect=_rate_limit()),
+        ),
+    ):
+        result = await flow.async_step_credential(
+            {CONF_ACCOUNT_ID: ACCOUNT_ID, CONF_EMAIL: EMAIL, CONF_PASSWORD: "pw-SENTINEL"}
+        )
+
+    assert result["errors"] == {"base": "rate_limited"}
+
+
+def test_rate_limited_has_text_in_every_shipped_translation() -> None:
+    folder = Path(portal_auth.__file__).parent / "translations"
+    files = sorted(folder.glob("*.json"))
+    assert files
+    for path in files:
+        strings = json.loads(path.read_text())
+        assert strings["config"]["error"]["rate_limited"]
+        assert strings["options"]["error"]["rate_limited"]

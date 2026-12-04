@@ -33,8 +33,9 @@ from .api_host import (
 )
 from .auth import PGEAuthManager
 from .bill_pdf_models import BillPdfFileRecord, BillPdfForm
+from .billing_api import _parse_retry_after
 from .const import BILL_PDF_MAX_BYTES, BILL_PDF_URL_BASE, PGE_PORTAL_ORIGIN, PGE_PORTAL_REFERER
-from .exceptions import PGEAuthenticationError, PGEAuthorizationError, PGEConnectionError
+from .exceptions import PGEAuthenticationError, PGEAuthorizationError, PGEConnectionError, PGERateLimitError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -194,6 +195,10 @@ async def async_download_bill_pdf(
                     raise PGEAuthenticationError("Token expired or invalid")
                 if resp.status == 403:
                     raise PGEAuthorizationError("Access forbidden")
+                if resp.status == 429:
+                    # Stops the PDF sync, which tries again next sync (fork issue 113).
+                    delay = _parse_retry_after(resp.headers.get("Retry-After"))
+                    raise PGERateLimitError(f"Rate limited, retry after {delay:.0f}s", retry_after=delay)
                 if resp.status != 200:
                     body = await resp.text()
                     _LOGGER.debug(
