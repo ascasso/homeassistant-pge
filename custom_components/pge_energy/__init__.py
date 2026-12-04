@@ -95,7 +95,7 @@ from .store import (
 )
 from .tariff_cleanup import async_remove_legacy_tariff_store
 from .time_util import iter_local_days, parse_pacific_bound, today_local
-from .websocket import async_setup_websocket
+from .websocket import async_announce_entry_setup, async_announce_entry_unloaded, async_setup_websocket
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -341,6 +341,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
         name=f"{DOMAIN}_post_setup_{entry.entry_id[:8]}",
     )
     coordinator.bind_post_setup_task(task)
+
+    # An open panel moves its sync subscription to this coordinator.
+    async_announce_entry_setup(hass, entry.entry_id, coordinator)
 
     return True
 
@@ -898,6 +901,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool
             )
         discard_store_cache(entry.entry_id)
         forget_resolver(entry.entry_id)
+        async_announce_entry_unloaded(hass, entry.entry_id)
         # Home Assistant drops entry.runtime_data after this returns. An entry
         # still being set up counts as remaining: it may already have
         # registered the services and panel it shares with this one.

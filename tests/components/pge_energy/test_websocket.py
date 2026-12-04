@@ -21,6 +21,8 @@ from custom_components.pge_energy.models import SyncProgressSnapshot
 from custom_components.pge_energy.websocket import (
     _tod_enrolled_from_programs,
     _tod_payload,
+    async_announce_entry_setup,
+    async_announce_entry_unloaded,
     async_setup_websocket,
     websocket_accounts,
     websocket_sync_subscribe,
@@ -287,3 +289,141 @@ def test_tod_payload_carries_the_bundled_catalog_and_the_rate_card_basic():
     assert payload["basic_comparison_effective_from"] == "2026-07-08"
     assert payload["basic_comparison_component_basis"] == "Schedule 7 base + Schedule 125"
     assert payload["override_scope"] is None
+
+
+# --- fork issue 107: the sync subscription follows an entry reload ---------
+
+
+def _listener_count(coordinator: PGECoordinator) -> int:
+    return len(coordinator._listeners)
+
+
+def _subscribe(hass, connection) -> None:
+    connection.subscriptions = {}
+    websocket_sync_subscribe(hass, connection, {"id": 9, "type": f"{DOMAIN}/sync/subscribe"})
+
+
+def _pushed_entry_ids(connection) -> list[list[str]]:
+    return [
+        [row["entry_id"] for row in call.args[0]["event"]["entries"]] for call in connection.send_message.call_args_list
+    ]
+
+
+def test_sync_subscription_moves_to_the_new_coordinator_on_reload():
+    hass = MagicMock()
+    hass.data = {}
+    old = _make_coordinator(hass, "entry1")
+    add_loaded_entry(hass, old)
+    connection = MagicMock()
+    _subscribe(hass, connection)
+    assert _listener_count(old) == 1
+
+    # A reload: the old coordinator is retired and unloaded, then the entry is
+    # set up again with a new coordinator that is not LOADED yet.
+    old.retire()
+    async_announce_entry_unloaded(hass, "entry1")
+    assert _listener_count(old) == 0
+    new = _make_coordinator(hass, "entry1")
+    new._sync_progress = SyncProgressSnapshot(
+        status="complete", phase="done", done=4, total=4, percent=100, message="", error=None, eta_seconds=None
+    )
+    add_loaded_entry(hass, new, state=ConfigEntryState.SETUP_IN_PROGRESS)
+    connection.send_message.reset_mock()
+    async_announce_entry_setup(hass, "entry1", new)
+
+    # A fresh snapshot of the new coordinator went out on the same message id.
+    assert _pushed_entry_ids(connection) == [["entry1"]]
+    snapshot = connection.send_message.call_args.args[0]
+    assert snapshot["id"] == 9
+    assert snapshot["event"]["entries"][0]["status"] == "complete"
+    assert _listener_count(new) == 1
+
+    # A sync event on the new coordinator reaches the subscriber; the retired
+    # one reaches nothing.
+    connection.send_message.reset_mock()
+    new.async_update_listeners()
+    assert connection.send_message.call_count == 1
+    old.async_update_listeners()
+    assert connection.send_message.call_count == 1
+
+
+def test_setup_signal_moves_the_listener_even_without_an_unload_signal():
+    """A second setup of the same entry id must not leave the old listener behind."""
+    hass = MagicMock()
+    hass.data = {}
+    old = _make_coordinator(hass, "entry1")
+    add_loaded_entry(hass, old)
+    connection = MagicMock()
+    _subscribe(hass, connection)
+
+    new = _make_coordinator(hass, "entry1")
+    async_announce_entry_setup(hass, "entry1", new)
+    assert (_listener_count(old), _listener_count(new)) == (0, 1)
+    # Announcing the same coordinator again does not stack a second listener.
+    async_announce_entry_setup(hass, "entry1", new)
+    assert _listener_count(new) == 1
+
+
+def test_sync_subscription_follows_an_entry_added_while_open():
+    hass = MagicMock()
+    hass.data = {}
+    first = _make_coordinator(hass, "entry1")
+    add_loaded_entry(hass, first)
+    connection = MagicMock()
+    _subscribe(hass, connection)
+
+    second = _make_coordinator(hass, "entry2")
+    add_loaded_entry(hass, second, state=ConfigEntryState.SETUP_IN_PROGRESS)
+    connection.send_message.reset_mock()
+    async_announce_entry_setup(hass, "entry2", second)
+    assert _pushed_entry_ids(connection) == [["entry2"]]
+    assert _listener_count(second) == 1
+
+    # Either account's event pushes both from then on.
+    connection.send_message.reset_mock()
+    second.async_update_listeners()
+    assert sorted(_pushed_entry_ids(connection)[0]) == ["entry1", "entry2"]
+
+
+def test_sync_subscription_drops_a_removed_entry():
+    hass = MagicMock()
+    hass.data = {}
+    first = _make_coordinator(hass, "entry1")
+    second = _make_coordinator(hass, "entry2")
+    add_loaded_entry(hass, first)
+    add_loaded_entry(hass, second)
+    connection = MagicMock()
+    _subscribe(hass, connection)
+
+    async_announce_entry_unloaded(hass, "entry2")
+    assert (_listener_count(first), _listener_count(second)) == (1, 0)
+    connection.send_message.reset_mock()
+    first.async_update_listeners()
+    assert _pushed_entry_ids(connection) == [["entry1"]]
+
+
+def test_unsubscribe_removes_every_listener_and_ignores_later_signals():
+    hass = MagicMock()
+    hass.data = {}
+    first = _make_coordinator(hass, "entry1")
+    second = _make_coordinator(hass, "entry2")
+    add_loaded_entry(hass, first)
+    add_loaded_entry(hass, second)
+    connection = MagicMock()
+    _subscribe(hass, connection)
+    late = _make_coordinator(hass, "entry3")
+    async_announce_entry_setup(hass, "entry3", late)
+    assert [_listener_count(c) for c in (first, second, late)] == [1, 1, 1]
+
+    connection.subscriptions[9]()
+    assert [_listener_count(c) for c in (first, second, late)] == [0, 0, 0]
+    # The setup and unload listeners are gone too: nothing attaches or sends.
+    connection.send_message.reset_mock()
+    after = _make_coordinator(hass, "entry4")
+    async_announce_entry_setup(hass, "entry4", after)
+    async_announce_entry_unloaded(hass, "entry1")
+    assert _listener_count(after) == 0
+    connection.send_message.assert_not_called()
+    assert not any(hass.data.get("dispatcher", {}).values())
+    # A second call is harmless.
+    connection.subscriptions[9]()

@@ -376,7 +376,8 @@ Admin-only commands used by `frontend/pge-panel.js`. Payloads never include pass
 - **Request:** `{ "type": "pge_energy/sync/subscribe" }`
 - **Result:** empty ack, then **events** `{ "entries": [ … ] }` on subscribe and whenever any coordinator listener fires.
 - Each entry: `status`, `phase`, `done`, `total`, `percent`, `eta_seconds`, `message`, `error`, freshness timestamps, `auth_expiration`, `last_api_error`.
-- Unsubscribe tears down coordinator listeners on connection close.
+- The subscription follows entry reloads: when an entry is set up again, it moves its listener to the new coordinator and sends a snapshot for that entry (the `entries` list may then hold only that entry; merge by `entry_id`). An unloaded entry is detached and sends nothing.
+- Unsubscribe removes every coordinator listener and the setup/unload signal listeners on connection close.
 
 ### `pge_energy/bill_pdf/sign`
 
