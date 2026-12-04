@@ -117,10 +117,3 @@ disable_error_code = [
   "arg-type",  # 8
   "no-untyped-def",  # 1
 ]
-
-[[tool.mypy.overrides]]
-module = "custom_components.pge_energy.store"
-disable_error_code = [
-  "return-value",  # 2
-  "union-attr",  # 1
-]
