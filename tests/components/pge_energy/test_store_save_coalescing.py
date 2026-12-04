@@ -21,7 +21,7 @@ import pytest
 
 from custom_components.pge_energy import backfill
 from custom_components.pge_energy import store as store_mod
-from custom_components.pge_energy.models import UsageInterval, UsageResolution
+from custom_components.pge_energy.models import SyncProgressSnapshot, UsageInterval, UsageResolution
 from custom_components.pge_energy.statistics import ImportBaselineResult
 from custom_components.pge_energy.store import (
     ImportStoreData,
@@ -266,6 +266,7 @@ def _tier_coord(store: ImportStoreData) -> SimpleNamespace:
         update_sync_progress=MagicMock(),
         async_persist_sync_progress=AsyncMock(),
         async_get_usage_with_auth_retry=AsyncMock(),
+        sync_progress=SyncProgressSnapshot(),
     )
 
 
@@ -277,6 +278,7 @@ async def test_hourly_deferred_does_not_mark_days_failed(monkeypatch):
     interval = SimpleNamespace(
         start=datetime(2024, 1, 15, 8, tzinfo=UTC),
         end=datetime(2024, 1, 15, 9, tzinfo=UTC),
+        resolution=UsageResolution.HOURLY,
     )
 
     async def _fetch(_coordinator, fetched_day):
@@ -305,6 +307,7 @@ async def test_hourly_failed_still_marks_days_failed(monkeypatch):
     interval = SimpleNamespace(
         start=datetime(2024, 1, 15, 8, tzinfo=UTC),
         end=datetime(2024, 1, 15, 9, tzinfo=UTC),
+        resolution=UsageResolution.HOURLY,
     )
 
     async def _fetch(_coordinator, fetched_day):

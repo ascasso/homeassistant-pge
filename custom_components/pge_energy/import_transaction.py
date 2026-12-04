@@ -22,6 +22,7 @@ from homeassistant.core import HomeAssistant
 from .models import UsageInterval, UsageResolution
 from .statistics import CoarseRecordStage, ImportBaselineResult, stage_coarse_totals
 from .store import ImportStoreData, import_state_backoff_remaining
+from .time_util import PGE_TZ
 
 if TYPE_CHECKING:
     from .coordinator import PGECoordinator
@@ -67,11 +68,15 @@ async def async_import_locked(
     save_state: SaveState,
     import_statistics: ImportStatistics,
     complete_days: Iterable[str] = (),
+    skip_completed_days: Iterable[str] = (),
 ) -> ImportAttempt:
     """Import ``intervals`` inside the crash-recovery transaction.
 
     ``complete_days`` are marked complete after a successful import unless the
     import lists them in ``cost_failed_days``; those are marked failed.
+    Rows of a ``skip_completed_days`` day that is complete once the lock is
+    held are dropped: another importer completed it with newer data after the
+    caller fetched it. With every row dropped, nothing is imported (``OK``).
     """
     attempt = await _async_transaction(
         hass,
@@ -82,6 +87,7 @@ async def async_import_locked(
         save_state=save_state,
         import_statistics=import_statistics,
         complete_days=complete_days,
+        skip_completed_days=frozenset(skip_completed_days),
     )
     if attempt.outcome is ImportOutcome.FATAL:
         # Outside the lock: the repair takes import_lock itself, and any
@@ -100,6 +106,7 @@ async def _async_transaction(
     save_state: SaveState,
     import_statistics: ImportStatistics,
     complete_days: Iterable[str],
+    skip_completed_days: frozenset[str],
 ) -> ImportAttempt:
     async with coordinator.import_lock:
         # A hard-released orphaned backfill carries a revoked generation;
@@ -110,6 +117,13 @@ async def _async_transaction(
         # The live store: a checkpoint reset or reload may have replaced it
         # while the caller fetched or waited for the lock.
         store = coordinator.import_store
+        superseded = skip_completed_days & set(store.completed_local_dates)
+        if superseded:
+            intervals = [iv for iv in intervals if iv.start.astimezone(PGE_TZ).date().isoformat() not in superseded]
+            complete_days = [iso for iso in complete_days if iso not in superseded]
+            _LOGGER.info("Statistics import skips %s day(s) another import completed meanwhile", len(superseded))
+            if not intervals:
+                return ImportAttempt(ImportOutcome.OK, result=ImportBaselineResult(imported=0))
         # Replacing a retained marker would lose the earliest repair boundary.
         if store.dirty_from is not None:
             return ImportAttempt(ImportOutcome.RECOVERY_PENDING)
