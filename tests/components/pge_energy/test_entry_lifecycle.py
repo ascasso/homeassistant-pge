@@ -589,6 +589,13 @@ def _real_hass_coordinator(hass, entry) -> PGECoordinator:
     return coord
 
 
+def _reauth_issue_ids(hass, entry) -> list[str]:
+    """Repair issues Home Assistant created for this entry's reauth flow."""
+    from homeassistant.helpers import issue_registry as ir
+
+    return sorted(issue_id for (_domain, issue_id) in ir.async_get(hass).issues if entry.entry_id in issue_id)
+
+
 def _record_after_refresh_steps(coord: PGECoordinator, order: list[str]) -> list:
     async def _migrate() -> None:
         # The recorder read this await stands for is what let set-up finish
@@ -686,8 +693,11 @@ async def test_post_setup_auth_failure_stops_before_repair_and_backfill(caplog):
         assert order == ["migrate"]
         assert coord.last_update_success is False
         assert coord._reauth_requested is True
+        # Home Assistant's own request (ConfigEntryAuthFailed) and the
+        # coordinator's both ran: one flow and one repair issue (fork issue 84).
         flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN, include_uninitialized=True)
         assert [f["context"]["source"] for f in flows] == ["reauth"]
+        assert _reauth_issue_ids(hass, entry) == [f"config_entry_reauth_{DOMAIN}_{entry.entry_id}"]
         errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
         assert errors == [
             "Authentication failed while fetching pge_energy data: "
@@ -697,5 +707,43 @@ async def test_post_setup_auth_failure_stops_before_repair_and_backfill(caplog):
         # reauth flow reloads the entry.
         assert coord._unsub_refresh is None
         unsub()
+        await coord.async_shutdown()
+        await _stop_hass(hass)
+
+
+async def test_request_reauth_opens_one_flow_and_one_repair_issue():
+    """Fork issue 84: the coordinator asks through ``entry.async_start_reauth``.
+
+    That path takes the entry's reauth lock, skips a second flow while one is
+    open and creates the repair issue. A bare ``flow.async_init`` made the flow
+    and no issue.
+    """
+    from homeassistant.loader import DATA_COMPONENTS
+
+    from custom_components.pge_energy import config_flow as config_flow_module
+
+    async with async_test_home_assistant(load_registries=False) as hass:
+        hass.data[DATA_COMPONENTS][f"{DOMAIN}.config_flow"] = config_flow_module
+        entry = _loaded_entry(hass)
+        coord = _real_hass_coordinator(hass, entry)
+
+        coord._request_reauth()
+        coord._request_reauth()  # the latch: a second request does nothing
+        await hass.async_block_till_done()
+
+        flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN, include_uninitialized=True)
+        assert [f["context"]["source"] for f in flows] == ["reauth"]
+        assert flows[0]["context"]["entry_id"] == entry.entry_id
+        assert _reauth_issue_ids(hass, entry) == [f"config_entry_reauth_{DOMAIN}_{entry.entry_id}"]
+        assert coord._reauth_requested is True
+
+        # The latch is cleared by a good poll; Home Assistant still skips the
+        # second request while the flow is open.
+        coord._reauth_requested = False
+        coord._request_reauth()
+        await hass.async_block_till_done()
+        flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN, include_uninitialized=True)
+        assert len(flows) == 1
+        assert len(_reauth_issue_ids(hass, entry)) == 1
         await coord.async_shutdown()
         await _stop_hass(hass)
