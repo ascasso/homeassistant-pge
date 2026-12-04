@@ -31,6 +31,8 @@
 - A 403 or 429 on a bill PDF stops the PDF downloads until the next sync. Before, every remaining bill tried every host and started its own retry wait.
 - Setup, reauth and Update credentials say "Too many sign-in attempts. Wait a few minutes and try again." for a rate limit, instead of an unknown error.
 - Rate-limit log lines name the service that answered (Cognito or PGE API).
+- During an outage the login service gets the password once: a server error is not retried, and the password is sent again only when the connection never opened. A login that fails this way stops a history download, the retry of failed days and a sync's correction pass, leaving the days to fetch later instead of logging in again for every day. The bill PDF sync stops too and records `unavailable`, instead of starting a retry wait for every bill.
+- A reauth prompt now opens through Home Assistant's own reauth path: one prompt at a time, plus the standard entry under Settings, Repairs, which the integration did not create before.
 
 **Statistics**
 - The integration no longer writes rows into the `sensor.pge_*` long-term statistics (Lifetime import, export, cost, compensation, outdoor temperature, and lifetime billed and payments). Home Assistant compiles them on its own from the sensors' states. They now move when a sync lands, not per PGE hour. State classes, statistic ids and entity ids do not change.
@@ -105,4 +107,4 @@
 - A test still running after 120 s dumps every thread's stack (`faulthandler_timeout`), and the CI suite step stops after 15 minutes.
 - The mypy baseline is down to 43 known errors, and the frontend type baseline is empty.
 
-Tracked as #4, #6, #7, #8, #9, #20, #35, #38, #39, #50, #53, #57, #87, #96, #99, #100, #102, #106, #107, #110, #113 and #125, and steps of #52.
+Tracked as #4, #6, #7, #8, #9, #20, #35, #38, #39, #50, #53, #57, #84, #87, #96, #99, #100, #102, #106, #107, #110, #113, #125 and #130, and steps of #52.
