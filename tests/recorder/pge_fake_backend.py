@@ -1,7 +1,7 @@
 """A fake PGE backend for end-to-end tests, faked at the HTTP layer.
 
 Every request the integration makes goes through ``aiohttp.ClientSession._request``:
-Home Assistant's shared session (usage, billing, tariff pages) and the private
+Home Assistant's shared session (usage, billing) and the private
 session that ``portal_auth`` opens for each login (Cognito, Apigee, account
 discovery). ``FakePgeBackend.patch()`` replaces that one method for the duration
 of a test and answers like the live services do, so no integration function is
@@ -49,9 +49,6 @@ COGNITO_HOST = "cognito-idp.us-west-2.amazonaws.com"
 COGNITO_CLIENT_ID = "4q9nbgmi0gcks5t7d6fkhubfnm"
 APIGEE_CLIENT_ID = "rHuS10KrfsLwFAr2sZ7MHh7oHELGx6YK"
 API_HOST = "api.portlandgeneral.com"
-PORTAL_HOST = "portlandgeneral.com"
-TOD_PAGE_DATA_PATH = "/page-data/about/info/pricing-plans/time-of-day/page-data.json"
-TARIFF_PAGE_DATA_PATH = "/page-data/about/info/rates-and-regulatory/tariff/page-data.json"
 TOKEN_PATH = "/pg-token-implicit-aws/token"
 GRAPHQL_PATH = "/pge-graphql"
 BILL_PDF_PATH = "/pge-bill-api/pdf/bills"
@@ -181,7 +178,11 @@ class RecordedRequest:
 
 @dataclass
 class FakePgeBackend:
-    """Stateful fake of Cognito, Apigee, PGE GraphQL, and the public page-data."""
+    """Stateful fake of Cognito, Apigee, and PGE GraphQL.
+
+    The integration fetches nothing from the public portlandgeneral.com pages
+    (rates ship with releases, fork issue 50), so a request there is unmatched.
+    """
 
     email: str
     password: str
@@ -259,11 +260,6 @@ class FakePgeBackend:
             if req.url.path == GRAPHQL_PATH:
                 return self._graphql(req)
             return None
-        if req.url.host == PORTAL_HOST and req.method == "GET":
-            if req.url.path == TOD_PAGE_DATA_PATH:
-                return _json(req, tod_page_data())
-            if req.url.path == TARIFF_PAGE_DATA_PATH:
-                return _json(req, {"result": {"data": {}}})
         return None
 
     # -- Cognito / Apigee -----------------------------------------------------
@@ -560,45 +556,3 @@ RATE_COMPARE: dict[str, Any] = {
     "savings": 25.0,
     "comparisonPeriod": "2025-07 to 2026-06",
 }
-
-
-def _rich_text(value: str) -> dict[str, Any]:
-    return {
-        "nodeType": "document",
-        "data": {},
-        "content": [
-            {
-                "nodeType": "paragraph",
-                "data": {},
-                "content": [{"nodeType": "text", "value": value, "marks": [], "data": {}}],
-            }
-        ],
-    }
-
-
-def tod_page_data(off: str = "8.93", mid: str = "16.70", on: str = "43.13") -> dict[str, Any]:
-    """The public Time of Day page-data, current shape (no "As of" sentence).
-
-    The default rates equal the newest bundled catalog row, so a check finds
-    nothing new, which is the steady state on the live site.
-    """
-    cent = "\u00a2"  # the cent sign, as the live page writes it
-    body = f"Off-Peak: {off}{cent} per kWh\nMid-Peak: {mid}{cent} per kWh\nOn-Peak: {on}{cent} per kWh"
-    return {
-        "result": {
-            "data": {
-                "allContentfulPageBasic": {
-                    "nodes": [
-                        {
-                            "contentEntries": [
-                                {
-                                    "__typename": "ContentfulModuleAccordion",
-                                    "accordionItems": [{"tabBody": {"raw": json.dumps(_rich_text(body))}}],
-                                }
-                            ]
-                        }
-                    ]
-                }
-            }
-        }
-    }

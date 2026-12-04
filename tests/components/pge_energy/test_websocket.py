@@ -3,6 +3,9 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
+from freezegun import freeze_time
+from homeassistant.core import HomeAssistant
+
 from custom_components.pge_energy.billing_models import ProgramsSnapshot, RateCompareSnapshot, TodSnapshot
 from custom_components.pge_energy.const import (
     CONF_ACCOUNT_ID,
@@ -240,3 +243,27 @@ def test_websocket_accounts_with_programs_snapshot():
     connection.send_result.assert_called_once()
     _msg_id, payload = connection.send_result.call_args.args
     assert payload["accounts"][0]["tod"]["enrolled"] is False
+
+
+def test_tod_payload_carries_the_bundled_catalog_and_the_rate_card_basic():
+    """Fork issue 50: rates ship with releases; no updater status, no empty catalog."""
+    # Spec the double (issue 61) and pin the clock: the rate card follows the
+    # Pacific date, so a row added ahead of its date must not change this test.
+    hass = MagicMock(spec=HomeAssistant)
+    hass.data = {}
+    coord = _make_coordinator(hass)
+    with freeze_time(datetime(2026, 8, 3, 19, tzinfo=UTC)):
+        payload = _tod_payload(coord)
+    assert "tariff_status" not in payload
+    assert [row["effective_from"] for row in payload["catalogs"]["tod"]] == ["2026-04-01", "2026-07-08"]
+    assert [row["effective_from"] for row in payload["catalogs"]["basic"]] == ["2026-04-01", "2026-07-08"]
+    assert set(payload["catalogs"]["tod"][-1]["source"]) == {"url", "title", "verified_on"}
+    assert payload["rate_source"] == "catalog"
+    assert set(payload["sources"].values()) == {"catalog"}
+    assert payload["basic_rate"] == 0.16908
+    assert payload["basic_rate_source"] == "catalog"
+    assert payload["basic_comparison_rate"] == payload["basic_rate"]
+    assert payload["basic_comparison_source"] == "catalog"
+    assert payload["basic_comparison_effective_from"] == "2026-07-08"
+    assert payload["basic_comparison_component_basis"] == "Schedule 7 base + Schedule 125"
+    assert payload["override_scope"] is None

@@ -230,7 +230,6 @@ async def test_unload_tears_down_panel_when_last_entry():
         "backfill",
         "retry_failed_ranges",
         "reset_import_checkpoint",
-        "refresh_tariffs",
         "set_ptr_event",
         "clear_ptr_event",
         "acknowledge_ptr_event",

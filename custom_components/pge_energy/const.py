@@ -105,36 +105,18 @@ ENTITY_UNIQUE_TOD_PRICE = "tod_price"
 ENTITY_UNIQUE_TOD_VS_BASIC_SAVINGS = "tod_vs_basic_savings"
 
 # Per-entry TOD configuration (options flow / WS save). Blank/unset overrides
-# fall through to portal cache then defaults.
+# fall through to the bundled rate catalog in tod_tariff.py.
 CONF_TOD_RATE_OFF_PEAK = "tod_rate_off_peak"
 CONF_TOD_RATE_MID_PEAK = "tod_rate_mid_peak"
 CONF_TOD_RATE_ON_PEAK = "tod_rate_on_peak"
 CONF_TOD_RATE_BASIC_SERVICE = "tod_rate_basic_service"
 
-# rate_source attribute values on the TOD sensors.
+# rate_source attribute values on the TOD sensors. ``catalog`` is the bundled
+# row effective today; ``default`` is the earliest row, used only when the date
+# is before every row (a wrong clock).
 RATE_SOURCE_OVERRIDE = "override"
-RATE_SOURCE_PORTAL = "portal"
+RATE_SOURCE_CATALOG = "catalog"
 RATE_SOURCE_DEFAULT = "default"
-
-# ---------------------------------------------------------------
-# Time of Day default rates (offline fallback).
-#
-# The E-TOU calendar (weekday windows, weekend/holiday off-peak days, observed
-# holidays) and the default prices are adapted from the MIT-licensed
-# "PGE Time-of-Day Price" Home Assistant integration by LJspice
-# (https://github.com/LJspice/PGE-Pricing-HASS), licensed under the MIT License.
-# These defaults (marketing FAQ rates) are only used when no portal rate card is
-# discoverable and the user has not configured an override — best-effort and
-# labelled "defaults" (not "official") in the UI.
-# ---------------------------------------------------------------
-DEFAULT_TOD_RATES: dict[str, float] = {
-    TodPeriod.OFF_PEAK.value: 0.0893,
-    TodPeriod.MID_PEAK.value: 0.1670,
-    TodPeriod.ON_PEAK.value: 0.4313,
-}
-# NOTE: DEFAULT_BASIC_RATE removed in v0.10.0 — replaced by effective-dated
-# BasicComparisonRow catalog in tod_tariff.py.  Every Basic value now comes from
-# a source-backed effective-dated comparison rate or an explicit override.
 
 # Portal rate-plan identifiers observed in the GQL responses.
 RATE_PLAN_TOU = "TOU"
@@ -364,8 +346,6 @@ PGE_PORTAL_REFERER = "https://portlandgeneral.com/"
 PGE_WIDGET_ORIGIN = "https://widget.portlandgeneral.com"
 PGE_WIDGET_REFERER = "https://widget.portlandgeneral.com/"
 PGE_TOD_PAGE_URL = "https://portlandgeneral.com/about/info/pricing-plans/time-of-day"
-PGE_TOD_PAGE_DATA_URL = "https://portlandgeneral.com/page-data/about/info/pricing-plans/time-of-day/page-data.json"
-PGE_TARIFF_PAGE_DATA_URL = "https://portlandgeneral.com/page-data/about/info/rates-and-regulatory/tariff/page-data.json"
 BILL_PDF_MAX_BYTES = 10 * 1024 * 1024
 # Retained bill PDFs are served only by an authenticated, admin-only view at
 # ``BILL_PDF_URL_BASE/<entry_id>/<YYYY-MM-DD_form.pdf>``. The panel opens one

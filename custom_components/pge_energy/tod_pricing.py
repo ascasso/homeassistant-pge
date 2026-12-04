@@ -1,33 +1,29 @@
 """Transition coordinator + effective rate resolution for Time of Day pricing.
 
-- :func:`resolve_tod_rates` implements the legacy rate priority:
-  **manual override → last portal rates → bundled defaults** (never blank).
-- :func:`resolve_tod_rates_from_catalog` uses effective-dated on-device catalogs
-  for panel estimation: **manual override → effective-dated catalog → portal
-  snapshot → bundled defaults**.
-- :func:`resolve_basic_from_catalog` resolves the Basic comparison rate:
-  **manual override → effective-dated catalog**.
+- :func:`resolve_rate_card` is the only rate resolver (fork issues 20 and 50):
+  **manual override → bundled effective-dated catalog row at the Pacific date**
+  per period (earliest row as ``default`` before the first row, so never blank),
+  and **override → catalog → None** for the flat Basic comparison rate.
 - :class:`TodPricingCoordinator` recomputes the current period/rate at Pacific
-  now and schedules a wake-up at the next E-TOU transition so sensors flip on
-  time even between usage polls.
+  now and wakes at the earlier of the next E-TOU transition and the next
+  Pacific midnight, so sensors flip on time between usage polls and a catalog
+  row (or a weekend/holiday flag) takes effect at the start of its day.
 
-All rate values are USD/kWh. The portal snapshot
-(:class:`~custom_components.pge_energy.billing_models.TodSnapshot`) is populated
-soft-fail by ``billing_sync`` and cached on the coordinator/Store so a renew or
-sync failure never blanks the sensors.
+All rate values are USD/kWh. The portal ``TodSnapshot`` is no longer a rate
+source; it only still feeds ``savings_total`` (left to fork issue 57).
 """
 
 from __future__ import annotations
 
-import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .billing_models import TodSnapshot
@@ -36,12 +32,11 @@ from .const import (
     CONF_TOD_RATE_MID_PEAK,
     CONF_TOD_RATE_OFF_PEAK,
     CONF_TOD_RATE_ON_PEAK,
-    DEFAULT_TOD_RATES,
     DOMAIN,
     E_TOU_PERIODS,
+    RATE_SOURCE_CATALOG,
     RATE_SOURCE_DEFAULT,
     RATE_SOURCE_OVERRIDE,
-    RATE_SOURCE_PORTAL,
     TodPeriod,
 )
 from .options import get_entry_option
@@ -51,6 +46,8 @@ from .tod_tariff import (
     BasicComparisonRow,
     TodTariffRow,
     basic_comparison_rate_at,
+    bundled_basic_rows,
+    bundled_tod_rows,
     tod_rate_card_at,
 )
 
@@ -58,9 +55,6 @@ if TYPE_CHECKING:
     from .coordinator import PGECoordinator
 
 _LOGGER = logging.getLogger(__name__)
-
-# Source label for on-device catalog rows.
-RATE_SOURCE_CATALOG = "catalog"
 
 # Period value → entry options CONF key for manual overrides.
 _OVERRIDE_PERIOD_KEYS: dict[str, str] = {
@@ -75,8 +69,9 @@ class TodRateCard:
     """Effective per-period rates plus the flat Basic counterfactual rate.
 
     ``sources`` mirrors ``rates`` per period so the panel can label each band
-    (``override`` | ``catalog`` | ``portal`` | ``default``) rather than one
-    global source.
+    (``override`` | ``catalog`` | ``default``) rather than one global source.
+    ``tod_effective_from`` / ``basic_effective_from`` name the catalog row in
+    use (``None`` for an override).
     """
 
     rates: dict[str, float]
@@ -106,146 +101,83 @@ def tod_overrides_from_entry(entry: ConfigEntry) -> dict[str, float | None]:
     return overrides
 
 
-def resolve_tod_rates(
-    overrides: Mapping[str, float | None] | None,
-    portal: TodSnapshot | None,
-    *,
-    defaults: Mapping[str, float] | None = None,
-) -> TodRateCard:
-    """Resolve effective rates: override beats portal beats bundled default.
+def _positive(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return None
+    return float(value)
 
-    ``overrides`` is period-keyed (see :func:`tod_overrides_from_entry`);
-    ``portal`` is the last-good portal snapshot (may be partial/None).
-    ``basic_service`` returns None when neither override nor portal provides
-    a Basic rate (the old DEFAULT_BASIC_RATE fallback is removed in v0.10.0).
+
+def resolve_rate_card(
+    overrides: Mapping[str, float | None] | None,
+    now: datetime,
+    *,
+    tod_rows: list[TodTariffRow] | None = None,
+    basic_rows: list[BasicComparisonRow] | None = None,
+) -> TodRateCard:
+    """Resolve the effective rate card at ``now`` (the only rate resolver).
+
+    Per TOD period: a positive manual override, then the catalog row effective
+    on the Pacific date of ``now``. When no row covers that date (only before
+    the first row, so a wrong clock) the earliest row is used with source
+    ``default``, so the sensors are never blank. Basic: override, then the
+    catalog row at that date, then ``None``. ``tod_rows`` / ``basic_rows``
+    default to the bundled catalog; tests pass their own.
     """
     overrides = overrides or {}
-    base = dict(defaults or DEFAULT_TOD_RATES)
-    portal_rates = portal.rates if portal is not None else {}
+    tod_catalog = bundled_tod_rows() if tod_rows is None else tod_rows
+    basic_catalog = bundled_basic_rows() if basic_rows is None else basic_rows
+
+    tod_row = tod_rate_card_at(now, tod_catalog)
+    tod_row_source = RATE_SOURCE_CATALOG
+    if tod_row is None and tod_catalog:
+        tod_row = min(tod_catalog, key=lambda row: row.effective_from)
+        tod_row_source = RATE_SOURCE_DEFAULT
 
     rates: dict[str, float] = {}
     sources: dict[str, str] = {}
     for period in E_TOU_PERIODS:
-        override = overrides.get(period)
-        if isinstance(override, (int, float)) and override > 0:
-            rates[period] = float(override)
+        override = _positive(overrides.get(period))
+        if override is not None:
+            rates[period] = override
             sources[period] = RATE_SOURCE_OVERRIDE
-        elif period in portal_rates and isinstance(portal_rates[period], (int, float)) and portal_rates[period] > 0:
-            rates[period] = float(portal_rates[period])
-            sources[period] = RATE_SOURCE_PORTAL
+        elif tod_row is not None:
+            rates[period] = float(getattr(tod_row, period))
+            sources[period] = tod_row_source
         else:
-            rates[period] = float(base.get(period, 0.0))
+            rates[period] = 0.0
             sources[period] = RATE_SOURCE_DEFAULT
 
-    basic_override = overrides.get("basic_service")
-    if isinstance(basic_override, (int, float)) and basic_override > 0:
-        basic_rate = float(basic_override)
+    basic_override = _positive(overrides.get("basic_service"))
+    basic_row = basic_comparison_rate_at(now, basic_catalog)
+    basic_rate: float | None = None
+    basic_source: str | None = None
+    basic_effective_from: str | None = None
+    basic_basis: str | None = None
+    basic_exclusions: str | None = None
+    if basic_override is not None:
+        basic_rate = basic_override
         basic_source = RATE_SOURCE_OVERRIDE
-    elif portal is not None and isinstance(portal.basic_rate, (int, float)) and portal.basic_rate > 0:
-        basic_rate = float(portal.basic_rate)
-        basic_source = RATE_SOURCE_PORTAL
-    else:
-        basic_rate = None
-        basic_source = None
+    elif basic_row is not None:
+        basic_rate = float(basic_row.rate)
+        basic_source = RATE_SOURCE_CATALOG
+        basic_effective_from = basic_row.effective_from
+        basic_basis = basic_row.component_basis
+        basic_exclusions = basic_row.exclusions
 
+    # The row's date and basis describe the card only when a period uses it.
+    row_used = tod_row if any(src != RATE_SOURCE_OVERRIDE for src in sources.values()) else None
     return TodRateCard(
         rates=rates,
         sources=sources,
         basic_rate=basic_rate,
         basic_source=basic_source,
+        basic_effective_from=basic_effective_from,
+        basic_component_basis=basic_basis,
+        basic_exclusions=basic_exclusions,
+        tod_effective_from=row_used.effective_from if row_used is not None else None,
+        tod_component_basis=row_used.component_basis if row_used is not None else None,
+        tod_exclusions=row_used.exclusions if row_used is not None else None,
     )
-
-
-def resolve_tod_rates_from_catalog(
-    overrides: Mapping[str, float | None] | None,
-    portal: TodSnapshot | None,
-    tod_rows: list[TodTariffRow] | None,
-    *,
-    defaults: Mapping[str, float] | None = None,
-) -> TodRateCard:
-    """Resolve TOD rates using effective-dated catalogs.
-
-    Priority: manual override → effective-dated catalog → portal snapshot
-    → bundled defaults.
-    """
-    overrides = overrides or {}
-    base = dict(defaults or DEFAULT_TOD_RATES)
-    portal_rates = portal.rates if portal is not None else {}
-    now = datetime.now(PGE_TZ)
-
-    rates: dict[str, float] = {}
-    sources: dict[str, str] = {}
-    effective_from: str | None = None
-    component_basis: str | None = None
-    exclusions: str | None = None
-
-    # Try effective-dated catalog first
-    catalog_row = tod_rate_card_at(now, tod_rows) if tod_rows else None
-
-    for period in E_TOU_PERIODS:
-        override = overrides.get(period)
-        if isinstance(override, (int, float)) and override > 0:
-            rates[period] = float(override)
-            sources[period] = RATE_SOURCE_OVERRIDE
-        elif catalog_row is not None:
-            catalog_rate = getattr(catalog_row, period, None)
-            if catalog_rate is not None and isinstance(catalog_rate, (int, float)) and catalog_rate > 0:
-                rates[period] = float(catalog_rate)
-                sources[period] = RATE_SOURCE_CATALOG
-                effective_from = catalog_row.effective_from
-                component_basis = catalog_row.component_basis
-                exclusions = catalog_row.exclusions
-            elif period in portal_rates and isinstance(portal_rates[period], (int, float)) and portal_rates[period] > 0:
-                rates[period] = float(portal_rates[period])
-                sources[period] = RATE_SOURCE_PORTAL
-            else:
-                rates[period] = float(base.get(period, 0.0))
-                sources[period] = RATE_SOURCE_DEFAULT
-        elif period in portal_rates and isinstance(portal_rates[period], (int, float)) and portal_rates[period] > 0:
-            rates[period] = float(portal_rates[period])
-            sources[period] = RATE_SOURCE_PORTAL
-        else:
-            rates[period] = float(base.get(period, 0.0))
-            sources[period] = RATE_SOURCE_DEFAULT
-
-    return TodRateCard(
-        rates=rates,
-        sources=sources,
-        basic_rate=None,  # resolved separately
-        basic_source=None,
-        tod_effective_from=effective_from,
-        tod_component_basis=component_basis,
-        tod_exclusions=exclusions,
-    )
-
-
-def resolve_basic_from_catalog(
-    overrides: Mapping[str, float | None] | None,
-    basic_rows: list[BasicComparisonRow] | None,
-) -> tuple[float | None, str | None, str | None, str | None, str | None]:
-    """Resolve the Basic comparison rate from catalog.
-
-    Priority: manual override → effective-dated catalog.
-
-    Returns (rate, source, effective_from, component_basis, exclusions).
-    """
-    overrides = overrides or {}
-    basic_override = overrides.get("basic_service")
-    if isinstance(basic_override, (int, float)) and basic_override > 0:
-        return float(basic_override), RATE_SOURCE_OVERRIDE, None, None, None
-
-    now = datetime.now(PGE_TZ)
-    row = basic_comparison_rate_at(now, basic_rows) if basic_rows else None
-    if row is not None:
-        return (
-            row.rate,
-            RATE_SOURCE_CATALOG,
-            row.effective_from,
-            row.component_basis,
-            row.exclusions,
-        )
-
-    return None, None, None, None, None
 
 
 def tod_snapshot_to_dict(snapshot: TodSnapshot | None) -> dict[str, Any] | None:
@@ -312,10 +244,11 @@ class TodPricingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self._entry = entry
         self._parent = parent
-        self._transition_timer: asyncio.TimerHandle | None = None
+        self._wake_unsub: Callable[[], None] | None = None
         self._period: TodPeriod = TodPeriod.OFF_PEAK
         self._next_transition_at: datetime | None = None
-        self._rate_card = resolve_tod_rates(None, None)
+        self._next_wake_at: datetime | None = None
+        self._rate_card = resolve_rate_card(None, datetime.now(PGE_TZ))
         self._is_holiday = False
         self._is_weekend = False
 
@@ -336,6 +269,11 @@ class TodPricingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @property
     def next_transition_at(self) -> datetime | None:
         return self._next_transition_at
+
+    @property
+    def next_wake_at(self) -> datetime | None:
+        """UTC instant of the next scheduled recompute (transition or midnight)."""
+        return self._next_wake_at
 
     @property
     def rate_card(self) -> TodRateCard:
@@ -360,9 +298,7 @@ class TodPricingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self.async_refresh()
 
     async def async_stop(self) -> None:
-        if self._transition_timer is not None:
-            self._transition_timer.cancel()
-            self._transition_timer = None
+        self._cancel_wake()
 
     async def _async_update_data(self) -> dict[str, Any]:
         now = datetime.now(PGE_TZ)
@@ -373,8 +309,8 @@ class TodPricingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._next_transition_at = transition_at
         self._is_holiday = is_holiday(day)
         self._is_weekend = is_off_peak_day(day) and day.weekday() >= 5
-        self._rate_card = resolve_tod_rates(tod_overrides_from_entry(self._entry), self.tod_snapshot)
-        self._schedule_transition()
+        self._rate_card = resolve_rate_card(tod_overrides_from_entry(self._entry), now)
+        self._schedule_wake(now)
         self._parent.async_update_listeners()
         return {
             "period": period.value,
@@ -384,19 +320,30 @@ class TodPricingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "rate_source": self.current_rate_source,
         }
 
-    def _schedule_transition(self) -> None:
-        if self._transition_timer is not None:
-            self._transition_timer.cancel()
-            self._transition_timer = None
-        if self._next_transition_at is None:
-            return
-        delay = max(0.0, (self._next_transition_at - datetime.now(PGE_TZ)).total_seconds())
-        if delay > 0:
-            self._transition_timer = self.hass.loop.call_later(delay, self._on_transition)
-            return
-        # Missed-fire recovery: past due, refresh immediately.
-        self.hass.async_create_task(self.async_refresh())
+    def _cancel_wake(self) -> None:
+        if self._wake_unsub is not None:
+            self._wake_unsub()
+            self._wake_unsub = None
+        self._next_wake_at = None
 
-    def _on_transition(self) -> None:
-        self._transition_timer = None
+    def _schedule_wake(self, now: datetime) -> None:
+        """Wake at the earlier of the next transition and the next Pacific midnight.
+
+        Midnight starts a new catalog day (a row effective that date) and
+        refreshes the weekend/holiday flags. The wake is tracked on the UTC
+        instant: subtracting two Pacific datetimes works in wall time and would
+        fire an hour off across a daylight-saving change.
+        """
+        self._cancel_wake()
+        midnight = datetime.combine(now.date() + timedelta(days=1), time(0, 0), tzinfo=PGE_TZ)
+        candidates = [midnight]
+        if self._next_transition_at is not None:
+            candidates.append(self._next_transition_at)
+        wake_at = min(candidate.astimezone(UTC) for candidate in candidates)
+        self._next_wake_at = wake_at
+        self._wake_unsub = async_track_point_in_utc_time(self.hass, self._on_wake, wake_at)
+
+    @callback
+    def _on_wake(self, _now: datetime) -> None:
+        self._wake_unsub = None
         self.hass.async_create_task(self.async_refresh())

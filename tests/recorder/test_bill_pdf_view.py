@@ -23,7 +23,7 @@ from custom_components.pge_energy.bill_pdf_models import BillPdfForm
 from custom_components.pge_energy.bill_pdf_store import set_bill_pdf_file, upsert_bill_pdf_identity
 from custom_components.pge_energy.bill_pdf_sync import build_bill_pdf_summary
 from custom_components.pge_energy.bill_pdf_view import async_setup_bill_pdf_view
-from custom_components.pge_energy.const import BILL_PDF_URL_BASE, DOMAIN
+from custom_components.pge_energy.const import BILL_PDF_URL_BASE, DOMAIN, LOGIN_BUDGET_DATA_KEY
 from custom_components.pge_energy.coordinator import PGECoordinator
 from custom_components.pge_energy.store import ImportStoreData
 from custom_components.pge_energy.websocket import async_setup_websocket
@@ -124,7 +124,7 @@ async def test_an_entry_serves_only_its_own_files(bills: HomeAssistant, hass_cli
 
     # The URL takes a config entry id. An account key, an unknown id, or a
     # non-entry key of the integration's data does not select a folder.
-    for entry_id in (KEY_B, "01ENTRYCCCCCCCCCCCCCCCCCCC", f"{DOMAIN}_tariff_updater"):
+    for entry_id in (KEY_B, "01ENTRYCCCCCCCCCCCCCCCCCCC", LOGIN_BUDGET_DATA_KEY):
         assert (await client.get(_url(entry_id, SHARED))).status == 404, entry_id
 
 

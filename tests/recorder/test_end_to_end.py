@@ -119,7 +119,6 @@ SERVICES = (
     "clear_ptr_event",
     "acknowledge_ptr_event",
     "download_bill_pdf",
-    "refresh_tariffs",
 )
 
 # Left by the bill PDF parser that 0.13 removed (fork issue 51). Seeded before
@@ -683,16 +682,6 @@ async def test_services(e2e: EndToEnd, freezer: FrozenDateTimeFactory, caplog: p
     with pytest.raises(HomeAssistantError, match="Unknown bill date"):
         await e2e.call("download_bill_pdf", {"entry_id": entry_id, "bill_date": "2020-01-01"})
 
-    # refresh_tariffs reads the public page-data; the rates match the bundled
-    # catalog, so the check succeeds without adding a row.
-    tariffs = hass.data[DOMAIN][f"{DOMAIN}_tariff_updater"]
-    rows_before = len(tariffs.tod_rows)
-    await e2e.call("refresh_tariffs", {})
-    assert tariffs.store_data.last_error is None
-    assert tariffs.store_data.last_success is not None
-    assert datetime.fromisoformat(tariffs.store_data.last_success) >= NOW + timedelta(seconds=120)
-    assert len(tariffs.tod_rows) == rows_before
-
     # reset_import_checkpoint forgets the import bookkeeping, not the history
     # and not the record of DAILY totals.
     lifetime = e2e.state("sensor", "energy").state
@@ -754,7 +743,7 @@ async def test_download_diagnostics(e2e: EndToEnd) -> None:
 
 def _is_pge_handle(handle: asyncio.TimerHandle) -> bool:
     text = repr(handle)
-    return "pge_energy" in text or "PGE" in text or "Tariff" in text
+    return "pge_energy" in text or "PGE" in text
 
 
 async def test_unload_and_reload_from_stored_state(e2e: EndToEnd, caplog: pytest.LogCaptureFixture) -> None:

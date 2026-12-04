@@ -1,21 +1,28 @@
-"""Effective-dated tariff catalogs for local TOD and Basic comparison estimates.
+"""Effective-dated rate catalog for local TOD and Basic comparison estimates.
 
 Pure functions and immutable models — no Home Assistant imports.
 
-Each catalog is a chronologically sorted list of rows with an ``effective_from``
-date (Pacific local).  Lookup selects the newest row whose effective date is
-on or before the queried timestamp's Pacific date.
+The rates ship only with integration releases (fork issue 50): nothing fetches
+or stores them at runtime. Each catalog is a chronologically sorted list of rows
+with an ``effective_from`` date (Pacific local). Lookup selects the newest row
+whose effective date is on or before the queried timestamp's Pacific date.
+
+Maintainer procedure for a PGE price change (also in ``docs/DATA_CONTRACT.md``):
+append a row to ``_TOD_ROWS`` (and to ``_BASIC_ROWS`` when Basic changed) in
+ascending date order, never edit or delete an older row, add the same tuple to
+the pinned list in ``tests/components/pge_energy/test_tod_tariff.py``, and add
+a release-notes line.
 
 Public API:
-    - :class:`TodTariffRow` / :class:`BasicComparisonRow`
+    - :class:`TodTariffRow` / :class:`BasicComparisonRow` / :class:`SourceInfo`
+    - :func:`bundled_tod_rows` / :func:`bundled_basic_rows`
     - :func:`tod_rate_card_at` / :func:`basic_comparison_rate_at`
-    - :func:`merge_validated_catalog`
+    - :func:`validate_tod_catalog` / :func:`validate_basic_catalog`
     - :func:`serialize_tariff_catalogs`
 """
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
@@ -30,14 +37,15 @@ from .time_util import PGE_TZ
 
 @dataclass(frozen=True, slots=True)
 class SourceInfo:
-    """Provenance for a single tariff row."""
+    """Provenance for a single catalog row.
+
+    ``verified_on`` is the date (YYYY-MM-DD) a maintainer last checked the row
+    against the PGE source.
+    """
 
     url: str
     title: str
-    effective_date: str
-    observed_at: str
-    sha256: str
-    parser_version: int = 1
+    verified_on: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,8 +93,8 @@ class BasicComparisonRow:
     )
 
     def __post_init__(self) -> None:
-        if not isinstance(self.base_rate, (int, float)) or self.base_rate < 0:
-            raise ValueError(f"base_rate must be non-negative, got {self.base_rate!r}")
+        if not isinstance(self.base_rate, (int, float)) or self.base_rate <= 0:
+            raise ValueError(f"base_rate must be positive, got {self.base_rate!r}")
         if not isinstance(self.schedule_125, (int, float)) or self.schedule_125 < 0:
             raise ValueError(f"schedule_125 must be non-negative, got {self.schedule_125!r}")
         if self.base_rate > 2.0:
@@ -102,10 +110,10 @@ class BasicComparisonRow:
 
 
 # ---------------------------------------------------------------------------
-# Bundled seed rows (verified 2026-08-16)
+# The catalog (changes only in a release; rows verified 2026-08-16)
 # ---------------------------------------------------------------------------
 
-_TOD_SEED_ROWS: list[TodTariffRow] = [
+_TOD_ROWS: list[TodTariffRow] = [
     TodTariffRow(
         effective_from="2026-04-01",
         off_peak=0.0901,
@@ -114,10 +122,7 @@ _TOD_SEED_ROWS: list[TodTariffRow] = [
         source=SourceInfo(
             url="https://assets.ctfassets.net/416ywc1laqmd/5dwmGyRIAextaJClWmn80k/c0e3dae29b0f163e2227e0125a03d4fe/Update_04_01_26.pdf",
             title="PGE April 1 tariff update",
-            effective_date="2026-04-01",
-            observed_at="2026-08-16T00:00:00Z",
-            sha256=hashlib.sha256(b"bundled-tod-2026-04-01").hexdigest(),
-            parser_version=1,
+            verified_on="2026-08-16",
         ),
     ),
     TodTariffRow(
@@ -128,15 +133,12 @@ _TOD_SEED_ROWS: list[TodTariffRow] = [
         source=SourceInfo(
             url=PGE_TOD_PAGE_URL,
             title="PGE Time of Day pricing page (July 8)",
-            effective_date="2026-07-08",
-            observed_at="2026-08-16T00:00:00Z",
-            sha256=hashlib.sha256(b"bundled-tod-2026-07-08").hexdigest(),
-            parser_version=1,
+            verified_on="2026-08-16",
         ),
     ),
 ]
 
-_BASIC_SEED_ROWS: list[BasicComparisonRow] = [
+_BASIC_ROWS: list[BasicComparisonRow] = [
     BasicComparisonRow(
         effective_from="2026-04-01",
         base_rate=0.11945,
@@ -145,10 +147,7 @@ _BASIC_SEED_ROWS: list[BasicComparisonRow] = [
         source=SourceInfo(
             url="https://assets.ctfassets.net/416ywc1laqmd/7qcBwObijoHCwzn4woPRvQ/890abbe871e9e4f10dfec61fd2722585/2026-4-1-standard-service-schedules.pdf",
             title="April standard-service price summary",
-            effective_date="2026-04-01",
-            observed_at="2026-08-16T00:00:00Z",
-            sha256=hashlib.sha256(b"bundled-basic-2026-04-01").hexdigest(),
-            parser_version=1,
+            verified_on="2026-08-16",
         ),
     ),
     BasicComparisonRow(
@@ -159,23 +158,20 @@ _BASIC_SEED_ROWS: list[BasicComparisonRow] = [
         source=SourceInfo(
             url="https://assets.ctfassets.net/416ywc1laqmd/7oUUePrMAWx7dPNnCl9P02/97d19f2529b0cbf5ad2906d16d990106/2026-7-8-standard-service-schedules.pdf",
             title="July standard-service price summary",
-            effective_date="2026-07-08",
-            observed_at="2026-08-16T00:00:00Z",
-            sha256=hashlib.sha256(b"bundled-basic-2026-07-08").hexdigest(),
-            parser_version=1,
+            verified_on="2026-08-16",
         ),
     ),
 ]
 
 
 def bundled_tod_rows() -> list[TodTariffRow]:
-    """Return the immutable bundled seed TOD rows."""
-    return list(_TOD_SEED_ROWS)
+    """Return the bundled TOD rows (a new list of the immutable rows)."""
+    return list(_TOD_ROWS)
 
 
 def bundled_basic_rows() -> list[BasicComparisonRow]:
-    """Return the immutable bundled seed Basic comparison rows."""
-    return list(_BASIC_SEED_ROWS)
+    """Return the bundled Basic comparison rows (a new list of the immutable rows)."""
+    return list(_BASIC_ROWS)
 
 
 # ---------------------------------------------------------------------------
@@ -189,20 +185,6 @@ def _parse_ymd(ymd: str) -> date:
     if len(parts) != 3:
         raise ValueError(f"Invalid date format: {ymd!r}")
     return date(int(parts[0]), int(parts[1]), int(parts[2]))
-
-
-def _safe_ymd_date(ymd: str | None) -> date | None:
-    """Parse YYYY-MM-DD string to date; return ``None`` on any failure.
-
-    Defensive helper for paths where a corrupted Store row, parser
-    regression, or unexpected JSON type should never crash the caller.
-    """
-    if not isinstance(ymd, str):
-        return None
-    try:
-        return _parse_ymd(ymd)
-    except (ValueError, TypeError):
-        return None
 
 
 def _date_of(dt: datetime | date) -> date:
@@ -262,92 +244,6 @@ def basic_comparison_rate_at(
 
 
 # ---------------------------------------------------------------------------
-# Catalog merge
-# ---------------------------------------------------------------------------
-
-
-def _row_effective_date(row: TodTariffRow | BasicComparisonRow) -> date:
-    """Sort key for merge: return the effective date, or ``date.min`` for malformed rows.
-
-    Malformed rows are ordered deterministically at the start instead of
-    crashing the sort (see :func:`_safe_ymd_date`).
-    """
-    result = _safe_ymd_date(row.effective_from)
-    return result if result is not None else date.min
-
-
-def merge_validated_catalog(
-    bundled: list[TodTariffRow] | list[BasicComparisonRow],
-    stored: list[TodTariffRow] | list[BasicComparisonRow],
-    fetched: list[TodTariffRow] | list[BasicComparisonRow],
-) -> list[TodTariffRow] | list[BasicComparisonRow]:
-    """Deterministic merge of bundled + stored + fetched catalog rows.
-
-    Priority for same effective date: fetched > stored > bundled.
-    Same-date corrections from the *same* official source (same sha256) keep
-    the existing row (no-op).  Different sources at the same date in fetched
-    rows supersede the previous row (official correction).
-
-    Returns a chronologically sorted deduplicated list.
-    """
-    by_date: dict[str, Any] = {}
-
-    for row in bundled:
-        d = row.effective_from
-        key = d
-        if key not in by_date:
-            by_date[key] = row
-
-    for row in stored:
-        d = row.effective_from
-        key = d
-        existing = by_date.get(key)
-        if existing is None:
-            by_date[key] = row
-        elif existing.source.sha256 == row.source.sha256:
-            # Same source re-fetched — keep the stored version.
-            pass
-        else:
-            # Stored correction supersedes bundled seed at same effective date.
-            by_date[key] = row
-
-    for row in fetched:
-        d = row.effective_from
-        key = d
-        existing = by_date.get(key)
-        if existing is None:
-            by_date[key] = row
-        elif existing.source.sha256 != row.source.sha256:
-            # Official same-date correction: new source supersedes old.
-            by_date[key] = row
-        # else same source, keep existing
-
-    return sorted(by_date.values(), key=lambda r: _row_effective_date(r))
-
-
-def _same_tod_rates(a: TodTariffRow, b: TodTariffRow) -> bool:
-    """True when two TOD rows publish the same three period rates."""
-    return a.off_peak == b.off_peak and a.mid_peak == b.mid_peak and a.on_peak == b.on_peak
-
-
-def prune_redundant_tod_rows(rows: list[TodTariffRow]) -> list[TodTariffRow]:
-    """Drop TOD rows whose rate triple repeats the preceding row.
-
-    A rate card only needs a new row when the price changes, so a row with an
-    identical triple carries no pricing information.  The earliest date in each
-    identical run is kept, which is the published effective date rather than
-    the observation date a fallback date would have used.  This also collapses
-    the observation-dated duplicates minted before the fallback-date fix.
-    """
-    pruned: list[TodTariffRow] = []
-    for row in sorted(rows, key=_row_effective_date):
-        if pruned and _same_tod_rates(pruned[-1], row):
-            continue
-        pruned.append(row)
-    return pruned
-
-
-# ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
 
@@ -386,6 +282,11 @@ def validate_tod_catalog(rows: list[TodTariffRow]) -> list[str]:
     return errors
 
 
+# Upper bound for a residential Basic comparison rate (USD/kWh); a value above
+# it is a typo (cents entered as dollars), not a price.
+_BASIC_RATE_LIMIT = 1.0
+
+
 def validate_basic_catalog(rows: list[BasicComparisonRow]) -> list[str]:
     """Return a list of validation errors (empty = valid)."""
     errors: list[str] = []
@@ -401,8 +302,10 @@ def validate_basic_catalog(rows: list[BasicComparisonRow]) -> list[str]:
                 f"Row {i}: effective_from {row.effective_from} is not after previous {dates_seen[-1].isoformat()}"
             )
         dates_seen.append(d)
-        if row.rate <= 0:
-            errors.append(f"Row {i}: rate must be positive, got {row.rate}")
+        if row.base_rate <= 0:
+            errors.append(f"Row {i}: base_rate must be positive, got {row.base_rate}")
+        if not (0 < row.rate < _BASIC_RATE_LIMIT):
+            errors.append(f"Row {i}: rate {row.rate} out of range (0, {_BASIC_RATE_LIMIT})")
         if not row.source.url.startswith("https://"):
             errors.append(f"Row {i}: source URL must be HTTPS, got {row.source.url[:40]}")
     return errors
@@ -417,10 +320,7 @@ def _source_to_dict(src: SourceInfo) -> dict[str, Any]:
     return {
         "url": src.url,
         "title": src.title,
-        "effective_date": src.effective_date,
-        "observed_at": src.observed_at,
-        "sha256": src.sha256[:16] + "...",
-        "parser_version": src.parser_version,
+        "verified_on": src.verified_on,
     }
 
 
@@ -457,74 +357,3 @@ def serialize_tariff_catalogs(
         "tod": [_tod_row_to_dict(r) for r in tod_rows],
         "basic": [_basic_row_to_dict(r) for r in basic_rows],
     }
-
-
-def serialize_row_for_store(row: TodTariffRow | BasicComparisonRow) -> dict[str, Any]:
-    """Serialize a single row for domain Store persistence (full source hash)."""
-    src = {
-        "url": row.source.url,
-        "title": row.source.title,
-        "effective_date": row.source.effective_date,
-        "observed_at": row.source.observed_at,
-        "sha256": row.source.sha256,
-        "parser_version": row.source.parser_version,
-    }
-    if isinstance(row, TodTariffRow):
-        return {
-            "type": "tod",
-            "effective_from": row.effective_from,
-            "off_peak": row.off_peak,
-            "mid_peak": row.mid_peak,
-            "on_peak": row.on_peak,
-            "source": src,
-        }
-    else:
-        return {
-            "type": "basic",
-            "effective_from": row.effective_from,
-            "base_rate": row.base_rate,
-            "schedule_125": row.schedule_125,
-            "rate": row.rate,
-            "source": src,
-        }
-
-
-def deserialize_row_from_store(data: dict[str, Any]) -> TodTariffRow | BasicComparisonRow | None:
-    """Rebuild a row from Store dict; malformed data → None."""
-    if not isinstance(data, dict):
-        return None
-    row_type = data.get("type")
-    src_data = data.get("source")
-    if not isinstance(src_data, dict):
-        return None
-    try:
-        source = SourceInfo(
-            url=src_data["url"],
-            title=src_data["title"],
-            effective_date=src_data["effective_date"],
-            observed_at=src_data["observed_at"],
-            sha256=src_data["sha256"],
-            parser_version=src_data.get("parser_version", 1),
-        )
-    except (KeyError, TypeError):
-        return None
-    try:
-        if row_type == "tod":
-            return TodTariffRow(
-                effective_from=data["effective_from"],
-                off_peak=float(data["off_peak"]),
-                mid_peak=float(data["mid_peak"]),
-                on_peak=float(data["on_peak"]),
-                source=source,
-            )
-        elif row_type == "basic":
-            return BasicComparisonRow(
-                effective_from=data["effective_from"],
-                base_rate=float(data["base_rate"]),
-                schedule_125=float(data["schedule_125"]),
-                rate=float(data["rate"]),
-                source=source,
-            )
-    except (KeyError, TypeError, ValueError):
-        return None
-    return None

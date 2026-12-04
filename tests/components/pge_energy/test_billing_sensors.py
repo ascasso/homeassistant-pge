@@ -36,9 +36,11 @@ from custom_components.pge_energy.sensor import (
     PGELifetimePaymentsSensor,
     PGENetMeteringSensor,
     PGENextPtrEventDateSensor,
+    PGETodPriceSensor,
     PGETodVsBasicSavingsSensor,
     PGEYtdProgramSavingsSensor,
 )
+from custom_components.pge_energy.tod_pricing import resolve_rate_card
 
 
 def _coord() -> MagicMock:
@@ -302,3 +304,21 @@ class TestTodVsBasicSavingsSensor:
         assert thermostat.extra_state_attributes["is_eligible"] is False
         habitat = PGEHabitatSupportBinarySensor(coord, "key")
         assert "is_eligible" not in habitat.extra_state_attributes
+
+
+class TestTodRateAttributes:
+    def test_catalog_rates_name_their_effective_dates(self):
+        """Fork issue 50: the rate card comes from the bundled catalog and says which row."""
+        coord = _coord()
+        coord.tod.rate_card = resolve_rate_card(None, datetime(2026, 8, 3, 19, tzinfo=UTC))
+        coord.tod.current_rate_source = "catalog"
+        coord.tod.next_transition_at = None
+        coord.tod.tod_snapshot = None
+        attrs = PGETodPriceSensor(coord, "key").extra_state_attributes
+        assert attrs["rate_source"] == "catalog"
+        assert attrs["rate_effective_from"] == "2026-07-08"
+        assert attrs["on_peak_rate"] == 0.4313
+        assert attrs["on_peak_source"] == "catalog"
+        assert attrs["basic_rate"] == 0.16908
+        assert attrs["basic_rate_source"] == "catalog"
+        assert attrs["basic_rate_effective_from"] == "2026-07-08"
