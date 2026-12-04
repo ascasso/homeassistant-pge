@@ -30,6 +30,7 @@
 - After an interrupted import, the repair at start now also fixes the return and compensation sums. Before, it fixed only consumption and cost.
 - Each import checks the sums it wrote, not only the values.
 - Imports do less work. Outdoor temperature writes only the new hours instead of every stored hour after them. A sync no longer reads all stored history to find where to continue.
+- `pge_energy.reset_import_checkpoint` now forgets only usage import progress: imported and failed days, the backfill range and the sync status. It keeps the bill PDF index, the manual Peak Time Rebate schedule and detection state, the snapshots used at start, the login cooldown, the API host, the one-time clean-ups and the billing history progress. Before, it dropped them too: indexed bill PDFs answered 404 and were downloaded again, and a manual Peak Time Rebate schedule was lost (#87).
 
 **Rates**
 - Time of Day and Basic rates now come from a dated rate list built into the integration. The integration no longer requests anything from portlandgeneral.com page-data addresses or assets.ctfassets.net for rates, and it no longer needs the `pypdf` package.

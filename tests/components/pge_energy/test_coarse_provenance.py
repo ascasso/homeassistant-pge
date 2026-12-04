@@ -478,10 +478,7 @@ async def test_checkpoint_reset_keeps_the_record():
         coarse_cost_dates={"2026-09-01": COARSE_TIER_MONTHLY},
         coarse_provenance_migration_done=True,
     )
-    with (
-        patch("custom_components.pge_energy.coordinator.async_clear_import_state", AsyncMock()),
-        patch("custom_components.pge_energy.coordinator.bind_import_state_object"),
-    ):
+    with patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock()):
         await coord.async_reset_checkpoint()
     store = coord.import_store
     assert store.completed_local_dates == []

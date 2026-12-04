@@ -114,8 +114,6 @@ async def _async_transaction(
         if coordinator.retired or coordinator._is_stale_backfill_generation():
             _LOGGER.warning("Statistics import deferred: stale backfill run or unloaded entry")
             return ImportAttempt(ImportOutcome.DEFERRED)
-        # The live store: a checkpoint reset or reload may have replaced it
-        # while the caller fetched or waited for the lock.
         store = coordinator.import_store
         superseded = skip_completed_days & set(store.completed_local_dates)
         if superseded:
@@ -197,8 +195,8 @@ async def _async_save_marker(
             if import_state_backoff_remaining(entry_id) > 0:
                 return False
             continue
-        # False: discarded as stale (the store was replaced); retrying the
-        # same obsolete object cannot succeed.
+        # False: discarded (an unload retired the coordinator); retrying
+        # cannot succeed.
         return saved is not False
     return False
 

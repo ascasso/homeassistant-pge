@@ -25,11 +25,11 @@ from custom_components.pge_energy.models import SyncProgressSnapshot, UsageInter
 from custom_components.pge_energy.statistics import ImportBaselineResult
 from custom_components.pge_energy.store import (
     ImportStoreData,
-    async_clear_import_state,
     async_flush_import_state,
     async_load_import_state,
     async_save_import_state,
     discard_store_cache,
+    reset_import_progress,
 )
 
 
@@ -477,36 +477,80 @@ async def test_next_write_awaits_parked_inflight_before_writing(monkeypatch):
     assert store_mod._SAVE_STATES["entry1"].inflight is None
 
 
-async def test_clear_lands_after_parked_stale_write(monkeypatch):
-    """Clear awaits the timed-out stale write so emptied state cannot be resurrected."""
+async def test_reset_lands_after_stalled_pre_reset_write(monkeypatch):
+    """A pre-reset write that stalls cannot land after the reset's save (fork issue 87)."""
     monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 0.06)
     ordered = _OrderedStore()
     ordered.delays = [0.1, 0.0]
     hass = _FakeHass()
     with patch.object(store_mod, "_store_for_entry", return_value=ordered):
         data = ImportStoreData(
-            account_key="stale",
+            account_key="k",
             sync_status="backfilling",
+            completed_local_dates=["2024-01-01"],
             dirty_from="2024-01-01T00:00:00-08:00",
+            ptr_scheduled_event={"start": "2024-07-01T17:00:00-07:00"},
         )
         data.sync_done = 7
         with pytest.raises(TimeoutError):
             await async_save_import_state(hass, "entry1", data, critical=True)
         assert ordered.order == ["start:7"]
 
+        # The reset runs while that write is stalled, on the same object.
+        reset_import_progress(data)
         with pytest.raises(TimeoutError):
-            await async_clear_import_state(hass, "entry1")
-        await asyncio.sleep(0.08)
-        await async_clear_import_state(hass, "entry1")
+            await async_save_import_state(hass, "entry1", data, critical=True)
+        follow = store_mod._SAVE_STATES["entry1"].follow_task
+        assert follow is not None
+        await follow  # the stalled write finishes, then the follower writes
 
-    last = ordered.saves[-1]
     assert ordered.order == ["start:7", "done:7", "start:empty", "done:empty"]
+    assert ordered.saves[0]["completed_local_dates"] == ["2024-01-01"]  # stale write landed first
+    last = ordered.saves[-1]
     assert last["completed_local_dates"] == []
+    assert last["dirty_from"] is None
     assert last["sync_status"] is None
-    assert ordered.saves[0]["sync_status"] == "backfilling"  # stale write did land first
-    state = store_mod._SAVE_STATES["entry1"]
-    assert state.data is None and state.dirty is False
-    assert state.last_written_hash is not None
+    assert last["ptr_scheduled_event"] == {"start": "2024-07-01T17:00:00-07:00"}
+
+
+async def test_debounced_save_queued_before_reset_writes_reset_state(patched_store):
+    """A coalesced save registered before the reset serializes the reset state."""
+    hass = _FakeHass()
+    data = ImportStoreData(account_key="k", completed_local_dates=["2024-05-01"], sync_status="complete")
+    await async_save_import_state(hass, "entry1", data, critical=False)
+    reset_import_progress(data)
+    await asyncio.sleep(0.1)  # the debounced writer fires after the reset
+
+    assert patched_store.calls == 1
+    assert patched_store.saves[-1]["completed_local_dates"] == []
+    assert patched_store.saves[-1]["sync_status"] is None
+
+
+async def test_critical_save_waiting_when_reset_runs_writes_reset_state(monkeypatch):
+    """A save called before the reset but still queued lands the reset state."""
+    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 5.0)
+    ordered = _OrderedStore()
+    ordered.delays = [0.1, 0.0]
+    hass = _FakeHass()
+    with patch.object(store_mod, "_store_for_entry", return_value=ordered):
+        data = ImportStoreData(account_key="k", completed_local_dates=["2024-05-01"])
+        data.dirty_from = "2024-05-01T00:00:00-08:00"
+        data.sync_done = 1
+        first = asyncio.create_task(async_save_import_state(hass, "entry1", data, critical=True))
+        await asyncio.sleep(0.02)  # first write in flight
+        data.sync_done = 2  # a pre-reset change the queued save is called for
+        queued = asyncio.create_task(async_save_import_state(hass, "entry1", data, critical=True))
+        await asyncio.sleep(0.01)  # queued behind it
+        reset_import_progress(data)
+        await async_save_import_state(hass, "entry1", data, critical=True)
+        await first
+        await queued
+
+    assert ordered.saves[0]["completed_local_dates"] == ["2024-05-01"]
+    for later in ordered.saves[1:]:
+        assert later["completed_local_dates"] == []
+        assert later["dirty_from"] is None
+    assert ordered.saves[-1]["completed_local_dates"] == []
 
 
 async def test_content_dedupe_skips_unchanged_payload_and_last_commit(patched_store):
@@ -525,22 +569,6 @@ async def test_content_dedupe_skips_unchanged_payload_and_last_commit(patched_st
     await async_save_import_state(hass, "entry1", data, critical=True)
     assert patched_store.calls == 2
     assert patched_store.saves[-1]["sync_done"] == 4
-
-
-async def test_clear_cancels_pending_writer_so_it_cannot_resurrect_data(patched_store):
-    """async_clear_import_state flushes/cancels first; cleared state stays cleared."""
-    hass = _FakeHass()
-    data = ImportStoreData(account_key="k", sync_status="backfilling")
-    await async_save_import_state(hass, "entry1", data, critical=False)
-    await async_clear_import_state(hass, "entry1")
-    await asyncio.sleep(0.15)  # give any leaked writer a chance to misbehave
-
-    last = patched_store.saves[-1]
-    assert last["sync_status"] is None
-    assert last["completed_local_dates"] == []
-    state = store_mod._SAVE_STATES["entry1"]
-    assert state.dirty is False
-    assert state.data is None
 
 
 async def test_discard_store_cache_cancels_pending_task(fake_store):
@@ -589,22 +617,6 @@ async def test_flush_reraises_caller_cancellation(patched_store):
     assert flushed.cancelled()
     await asyncio.sleep(0.55)  # let the in-flight writer finish; no inline duplicate
     assert patched_store.calls == 1
-
-
-async def test_clear_does_not_persist_stale_payload(patched_store):
-    """Clearing discards the pending write instead of flushing it to disk first."""
-    hass = _FakeHass()
-    data = ImportStoreData(account_key="stale", completed_local_dates=["2024-05-01"])
-    await async_save_import_state(hass, "entry1", data, critical=False)
-    await async_clear_import_state(hass, "entry1")
-    await asyncio.sleep(0.15)
-
-    # Exactly one disk write happened: the empty clear payload.
-    assert len(patched_store.saves) == 1
-    assert patched_store.saves[0]["completed_local_dates"] == []
-    assert patched_store.saves[0]["account_key"] == ""
-    # The empty write went through the bounded path and recorded its digest.
-    assert store_mod._SAVE_STATES["entry1"].last_written_hash is not None
 
 
 async def test_reverted_payload_after_completed_timeout_is_rewritten(monkeypatch):
@@ -787,8 +799,8 @@ async def test_load_raises_when_parked_write_exceeds_window(monkeypatch):
         assert ordered.saves == []  # nothing was read mid-write or overwritten
 
 
-async def test_critical_save_snapshots_before_lock_wait(monkeypatch):
-    """A critical checkpoint persists call-time state even if mutated mid-wait."""
+async def test_deferred_critical_save_writes_state_at_write_time(monkeypatch):
+    """A deferred critical save lands what the object holds when the follower writes."""
     monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 0.06)
     ordered = _OrderedStore()
     ordered.delays = [0.09, 0.0]
@@ -800,8 +812,8 @@ async def test_critical_save_snapshots_before_lock_wait(monkeypatch):
         with pytest.raises(TimeoutError):
             await async_save_import_state(hass, "entry1", shared, critical=True)
 
-        # Concurrent critical checkpoint while the parked write drains; another
-        # task clears the shared dirty_from mid-wait (backfill/poll pattern).
+        # Concurrent critical checkpoint while the parked write drains; the
+        # shared dirty_from is cleared before the follower writes.
         saver = asyncio.create_task(async_save_import_state(hass, "entry1", shared, critical=True))
         await asyncio.sleep(0.005)
         shared.dirty_from = None
@@ -811,7 +823,8 @@ async def test_critical_save_snapshots_before_lock_wait(monkeypatch):
         assert follow is not None
         await follow
 
-    assert ordered.saves[-1]["dirty_from"] == "2024-03-01T00:00:00-08:00"
+    assert ordered.saves[0]["dirty_from"] == "2024-03-01T00:00:00-08:00"
+    assert ordered.saves[-1]["dirty_from"] is None
 
 
 async def test_discard_consumes_completed_failed_inflight(monkeypatch):
@@ -831,8 +844,8 @@ async def test_discard_consumes_completed_failed_inflight(monkeypatch):
         assert "entry1" not in store_mod._SAVE_STATES
 
 
-async def test_critical_snapshot_survives_flush_writer_wait(patched_store):
-    """Critical checkpoint keeps call-time content across the busy-writer wait."""
+async def test_critical_save_after_flush_writer_wait_writes_live_state(patched_store):
+    """A critical save waits out the busy writer, then writes the live state once."""
     hass = _FakeHass()
     patched_store.delay = 0.4
     shared = ImportStoreData(account_key="k")
@@ -842,20 +855,18 @@ async def test_critical_snapshot_survives_flush_writer_wait(patched_store):
 
     shared.dirty_from = "2024-04-01T00:00:00-08:00"
     crit = asyncio.create_task(async_save_import_state(hass, "entry1", shared, critical=True))
-    await asyncio.sleep(0.01)  # snapshot taken; now blocked on the writer task
-    shared.dirty_from = None  # concurrent backfill/poll mutation mid-wait
+    await asyncio.sleep(0.01)  # now blocked on the writer task
+    shared.dirty_from = None  # mutation before the critical write starts
     await crit
 
-    # The landed checkpoint carries the call-time marker, not the mutation;
-    # the requeue then lands the newer shared state behind it.
-    assert patched_store.saves[-1]["dirty_from"] == "2024-04-01T00:00:00-08:00"
-    await asyncio.sleep(0.5)
-    assert patched_store.calls == 3
+    # Serialized when it writes: the mutation is in, no requeue is needed.
     assert patched_store.saves[-1]["dirty_from"] is None
+    await asyncio.sleep(0.5)
+    assert patched_store.calls == 2
 
 
-async def test_flush_requeues_state_newer_than_critical_snapshot(patched_store):
-    """Newer shared state survives a stale critical snapshot overwrite."""
+async def test_newer_state_survives_a_critical_save_behind_a_busy_writer(patched_store):
+    """Newer shared state is on disk last when a critical save waits out the writer."""
     hass = _FakeHass()
     patched_store.delay = 0.05
     shared = ImportStoreData(account_key="k")
@@ -864,8 +875,7 @@ async def test_flush_requeues_state_newer_than_critical_snapshot(patched_store):
     await asyncio.sleep(0.06)  # writer entered store.async_save (writing=True)
     assert store_mod._SAVE_STATES["entry1"].writing is True
 
-    # Critical checkpoint snapshots call-time state (sync_done=1) and waits out
-    # the busy writer...
+    # Critical checkpoint called at sync_done=1 waits out the busy writer...
     crit = asyncio.create_task(async_save_import_state(hass, "entry1", shared, critical=True))
     await asyncio.sleep(0.01)
     # ...while a non-critical save marks newer state the writer will consume.
@@ -874,182 +884,11 @@ async def test_flush_requeues_state_newer_than_critical_snapshot(patched_store):
     await crit
     await asyncio.sleep(0.35)
 
-    # Writer(1) -> queued writer consumes newer(2). The stale snapshot may
-    # dedupe or land before a requeue; either way nothing newer is ever lost.
+    # Writer(1), then newer(2) from the critical save or the queued writer;
+    # either way nothing newer is ever lost.
     sync_values = [s.get("sync_done") for s in patched_store.saves]
     assert sync_values[-1] == 2
     assert patched_store.saves[-1]["sync_done"] == 2
-
-
-async def test_save_queued_behind_load_discarded_after_bind(monkeypatch):
-    """A save entering during a reload is discarded once the load binds."""
-    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 5.0)
-    hass = _FakeHass()
-
-    class _GatedLoadStore(_OrderedStore):
-        def __init__(self) -> None:
-            super().__init__()
-            self.load_started = asyncio.Event()
-            self.release_load = asyncio.Event()
-
-        async def async_load(self):
-            self.load_started.set()
-            await self.release_load.wait()
-            return {"account_key": "disk", "sync_done": 5}
-
-    gated = _GatedLoadStore()
-    with patch.object(store_mod, "_store_for_entry", return_value=gated):
-        # Reload holds the per-entry lock while reading.
-        loader = asyncio.create_task(async_load_import_state(hass, "entry1"))
-        await gated.load_started.wait()
-
-        # An old-run background task enters before the load binds its object.
-        straggler = ImportStoreData(account_key="straggler", sync_done=99)
-        saver = asyncio.create_task(async_save_import_state(hass, "entry1", straggler, critical=True))
-        await asyncio.sleep(0.01)  # saver queued behind the load lock
-
-        gated.release_load.set()  # load completes and binds the loaded object
-        await asyncio.gather(loader, saver)
-        await asyncio.sleep(0.05)
-
-    assert all(s.get("account_key") != "straggler" for s in gated.saves)
-
-
-async def test_cancelled_clear_schedules_prior_restore():
-    """A cancelled reset still restores the prior payload behind the empty."""
-    hass = _FakeHass()
-
-    class _GatedStore(_OrderedStore):
-        def __init__(self) -> None:
-            super().__init__()
-            self.empty_started = asyncio.Event()
-            self.release_empty = asyncio.Event()
-
-        async def async_save(self, payload):
-            if payload.get("account_key") == "":
-                self.empty_started.set()
-                await self.release_empty.wait()
-            await super().async_save(payload)
-
-    gated = _GatedStore()
-    with patch.object(store_mod, "_store_for_entry", return_value=gated):
-        data = ImportStoreData(
-            account_key="k",
-            sync_status="complete",
-            completed_local_dates=["2024-01-01"],
-        )
-        await async_save_import_state(hass, "entry1", data, critical=True)
-
-        clearer = asyncio.create_task(async_clear_import_state(hass, "entry1"))
-        await gated.empty_started.wait()  # empty parked mid-write
-        clearer.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await clearer
-
-        gated.release_empty.set()  # empty lands; restore orders behind it
-        await asyncio.sleep(0.1)
-
-    assert [s.get("account_key") for s in gated.saves] == ["k", "", "k"]
-    assert gated.saves[-1]["completed_local_dates"] == ["2024-01-01"]
-    assert gated.saves[-1]["sync_status"] == "complete"
-
-
-async def test_restore_rechecks_epoch_under_lock(monkeypatch):
-    """A newer reset that wins the lock race stays authoritative over restore."""
-    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 5.0)
-    hass = _FakeHass()
-    state = store_mod._save_state("entry1")
-    state.clear_epoch = 7
-    prior_obj = ImportStoreData(account_key="old", sync_done=1)
-    prior_payload = prior_obj.to_dict()
-
-    writes: list[str] = []
-
-    async def fake_write(hass, entry_id, data, **kwargs):  # noqa: ARG001
-        writes.append(entry_id)
-
-    lock_held = asyncio.Event()
-    release_lock = asyncio.Event()
-
-    async def block_then_reset():
-        # A newer reset queued behind another writer grabs the lock first and
-        # bumps clear_epoch while holding it.
-        async with state.lock:
-            lock_held.set()
-            await release_lock.wait()
-            state.clear_epoch += 1
-
-    with patch.object(store_mod, "_write_payload_locked", side_effect=fake_write):
-        resetter = asyncio.create_task(block_then_reset())
-        await lock_held.wait()
-        restore = asyncio.create_task(
-            store_mod._restore_prior_payload(
-                hass,
-                "entry1",
-                prior_obj,
-                prior_payload,
-                state,
-                7,
-            )
-        )
-        await asyncio.sleep(0.05)  # restore passes the pre-lock guard, queues on the lock
-        release_lock.set()
-        await asyncio.gather(resetter, restore)
-
-    # The pre-lock guard passed (epoch still 7), but the epoch moved while the
-    # restore waited — it must skip instead of resurrecting over the newer
-    # reset's empty payload.
-    assert writes == []
-
-
-async def test_flush_queued_behind_load_discarded_after_bind(monkeypatch):
-    """A crossed critical flush cannot overwrite freshly reloaded state."""
-    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 5.0)
-    hass = _FakeHass()
-
-    class _GatedLoadStore(_OrderedStore):
-        def __init__(self) -> None:
-            super().__init__()
-            self.load_started = asyncio.Event()
-            self.release_load = asyncio.Event()
-
-        async def async_load(self):
-            self.load_started.set()
-            await self.release_load.wait()
-            return {"account_key": "disk", "sync_done": 5}
-
-    gated = _GatedLoadStore()
-    with patch.object(store_mod, "_store_for_entry", return_value=gated):
-        # Reload holds the per-entry lock while reading.
-        loader = asyncio.create_task(async_load_import_state(hass, "entry1"))
-        await gated.load_started.wait()
-
-        # A pre-reload critical flush queues behind the load lock.
-        stale = ImportStoreData(account_key="stale", sync_status="backfilling")
-        flusher = asyncio.create_task(async_flush_import_state(hass, "entry1", data=stale))
-        await asyncio.sleep(0.01)  # flush queued behind the load lock
-
-        gated.release_load.set()  # load binds its object and releases
-        await asyncio.gather(loader, flusher)
-        await asyncio.sleep(0.05)
-
-    assert all(s.get("account_key") != "stale" for s in gated.saves)
-
-
-async def test_discarded_critical_save_reports_false_real_layer(patched_store):
-    """Real store layer: stale critical save returns False (not silent success)."""
-    hass = _FakeHass()
-    old = ImportStoreData(account_key="old", sync_done=1)
-    fresh = ImportStoreData(account_key="fresh")
-    await async_save_import_state(hass, "entry1", old, critical=True)
-    store_mod.bind_import_state_object(hass, "entry1", fresh)
-    await async_clear_import_state(hass, "entry1")
-
-    result = await async_save_import_state(hass, "entry1", old, critical=True)
-    assert result is False  # propagated through wrapper/flush/save chain
-
-    result_ok = await async_save_import_state(hass, "entry1", fresh, critical=True)
-    assert result_ok is not False
 
 
 async def test_deferred_write_keeps_dirty_for_retry(monkeypatch):
@@ -1113,40 +952,6 @@ async def test_load_serializes_with_queued_critical_write(monkeypatch):
     assert ordered.order == ["start:1", "done:1", "start:2", "done:2"]
 
 
-async def test_clear_remains_authoritative_over_racing_critical_save(monkeypatch):
-    """A critical save started mid-reset cannot resurrect wiped checkpoint state."""
-    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 5.0)
-    hass = _FakeHass()
-
-    class _SlowEmptyStore(_OrderedStore):
-        """The reset's empty write stalls so a racer queues behind the lock."""
-
-        async def async_save(self, payload):
-            if payload.get("account_key") == "":
-                await asyncio.sleep(0.15)
-            await super().async_save(payload)
-
-    slow = _SlowEmptyStore()
-    with patch.object(store_mod, "_store_for_entry", return_value=slow):
-        # Reset starts first and holds the per-entry lock across its slow
-        # empty write.
-        clearer = asyncio.create_task(async_clear_import_state(hass, "entry1"))
-        await asyncio.sleep(0.02)  # empty write now in flight
-        assert slow.saves == []  # still parked on the stall
-
-        # A correction-style critical checkpoint snapshots pre-reset state and
-        # enters while the reset is running: it must NOT resurrect the marker.
-        stale = ImportStoreData(account_key="stale", sync_status="backfilling")
-        stale.dirty_from = "2024-05-01T00:00:00-08:00"
-        await async_save_import_state(hass, "entry1", stale, critical=True)
-        await clearer
-        await asyncio.sleep(0.05)
-
-    landed_markers = [s.get("dirty_from") for s in slow.saves]
-    assert "2024-05-01T00:00:00-08:00" not in landed_markers
-    assert slow.saves[-1]["account_key"] == ""  # reset stays authoritative
-
-
 async def test_load_claims_state_against_drain_callback(monkeypatch):
     """A draining parked write must not drop coordination a reload is using."""
     monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 0.06)
@@ -1173,91 +978,6 @@ async def test_load_claims_state_against_drain_callback(monkeypatch):
         # And the claimed state still cleans up on unload.
         discard_store_cache("entry1")
         assert "entry1" not in store_mod._SAVE_STATES
-
-
-async def test_flush_does_not_cache_stale_target_across_reset(monkeypatch):
-    """A crossed critical flush must not leave its stale object for unload."""
-    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 5.0)
-    hass = _FakeHass()
-
-    class _SlowEmptyStore(_OrderedStore):
-        async def async_save(self, payload):
-            if payload.get("account_key") == "":
-                await asyncio.sleep(0.12)
-            await super().async_save(payload)
-
-    slow = _SlowEmptyStore()
-    with patch.object(store_mod, "_store_for_entry", return_value=slow):
-        clearer = asyncio.create_task(async_clear_import_state(hass, "entry1"))
-        await asyncio.sleep(0.02)  # reset holds the lock; empty write stalling
-
-        stale = ImportStoreData(account_key="stale", sync_status="backfilling")
-        saver = asyncio.create_task(async_save_import_state(hass, "entry1", stale, critical=True))
-        await asyncio.sleep(0.01)  # entered during the reset
-        await clearer
-        await saver
-
-        # Unload-time flush with no explicit data must not resurrect stale:
-        # the crossed flush never cached its stale object as the target.
-        state = store_mod._SAVE_STATES["entry1"]
-        assert state.data is None
-        await async_flush_import_state(hass, "entry1")
-        await asyncio.sleep(0.05)
-
-    assert slow.saves[-1]["account_key"] == ""
-
-
-async def test_pre_reset_object_saves_are_discarded_after_bind(patched_store):
-    """Saves carrying a replaced store object are discarded, never rewritten."""
-    hass = _FakeHass()
-    old = ImportStoreData(account_key="old", sync_done=1)
-    await async_save_import_state(hass, "entry1", old, critical=True)
-
-    # Reset binds a fresh canonical object (coordinator-style replacement).
-    fresh = ImportStoreData(account_key="new")
-    store_mod.bind_import_state_object(hass, "entry1", fresh)
-    await async_clear_import_state(hass, "entry1")
-
-    # A straggler holding the PRE-reset object saves late: discarded outright
-    # (no stale payload, and no redundant empty rewrite either).
-    old.sync_done = 2
-    await async_save_import_state(hass, "entry1", old, critical=True)
-
-    # Non-critical stragglers are dropped as well.
-    await async_save_import_state(hass, "entry1", old, critical=False)
-
-    # The bound post-reset object still lands normally; the straggler's own
-    # save reported False through the real wrapper/flush chain.
-    fresh.sync_done = 3
-    result = await async_save_import_state(hass, "entry1", fresh, critical=True)
-    assert result is True
-    assert patched_store.saves[-1]["account_key"] == "new"
-    assert all(s.get("account_key") != "old" for s in patched_store.saves[1:])
-
-
-async def test_load_rebinds_coordination_for_new_run(patched_store):
-    """A reload binds the loaded object so old-run stragglers are rejected."""
-    hass = _FakeHass()
-    old_run = ImportStoreData(account_key="old-run", sync_done=1)
-    await async_save_import_state(hass, "entry1", old_run, critical=True)
-    fresh = ImportStoreData(account_key="new-run")
-    store_mod.bind_import_state_object(hass, "entry1", fresh)
-
-    loaded = await async_load_import_state(hass, "entry1")
-    state = store_mod._SAVE_STATES["entry1"]
-    assert state.bound_obj == id(loaded)
-    assert state.data is loaded
-
-    # The freshly loaded object saves normally (it IS the canonical object).
-    loaded.sync_done = 9
-    await async_save_import_state(hass, "entry1", loaded, critical=True)
-    assert patched_store.saves[-1]["account_key"] == "old-run"
-    assert patched_store.saves[-1]["sync_done"] == 9
-
-    # A straggler from the previous run is rejected against the new binding.
-    old_run.sync_done = 7
-    await async_save_import_state(hass, "entry1", old_run, critical=False)
-    assert patched_store.saves[-1]["sync_done"] == 9
 
 
 async def test_flush_cancels_stuck_midwrite_writer_instead_of_awaiting_forever(
@@ -1306,106 +1026,6 @@ async def test_flush_cancels_stuck_midwrite_writer_instead_of_awaiting_forever(
         stall_store.release_first.set()
 
 
-async def test_restore_retries_until_parked_write_drains(monkeypatch):
-    """A deferred restore retries until it lands behind the parked write."""
-    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 0.1)
-
-    class _StallableStore(_FakeStore):
-        def __init__(self) -> None:
-            super().__init__()
-            self.stall_next = False
-            self.release = asyncio.Event()
-
-        async def async_save(self, payload):
-            self.calls += 1
-            if self.stall_next:
-                self.stall_next = False
-                await self.release.wait()
-            self.saves.append(payload)
-
-    stall_store = _StallableStore()
-    hass = _FakeHass()
-    with patch.object(store_mod, "_store_for_entry", return_value=stall_store):
-        prior = ImportStoreData(account_key="k")
-        prior.sync_done = 1
-        await async_save_import_state(hass, "entry1", prior, critical=True)
-
-        # Park an "empty" write the way a timed-out clear leaves it: executor
-        # task still running, tracked in state.inflight.
-        state = store_mod._save_state("entry1")
-        stall_store.stall_next = True
-        parked_empty = asyncio.get_running_loop().create_task(stall_store.async_save({"sync_done": 99}))
-        state.inflight = parked_empty
-
-        restore_task = asyncio.get_running_loop().create_task(
-            store_mod._restore_prior_payload(
-                hass,
-                "entry1",
-                prior,
-                prior.to_dict(),
-                state,
-                state.clear_epoch,
-            )
-        )
-        # Mid-first-window: the restore must be deferring behind the parked
-        # write -- nothing beyond the seed has landed and it has not given up.
-        await asyncio.sleep(0.04)
-        assert not restore_task.done(), "restore finished without its payload landing"
-        assert len(stall_store.saves) == 1
-
-        stall_store.release.set()
-        await asyncio.wait_for(restore_task, 5.0)
-        # The parked empty write drained first; the restored checkpoint landed last.
-        assert stall_store.saves[-2]["sync_done"] == 99
-        assert stall_store.saves[-1]["sync_done"] == 1
-
-
-async def test_timed_out_clear_schedules_restore_and_stays_bounded(monkeypatch):
-    """A timed-out reset re-raises promptly and restores via a background task."""
-    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 0.1)
-    hass = _FakeHass()
-
-    class _GatedStore(_OrderedStore):
-        def __init__(self) -> None:
-            super().__init__()
-            self.empty_started = asyncio.Event()
-            self.release_empty = asyncio.Event()
-
-        async def async_save(self, payload):
-            if payload.get("account_key") == "":
-                self.empty_started.set()
-                await self.release_empty.wait()
-            await super().async_save(payload)
-
-    gated = _GatedStore()
-    with patch.object(store_mod, "_store_for_entry", return_value=gated):
-        data = ImportStoreData(
-            account_key="k",
-            sync_status="complete",
-            completed_local_dates=["2024-01-01"],
-        )
-        await async_save_import_state(hass, "entry1", data, critical=True)
-
-        clearer = asyncio.create_task(async_clear_import_state(hass, "entry1"))
-        await gated.empty_started.wait()  # empty write parked mid-flight
-        started = asyncio.get_running_loop().time()
-        # The reset must fail bounded (timeout re-raised) WITHOUT awaiting the
-        # never-draining empty write under the persistence lock.
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(clearer, 5.0)
-        elapsed = asyncio.get_running_loop().time() - started
-        assert elapsed < 1.0, "reset hung awaiting the stalled empty write"
-        assert gated.release_empty.is_set() is False
-
-        # The scheduled background restore lands once the empty write drains.
-        gated.release_empty.set()
-        await asyncio.sleep(0.3)
-
-    assert [s.get("account_key") for s in gated.saves] == ["k", "", "k"]
-    assert gated.saves[-1]["completed_local_dates"] == ["2024-01-01"]
-    assert gated.saves[-1]["sync_status"] == "complete"
-
-
 async def test_parked_write_retries_defer_promptly(monkeypatch):
     """Ten saves behind one stalled write must not each open a fresh timeout window."""
     monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 0.05)
@@ -1443,8 +1063,8 @@ async def test_parked_write_retries_defer_promptly(monkeypatch):
         assert held.calls == 1
         state = store_mod._SAVE_STATES["entry1"]
         assert state.inflight is not None and not state.inflight.done()
-        assert state.deferred_snapshot is not None
-        assert state.deferred_snapshot["sync_done"] == 11
+        assert state.deferred_obj is not None
+        assert state.deferred_obj.sync_done == 11
 
         release.set()
         follow = state.follow_task
@@ -1498,7 +1118,6 @@ async def test_unload_flush_lands_pending_save_of_retiring_object(patched_store)
     """Unload retires the store object first; its own final flush must still land."""
     hass = _FakeHass()
     data = ImportStoreData(account_key="k")
-    store_mod.bind_import_state_object(hass, "entry1", data)
     data.completed_local_dates.append("2026-01-01")
     await async_save_import_state(hass, "entry1", data, critical=False)
     assert patched_store.calls == 0  # still inside the debounce window
@@ -1523,7 +1142,6 @@ async def test_flush_naming_another_object_does_not_bypass_retirement(patched_st
     """``retiring`` applies only when it is the cached flush target."""
     hass = _FakeHass()
     data = ImportStoreData(account_key="k")
-    store_mod.bind_import_state_object(hass, "entry1", data)
     data.completed_local_dates.append("2026-01-01")
     await async_save_import_state(hass, "entry1", data, critical=False)
     store_mod.invalidate_import_state_object("entry1", data)
@@ -1542,7 +1160,6 @@ async def test_retired_marker_does_not_reject_a_later_store_object(patched_store
     """
     hass = _FakeHass()
     old = ImportStoreData(account_key="k")
-    store_mod.bind_import_state_object(hass, "entry1", old)
     store_mod.invalidate_import_state_object("entry1", old)
     discard_store_cache("entry1")
     del old
@@ -1550,7 +1167,6 @@ async def test_retired_marker_does_not_reject_a_later_store_object(patched_store
 
     later = [ImportStoreData(account_key="k") for _ in range(256)]
     for index, candidate in enumerate(later):
-        store_mod.bind_import_state_object(hass, "entry1", candidate)
         candidate.completed_local_dates.append(f"day-{index}")
         assert await async_save_import_state(hass, "entry1", candidate, critical=True) is True
     assert patched_store.calls == len(later)
@@ -1560,7 +1176,6 @@ async def test_failed_unload_restores_the_retired_object(patched_store):
     """A failed platform unload puts the same live object back in service."""
     hass = _FakeHass()
     data = ImportStoreData(account_key="k")
-    store_mod.bind_import_state_object(hass, "entry1", data)
     store_mod.invalidate_import_state_object("entry1", data)
     assert await async_save_import_state(hass, "entry1", data, critical=True) is False
 

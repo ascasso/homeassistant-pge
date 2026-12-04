@@ -48,7 +48,7 @@ class _SaveState:
     # Store write currently executing executor-side. ``asyncio.wait_for`` cannot
     # cancel the underlying filesystem operation once submitted, so a timed-out
     # save is kept alive behind ``asyncio.shield`` here and every later write
-    # (including the empty clear write) awaits it before writing newer payload.
+    # awaits it before writing newer payload.
     inflight: asyncio.Task | None = None
     # Digest of the last successfully-written payload (sans ``last_commit``).
     last_written_hash: str | None = None
@@ -58,29 +58,14 @@ class _SaveState:
     # True between ``discard_store_cache`` and drain; cleared when a new save
     # claims the state so the drain callback only releases an unclaimed one.
     draining: bool = False
-    # Bumped by ``async_clear_import_state`` while it holds the lock: writers
-    # registered before the bump (debounced fire or pre-reset critical snapshot)
-    # detect it and yield to the authoritative empty payload.
-    clear_epoch: int = 0
-    # True for the whole span of a checkpoint reset, so saves that ENTER during
-    # one are recognized even though clear_epoch was already bumped at entry.
-    clear_inflight: bool = False
-    # id() of the store object the post-reset world owns (bound by the reset via
-    # bind_import_state_object). Saves carrying any other object are pre-reset
-    # stragglers and are discarded, never resurrecting wiped checkpoint state.
-    bound_obj: int | None = None
     # Monotonic instant before which a still-running timed-out write is known
     # stalled. Callers defer instead of opening another full timeout window.
     stalled_until: float | None = None
-    # Newest critical snapshot that arrived during that stall. One follower
-    # writes it after the parked filesystem operation completes.
-    deferred_snapshot: dict[str, Any] | None = None
+    # Store object of a critical save that arrived during that stall. One
+    # follower writes it, serialized at write time, after the parked
+    # filesystem operation completes.
     deferred_obj: ImportStoreData | None = None
     follow_task: asyncio.Task | None = None
-    # ``bound_obj`` captured when a coordinator retires, so a failed unload can
-    # put the same object back. ``None`` means there was no binding.
-    bound_before_retire: int | None = None
-    retire_bound_saved: bool = False
 
 
 class ImportStateStore(Store):
@@ -286,6 +271,38 @@ def _load_dict_snapshot(data: dict[str, Any], key: str) -> dict[str, Any] | None
     return dict(raw)
 
 
+# Usage import progress: what ``reset_import_checkpoint`` clears (fork issue
+# 87). Every other field survives a reset: the coarse record, bill PDF index,
+# Peak Time Rebate state, one-time clean-up flags, auth cooldown, API host,
+# last-good snapshots and billing paging do not describe usage progress.
+IMPORT_PROGRESS_FIELDS: tuple[str, ...] = (
+    "target_start",
+    "target_end",
+    "completed_local_dates",
+    "failed_local_dates",
+    "dirty_from",
+    "last_commit",
+    "last_imported_start",
+    "last_imported_end",
+    "sync_status",
+    "sync_phase",
+    "sync_done",
+    "sync_total",
+    "sync_percent",
+    "sync_started_at",
+    "sync_eta_seconds",
+    "sync_message",
+    "sync_error",
+)
+
+
+def reset_import_progress(data: ImportStoreData) -> None:
+    """Return the import-progress fields of ``data`` to their defaults, in place."""
+    fresh = ImportStoreData()
+    for name in IMPORT_PROGRESS_FIELDS:
+        setattr(data, name, getattr(fresh, name))
+
+
 def _store_for_entry(hass: HomeAssistant, entry_id: str) -> ImportStateStore:
     store = _STORES.get(entry_id)
     if store is None or store.hass is not hass:
@@ -332,11 +349,11 @@ def _release_drained_state(entry_id: str, state: _SaveState) -> None:
     """Drop unload coordination once the parked write and its follower are done.
 
     A prompt reload claims the state (``draining`` becomes false) and must keep
-    it. A follower that has not landed ``deferred_snapshot`` must keep it too.
+    it. A follower that has not landed ``deferred_obj`` must keep it too.
     """
     if not state.draining or _SAVE_STATES.get(entry_id) is not state:
         return
-    if state.deferred_snapshot is not None:
+    if state.deferred_obj is not None:
         return
     follow = state.follow_task
     if follow is not None and not follow.done() and follow is not asyncio.current_task():
@@ -345,39 +362,6 @@ def _release_drained_state(entry_id: str, state: _SaveState) -> None:
     if inflight is not None and not inflight.done():
         return
     _SAVE_STATES.pop(entry_id, None)
-
-
-def _reset_token(state: _SaveState) -> tuple[int, bool]:
-    """Snapshot the reset generation at API entry."""
-    return (state.clear_epoch, state.clear_inflight)
-
-
-def _reset_crossed(state: _SaveState, token: tuple[int, bool] | None) -> bool:
-    """True when a checkpoint reset started/ran after ``token`` was captured.
-
-    A token captured mid-reset (``during=True``) is always treated as crossed:
-    its payload predates the authoritative empty state no matter the timing.
-    """
-    if token is None:
-        return False
-    epoch, entered_during = token
-    return state.clear_epoch != epoch or entered_during
-
-
-def _stale_object(state: _SaveState, data: ImportStoreData) -> bool:
-    """True when data is not the object the post-reset world owns."""
-    return state.bound_obj is not None and id(data) != state.bound_obj
-
-
-def bind_import_state_object(hass: HomeAssistant, entry_id: str, obj: object) -> None:
-    """Record the canonical post-reset store object (call under import_lock).
-
-    Later saves carrying a different object are pre-reset stragglers and are
-    discarded.
-    """
-    state = _save_state(entry_id)
-    state.bound_obj = id(obj)
-    state.data = obj
 
 
 def _save_state(entry_id: str) -> _SaveState:
@@ -396,31 +380,17 @@ def _save_state(entry_id: str) -> _SaveState:
 # freed, and a later live store object that got the same id would have every
 # save discarded.
 _RETIRED_OBJECTS: dict[str, weakref.ReferenceType[ImportStoreData]] = {}
-_INVALID_BOUND = -1
 
 
 def invalidate_import_state_object(entry_id: str, obj: ImportStoreData) -> None:
     """Reject further saves of ``obj`` until ``restore_import_state_object``."""
-    state = _save_state(entry_id)
-    if state.bound_obj not in (None, id(obj), _INVALID_BOUND):
-        return
     _RETIRED_OBJECTS[entry_id] = weakref.ref(obj)
-    if not state.retire_bound_saved:
-        state.bound_before_retire = state.bound_obj
-        state.retire_bound_saved = True
-    state.bound_obj = _INVALID_BOUND
 
 
 def restore_import_state_object(entry_id: str, obj: ImportStoreData) -> None:
     """Undo a retire when platform unload failed and this object is still live."""
-    if not _retired_object(entry_id, obj):
-        return
-    _RETIRED_OBJECTS.pop(entry_id, None)
-    state = _SAVE_STATES.get(entry_id)
-    if state is None or state.bound_obj != _INVALID_BOUND or not state.retire_bound_saved:
-        return
-    state.bound_obj = state.bound_before_retire
-    state.retire_bound_saved = False
+    if _retired_object(entry_id, obj):
+        _RETIRED_OBJECTS.pop(entry_id, None)
 
 
 def clear_retired_import_object(entry_id: str) -> None:
@@ -456,20 +426,18 @@ def _mark_stalled(state: _SaveState) -> None:
     state.stalled_until = time.monotonic() + IMPORT_STATE_SAVE_TIMEOUT
 
 
-def _queue_deferred_snapshot(
+def _queue_deferred_write(
     hass: HomeAssistant,
     entry_id: str,
     state: _SaveState,
     data: ImportStoreData,
-    snap: dict[str, Any] | None,
     *,
     critical: bool,
     inflight: asyncio.Task | None,
 ) -> None:
-    """Remember one critical snapshot and arm a single follower. Does not claim durability."""
-    if not critical or snap is None:
+    """Remember one critical save and arm a single follower. Does not claim durability."""
+    if not critical:
         return
-    state.deferred_snapshot = snap
     state.deferred_obj = data
     _ensure_deferred_follow(hass, entry_id, state, inflight)
 
@@ -480,7 +448,7 @@ def _ensure_deferred_follow(
     state: _SaveState,
     inflight: asyncio.Task | None,
 ) -> None:
-    """One follower per entry waits out the parked write, then lands the snapshot."""
+    """One follower per entry waits out the parked write, then lands the save."""
     current = state.follow_task
     if current is not None and not current.done():
         return
@@ -503,7 +471,7 @@ async def _run_deferred_follow(
     entry_id: str,
     inflight: asyncio.Task | None,
 ) -> None:
-    """Land the deferred critical snapshot after the parked write, without overlapping it."""
+    """Land the deferred critical save after the parked write, without overlapping it."""
     try:
         await _run_deferred_follow_body(hass, entry_id, inflight)
     finally:
@@ -531,27 +499,16 @@ async def _run_deferred_follow_body(
                 state.inflight = None
                 state.stalled_until = None
                 state.last_written_hash = None
-            snap = state.deferred_snapshot
             obj = state.deferred_obj
-            state.deferred_snapshot = None
             state.deferred_obj = None
-            if snap is None or obj is None:
+            if obj is None:
                 return
             try:
-                await _write_payload_locked(
-                    hass,
-                    entry_id,
-                    obj,
-                    critical=True,
-                    snapshot=snap,
-                    state=state,
-                    identity_obj=obj,
-                )
+                await _write_payload_locked(hass, entry_id, obj, critical=True, state=state)
                 return
             except TimeoutError:
                 inflight = state.inflight
-                if state.deferred_snapshot is None:
-                    state.deferred_snapshot = snap
+                if state.deferred_obj is None:
                     state.deferred_obj = obj
         remaining = _stall_remaining(state)
         await asyncio.sleep(remaining if remaining > 0 else 0)
@@ -570,38 +527,30 @@ async def _write_payload(
     data: ImportStoreData,
     *,
     critical: bool,
-    snapshot: dict[str, Any] | None = None,
-    reset_token: tuple[int, bool] | None = None,
     identity_obj: ImportStoreData | None = None,
     identity_exempt: bool = False,
 ) -> bool | None:
     """Serialize + dedupe + timed disk write; raises TimeoutError only when critical.
 
-    Returns False when the save was discarded as stale (a checkpoint reset or
-    reload replaced the canonical store object); True/None otherwise.
+    Returns False when the save was discarded (its object belongs to a retired
+    coordinator); True/None otherwise.
 
     The whole reconcile → dedupe → write sequence holds the per-entry lock so
     concurrent callers cannot race each other's parked in-flight tasks (each
     waiter reconciles what the previous one parked instead of overlapping it).
-    Critical saves serialize BEFORE any await — either a ``snapshot`` captured
-    by the caller pre-wait or one taken at entry here — so backfill/correction
-    mutation of the shared object cannot alter what lands. Debounced
-    non-critical keeps latest-at-fire serialization inside the lock.
-    ``reset_token`` is the caller's reset generation: if a checkpoint reset
-    crossed this call before it reached the lock, the stale payload yields to
-    the authoritative empty state.
+    Every save serializes the one live object when it writes, never earlier,
+    so each write carries the newest state and a later write can never land
+    older content than an earlier one (fork issue 87: a checkpoint reset is
+    just a newer state of the same object).
     """
     state = _save_state(entry_id)
-    snap = snapshot if snapshot is not None else (data.to_dict() if critical else None)
     async with state.lock:
         return await _write_payload_locked(
             hass,
             entry_id,
             data,
             critical=critical,
-            snapshot=snap,
             state=state,
-            reset_token=reset_token,
             identity_obj=identity_obj,
             identity_exempt=identity_exempt,
         )
@@ -613,27 +562,23 @@ async def _write_payload_locked(
     data: ImportStoreData,
     *,
     critical: bool,
-    snapshot: dict[str, Any] | None = None,
     state: _SaveState | None = None,
-    reset_token: tuple[int, bool] | None = None,
     identity_exempt: bool = False,
     identity_obj: ImportStoreData | None = None,
 ) -> bool | None:
     """Write core; the caller must already hold ``state.lock``.
 
-    Returns True (written or dedupe-skipped), False (discarded as stale /
-    crossed reset), or None (deferred behind a parked write, or the
+    Returns True (written or dedupe-skipped), False (discarded: retired
+    coordinator), or None (deferred behind a parked write, or the
     non-critical write itself timed out without bookkeeping) — mirroring
     ``_write_payload``.
     """
     if state is None:
         state = _save_state(entry_id)
-    # Re-verify object identity UNDER the lock: a save may have queued before
-    # a reload bound its canonical object, and the entry-time check cannot see
-    # bindings that happen while it waits. Reset-internal empty/restore writes
-    # pass identity_exempt=True. Flush callers pass the ORIGINATING object as
-    # ``identity_obj`` so a stale snapshot cannot ride in behind a newly bound
-    # ``state.data``.
+    # Check retirement UNDER the lock: an unload may retire the object while
+    # the save waits. Unload's own flush passes identity_exempt=True. Flush
+    # callers pass the ORIGINATING object as ``identity_obj`` so a retired
+    # coordinator's save cannot ride in behind the cached ``state.data``.
     identity_target = identity_obj if identity_obj is not None else data
     if not identity_exempt and _retired_object(entry_id, identity_target):
         _LOGGER.info(
@@ -641,36 +586,19 @@ async def _write_payload_locked(
             entry_id[:8],
         )
         return False
-    if not identity_exempt and _stale_object(state, identity_target):
-        _LOGGER.info(
-            "Discarding import state save from a replaced store object for %s",
-            entry_id[:8],
-        )
-        return False
-    if _reset_crossed(state, reset_token):
-        # The payload predates a checkpoint reset that already persisted its
-        # authoritative empty state: DISCARD it. Rewriting an empty payload
-        # here could clobber newer bound-object state that queued meanwhile.
-        _LOGGER.info(
-            "Checkpoint reset superseded a pre-reset import state save for %s",
-            entry_id[:8],
-        )
-        return False
-    snap = snapshot if snapshot is not None else (data.to_dict() if critical else None)
     store = _store_for_entry(hass, entry_id)
 
     # Reconcile any parked write before touching the file. An earlier save
     # that timed out is still running executor-side behind its shield — and
     # one that already completed between saves still bypassed its
-    # bookkeeping. Never start a newer write (or the empty clear write)
-    # until the parked operation is reconciled, or an older filesystem
-    # write could land last and resurrect stale checkpoint state / a
-    # phantom recovery marker.
+    # bookkeeping. Never start a newer write until the parked operation is
+    # reconciled, or an older filesystem write could land last and resurrect
+    # stale checkpoint state / a phantom recovery marker.
     prior = state.inflight
     if prior is not None:
         if not prior.done() and _known_stalled(state):
             # The parked write already used its timeout window. Do not open another.
-            _queue_deferred_snapshot(hass, entry_id, state, data, snap, critical=critical, inflight=prior)
+            _queue_deferred_write(hass, entry_id, state, data, critical=critical, inflight=prior)
             _LOGGER.warning(
                 "PGE import state save still in flight for %s; deferring newer write",
                 entry_id[:8],
@@ -687,7 +615,7 @@ async def _write_payload_locked(
         except TimeoutError:
             if not prior.done():
                 _mark_stalled(state)
-                _queue_deferred_snapshot(hass, entry_id, state, data, snap, critical=critical, inflight=prior)
+                _queue_deferred_write(hass, entry_id, state, data, critical=critical, inflight=prior)
             _LOGGER.warning(
                 "PGE import state save still in flight for %s; deferring newer write",
                 entry_id[:8],
@@ -708,11 +636,9 @@ async def _write_payload_locked(
                 state.inflight = None
                 state.stalled_until = None
 
-    if snap is None:
-        # Non-critical debounced saves serialize at fire time: whatever the
-        # shared object holds now is the newest state to persist.
-        snap = data.to_dict()
-    payload = snap
+    # Serialize now, after any parked write: whatever the shared object holds
+    # at this point is the newest state to persist.
+    payload = data.to_dict()
     digest = _payload_digest(payload)
     if digest == state.last_written_hash:
         return True  # unchanged since the last successful write — skip disk entirely
@@ -724,8 +650,7 @@ async def _write_payload_locked(
     try:
         # Shield: on timeout the executor-backed filesystem write keeps
         # running. The task stays parked in ``state.inflight`` so every
-        # later write and the clear path order behind it instead of
-        # overlapping on disk.
+        # later write orders behind it instead of overlapping on disk.
         await asyncio.wait_for(asyncio.shield(save_task), timeout=IMPORT_STATE_SAVE_TIMEOUT)
     except TimeoutError:
         if not save_task.done():
@@ -740,17 +665,11 @@ async def _write_payload_locked(
     return True
 
 
-async def _async_debounced_save(hass: HomeAssistant, entry_id: str, *, registered_epoch: int | None = None) -> None:
+async def _async_debounced_save(hass: HomeAssistant, entry_id: str) -> None:
     """Single writer per entry: sleep out the debounce window, write latest state."""
     state = _save_state(entry_id)
-    gen = state.clear_epoch if registered_epoch is None else registered_epoch
     await asyncio.sleep(IMPORT_STATE_SAVE_DEBOUNCE_SECONDS)
     while state.dirty:
-        if state.clear_epoch != gen:
-            # A checkpoint reset happened after this writer was registered;
-            # its payload predates the authoritative empty state.
-            state.dirty = False
-            return
         state.dirty = False
         data = state.data
         if data is None:
@@ -762,7 +681,7 @@ async def _async_debounced_save(hass: HomeAssistant, entry_id: str, *, registere
         finally:
             state.writing = False
         if result is False:
-            # Discarded as stale (store replaced): nothing to persist.
+            # Discarded (retired coordinator): nothing to persist.
             state.dirty = False
             return
         if result is not True:
@@ -780,18 +699,13 @@ async def async_flush_import_state(
     entry_id: str,
     *,
     data: ImportStoreData | None = None,
-    snapshot: dict[str, Any] | None = None,
-    reset_token: tuple[int, bool] | None = None,
     retiring: ImportStoreData | None = None,
 ) -> bool | None:
     """Persist any pending/coalesced import state to disk immediately.
 
     Cancels a still-sleeping debounced writer; waits out one that is mid-write,
-    then performs an inline durable write (deduped when nothing changed).
-    ``snapshot`` carries a critical caller's pre-wait payload so concurrent
-    mutations during that wait cannot alter what lands. ``reset_token`` marks
-    the reset generation captured at API entry: if a checkpoint reset crossed
-    this call, the stale snapshot yields to the authoritative empty state.
+    then performs an inline durable write (deduped when nothing changed) of
+    the state the object holds when the write starts.
     ``retiring`` is for unload only. Unload retires its coordinator's store
     object before its first await, which rejects every later save of that
     object. Unload's own final flush names the object here so the pending
@@ -800,17 +714,9 @@ async def async_flush_import_state(
     rejected.
     """
     state = _save_state(entry_id)
-    if reset_token is None:
-        # Direct flush callers (e.g. unload) capture their generation here so
-        # a reset queued behind an active writer still supersedes them.
-        reset_token = _reset_token(state)
-    stale_target = data is not None and (_reset_crossed(state, reset_token) or _stale_object(state, data))
-    if data is not None and not stale_target:
+    if data is not None and not _retired_object(entry_id, data):
+        # A retired coordinator's object must not become the next flush target.
         state.data = data
-    elif data is not None:
-        # A reset crossed this call / this object was replaced: neither cache
-        # its stale payload as the next flush target nor clobber a newer one.
-        _LOGGER.debug("Skipping flush target cache after reset for %s", entry_id[:8])
     task = state.task
     writer_cancelled = False
     if task is not None and not task.done():
@@ -848,65 +754,14 @@ async def async_flush_import_state(
         # Critical caller with no cached coordination target (post-clear):
         # persist its payload instead of silently skipping the write.
         target = data
-    result = await _write_payload(
+    return await _write_payload(
         hass,
         entry_id,
         target,
         critical=True,
-        snapshot=snapshot,
-        reset_token=reset_token,
         identity_obj=data,
         identity_exempt=retiring is not None and target is retiring,
     )
-    if snapshot is not None and not _reset_crossed(state, reset_token):
-        # A non-critical save that arrived while we awaited the writing debounce
-        # task made that task land newer shared state; this flush then wrote the
-        # older call-time snapshot over it with no pending writer left. Requeue
-        # a debounced save whenever the shared object has moved past the
-        # snapshot so freshly updated progress/snapshots are not lost on crash.
-        # (Skipped when a reset crossed this call: the empty state is final.)
-        current = target.to_dict()
-        if _payload_digest(current) != _payload_digest(snapshot):
-            state.dirty = True
-            if state.task is None or state.task.done():
-                state.task = hass.async_create_background_task(
-                    _async_debounced_save(hass, entry_id, registered_epoch=state.clear_epoch),
-                    name=f"{DOMAIN}_import_state_save_{entry_id[:8]}",
-                )
-    return result
-
-
-async def async_discard_pending_import_state(hass: HomeAssistant, entry_id: str) -> None:
-    """Drop any coalesced-but-unwritten state without touching disk.
-
-    Used before clearing: persisting the stale payload first would double I/O on
-    exactly the slow hosts this module targets, and a timed-out stale write must
-    not abort the caller before the empty state lands.
-    """
-    state = _save_state(entry_id)
-    task = state.task
-    writer_cancelled = False
-    if task is not None and not task.done():
-        # Same unbounded-wait fix as async_flush_import_state: cancel the
-        # writer even while it is writing so a stuck filesystem write cannot
-        # hang the reset path past its window. The shielded executor write
-        # stays parked in ``state.inflight`` for the empty-state write to
-        # order behind.
-        task.cancel()
-        writer_cancelled = True
-        try:
-            await task
-        except asyncio.CancelledError:
-            # Same distinction as in async_flush_import_state.
-            if not writer_cancelled or asyncio.current_task().cancelling():
-                raise
-        except Exception:  # noqa: BLE001 - writer already logged its own failure
-            pass
-    if state.task is task:
-        # Same guard as flush: a replacement writer installed during the wait
-        # must survive discard bookkeeping untouched.
-        state.task = None
-        state.dirty = False
 
 
 async def async_load_import_state(hass: HomeAssistant, entry_id: str) -> ImportStoreData:
@@ -945,11 +800,7 @@ async def async_load_import_state(hass: HomeAssistant, entry_id: str) -> ImportS
                 _LOGGER.debug("Prior import state save failed before reload for %s", entry_id[:8])
         raw = await store.async_load()
         result = ImportStoreData.from_dict(raw)
-        # Bind the returned instance as the canonical object for the new
-        # coordinator run: straggler saves from a previous run's captured
-        # object (not retained/cancelled on unload) are then rejected instead
-        # of overwriting the freshly loaded state.
-        state.bound_obj = id(result)
+        # The new run's object is the next flush target, not a previous run's.
         state.data = result
         state.dirty = False
         return result
@@ -969,233 +820,28 @@ async def async_save_import_state(
     dirty and coalesces into one debounced background write — bursts within the
     window collapse into a single disk write of the final shared state.
 
-    Returns False when the save was discarded as stale (canonical object
-    replaced by a checkpoint reset/reload); callers that gate recorder
-    mutations on durable checkpoints must treat False like a timeout.
+    Returns False when the save was discarded (``data`` belongs to a retired
+    coordinator); callers that gate recorder mutations on durable checkpoints
+    must treat False like a timeout. Both kinds write the object's state as it
+    is when the write starts, which includes everything set before the call.
     """
     state = _save_state(entry_id)
-    # Capture the reset generation at API entry: a checkpoint reset that runs
-    # while this call waits must stay authoritative over the pre-reset payload.
-    token = _reset_token(state)
-    if _stale_object(state, data):
-        # This object predates a checkpoint reset that already replaced the
-        # canonical store (e.g. billing captured it before the reset). A save
-        # from it must never resurrect wiped state, whenever it lands.
-        if not critical:
-            _LOGGER.debug("Dropping import state save for a replaced store (%s)", entry_id[:8])
-            return
-        token = (token[0], True)  # force-crossed: discarded at write time, never rewritten
     if not critical:
         # Lightweight registration: this path MUST NOT wait behind slow disk
         # writes (the write lock spans the full Store.async_save wait, so
         # taking it here would stall progress saves — including ones made
-        # while holding import_lock — for up to the 60s window). Ordering
-        # against checkpoint resets is enforced by the entry token plus the
-        # writer-fire epoch abort instead of the lock.
-        if _reset_crossed(state, token):
-            # This call started before the reset and waited it out: its
-            # payload predates the authoritative empty state — drop it.
-            _LOGGER.debug("Dropping pre-reset import state save for %s", entry_id[:8])
-            return
+        # while holding import_lock — for up to the 60s window).
+        if _retired_object(entry_id, data):
+            _LOGGER.debug("Dropping import state save from a retired coordinator (%s)", entry_id[:8])
+            return None
         state.data = data
-        registered_epoch = token[0]
         if state.task is None or state.task.done():
             state.dirty = True
             state.task = hass.async_create_background_task(
-                _async_debounced_save(hass, entry_id, registered_epoch=registered_epoch),
+                _async_debounced_save(hass, entry_id),
                 name=f"{DOMAIN}_import_state_save_{entry_id[:8]}",
             )
         else:
             state.dirty = True
-        return
-    # Snapshot BEFORE the flush writer-wait: backfill/correction tasks mutate
-    # the shared object, and the awaited writer may hold writing=True for a
-    # long time on slow storage. The checkpoint must persist call-time state.
-    snap = data.to_dict()
-    return await async_flush_import_state(hass, entry_id, data=data, snapshot=snap, reset_token=token)
-
-
-async def _restore_prior_payload(
-    hass: HomeAssistant,
-    entry_id: str,
-    prior_obj: ImportStoreData,
-    prior_payload: dict[str, Any],
-    state: _SaveState,
-    expect_epoch: int,
-    *,
-    assume_lock: bool = False,
-) -> None:
-    """Re-assert the pre-reset payload behind the parked empty write.
-
-    Carries the ORIGINAL bound object (identity-exempt in the write core). A
-    newer completed reset (epoch moved past expect_epoch) owns the file —
-    skip rather than resurrect over it. With assume_lock=True the caller
-    already holds state.lock (timeout branch inside the clear); otherwise
-    the lock is acquired here (scheduled cancellation recovery).
-    """
-    if state.clear_epoch != expect_epoch:
-        _LOGGER.debug("Skipping pre-reset payload restore for %s: newer reset ran", entry_id[:8])
-        return
-    if assume_lock:
-        await _restore_locked(hass, entry_id, prior_obj, prior_payload, state, expect_epoch)
-        return
-    async with state.lock:
-        # Recheck under the lock: since the pre-lock guard ran, a newer reset
-        # queued behind another writer may acquire the lock first, bump
-        # clear_epoch, and persist empty state — that newer reset owns the
-        # file and must stay authoritative over this pre-reset payload.
-        # (The locked core re-checks per attempt below as well.)
-        await _restore_locked(hass, entry_id, prior_obj, prior_payload, state, expect_epoch)
-
-
-_IMPORT_STATE_RESTORE_WARN_EVERY = 5
-
-
-async def _restore_locked(
-    hass: HomeAssistant,
-    entry_id: str,
-    prior_obj: ImportStoreData,
-    prior_payload: dict[str, Any],
-    state: _SaveState,
-    expect_epoch: int,
-) -> None:
-    """Locked restore core: retry until the pre-reset payload actually lands.
-
-    A single non-critical attempt can defer (parked empty write still in
-    flight) or time out without writing anything; abandoning there would let
-    that parked EMPTY write land later and permanently erase the checkpoint.
-    There is NO fixed attempt cap while this generation still owns the file:
-    every deferred attempt reconciles the parked write with one full timeout
-    window before writing again, so iterations are serialized bounded waits —
-    never a tight spin — and restoration stays attached until the payload
-    lands or a newer reset supersedes it (epoch re-checked each attempt).
-    Prolonged stalls log periodically instead of failing silently.
-    """
-    attempt = 0
-    while True:
-        if state.clear_epoch != expect_epoch:
-            _LOGGER.debug("Skipping pre-reset payload restore for %s: newer reset ran", entry_id[:8])
-            return
-        result = await _write_payload_locked(
-            hass,
-            entry_id,
-            prior_obj,
-            critical=False,
-            snapshot=prior_payload,
-            state=state,
-            identity_exempt=True,
-        )
-        if result is None:
-            attempt += 1
-            if attempt % _IMPORT_STATE_RESTORE_WARN_EVERY == 0:
-                _LOGGER.warning(
-                    "Import-state restore still deferred for %s after %s windows; "
-                    "keeping retry attached so the parked write cannot erase it",
-                    entry_id[:8],
-                    attempt,
-                )
-            remaining = _stall_remaining(state)
-            # Release the lock for the backoff. Holding it here would block every
-            # other save for the whole stall and a prompt defer would spin.
-            state.lock.release()
-            try:
-                await asyncio.sleep(remaining if remaining > 0 else 0)
-            finally:
-                await state.lock.acquire()
-            continue
-        # True: written/dedupe-skipped. False: superseded by a newer binding
-        # or crossed reset — either way the restore must not rewrite.
-        return
-
-
-async def async_clear_import_state(hass: HomeAssistant, entry_id: str) -> None:
-    """Cancel any pending write WITHOUT persisting it, then write empty state.
-
-    Flushing the stale payload first would double I/O and could abort on the
-    slow-host timeout before the empty state lands. The whole reset holds the
-    per-entry lock — save registration serializes against it, so a concurrent
-    caller cannot queue a stale debounced writer behind the empty payload —
-    and bumps ``clear_epoch`` so any pre-reset writer/snapshot that still lands
-    is superseded by a follow-up empty write. The empty write goes through the
-    bounded path so a storage stall raises after 60s instead of hanging the
-    caller forever, and its digest is recorded on success.
-    """
-    state = _save_state(entry_id)
-    async with state.lock:
-        if _known_stalled(state):
-            raise TimeoutError("PGE import state save still in flight")
-        task = state.task
-        if task is not None and not task.done():
-            task.cancel()
-        # Snapshot the current in-memory payload: if the empty write times out,
-        # its parked executor-side completion would still erase the on-disk
-        # checkpoint even though this reset reports failure — re-assert the
-        # prior payload after reconciling that parked write.
-        prior_obj = state.data
-        prior_payload = prior_obj.to_dict() if prior_obj is not None else None
-        state.task = None
-        state.dirty = False
-        state.data = None
-        state.last_written_hash = None
-        state.clear_epoch += 1
-        state.clear_inflight = True
-        try:
-            await _write_payload_locked(
-                hass,
-                entry_id,
-                ImportStoreData(),
-                critical=True,
-                state=state,
-                identity_exempt=True,
-            )
-        except asyncio.CancelledError:
-            # Cancellation during the shielded empty write bypasses the
-            # timeout recovery above, but the parked write can still erase
-            # the checkpoint. Schedule a background reconciliation that waits
-            # out the parked empty write and re-asserts the prior object
-            # before propagating.
-            _LOGGER.warning(
-                "Checkpoint reset cancelled for %s; scheduling prior-payload restore",
-                entry_id[:8],
-            )
-            if prior_obj is not None:
-                hass.async_create_background_task(
-                    _restore_prior_payload(
-                        hass,
-                        entry_id,
-                        prior_obj,
-                        prior_payload,
-                        state,
-                        expect_epoch=state.clear_epoch,
-                    ),
-                    name=f"{DOMAIN}_import_state_restore_{entry_id[:8]}",
-                )
-            raise
-        except TimeoutError:
-            # The empty write stays parked behind its shield and may drain
-            # much later. Restoration must remain attached until it does,
-            # but reset has to respect its bound: schedule the generation-
-            # guarded restore in the BACKGROUND (it takes state.lock once
-            # this handler exits) instead of awaiting it under the lock,
-            # where a never-draining write would hold persistence — and the
-            # coordinator's import/job — locks forever. Then re-raise so the
-            # caller still sees the advertised timeout.
-            _LOGGER.warning(
-                "Checkpoint reset empty write timed out for %s; scheduling prior-payload restore",
-                entry_id[:8],
-            )
-            if prior_obj is not None:
-                hass.async_create_background_task(
-                    _restore_prior_payload(
-                        hass,
-                        entry_id,
-                        prior_obj,
-                        prior_payload,
-                        state,
-                        expect_epoch=state.clear_epoch,
-                    ),
-                    name=f"{DOMAIN}_import_state_restore_{entry_id[:8]}",
-                )
-            raise
-        finally:
-            state.clear_inflight = False
+        return None
+    return await async_flush_import_state(hass, entry_id, data=data)

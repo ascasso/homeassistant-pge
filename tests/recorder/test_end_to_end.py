@@ -697,12 +697,15 @@ async def test_services(e2e: EndToEnd, freezer: FrozenDateTimeFactory, caplog: p
     with pytest.raises(HomeAssistantError, match="Unknown bill date"):
         await e2e.call("download_bill_pdf", {"entry_id": entry_id, "bill_date": "2020-01-01"})
 
-    # reset_import_checkpoint forgets the import bookkeeping, not the history
-    # and not the record of DAILY totals.
+    # reset_import_checkpoint forgets the import bookkeeping, not the history,
+    # the record of DAILY totals or the bill PDF index (fork issue 87).
     lifetime = e2e.state("sensor", "energy").state
+    pdf_index = dict(e2e.coordinator.import_store.bill_pdf_index)
+    assert pdf_index
     await e2e.call("reset_import_checkpoint", {"entry_id": entry_id})
     assert e2e.coordinator.import_store.completed_local_dates == []
     assert sorted(e2e.coordinator.import_store.coarse_kwh_dates) == [d.isoformat() for d in DAILY_DAYS]
+    assert e2e.coordinator.import_store.bill_pdf_index == pdf_index
     assert e2e.state("sensor", "energy").state == lifetime
     assert await _statistics(hass, _external("consumption")), "reset_import_checkpoint must not purge history"
 

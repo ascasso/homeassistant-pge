@@ -77,12 +77,11 @@ from .statistics import (
 )
 from .store import (
     ImportStoreData,
-    async_clear_import_state,
     async_load_import_state,
     async_save_import_state,
-    bind_import_state_object,
     import_state_backoff_remaining,
     invalidate_import_state_object,
+    reset_import_progress,
     restore_import_state_object,
 )
 from .sync_progress import (
@@ -925,8 +924,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._import_store.dirty_from = dirty.isoformat()
                     return
                 if saved is False:
-                    # Discarded as stale: a checkpoint reset/reload replaced the
-                    # canonical store and owns the file now — nothing to clear.
+                    # Discarded: an unload retired this coordinator.
                     return
         except Exception as exc:
             _LOGGER.error("dirty_from repair failed: %s", exc)
@@ -953,8 +951,6 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         right before it writes and defers when it returns False; a failed
         migration (recorder read) is retried here. Never raises.
         """
-        # Read the live store: a checkpoint reset may have replaced the
-        # object while the caller waited for the lock.
         if self._import_store.coarse_provenance_migration_done:
             return True
         try:
@@ -975,8 +971,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 raise UpdateFailed("Cannot reset checkpoint while backfill is running")
             # Hold the backfill reservation for the full reset: the reserve
             # path does not take job_lock, so a new backfill could otherwise
-            # start during the slow empty-state write and capture the pre-reset
-            # store object. Released in finally.
+            # start during the slow reset write. Released in finally.
             self._backfill_reserved = True
             try:
                 # Reset vs import transactions: correction polling and failed-range
@@ -985,22 +980,11 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # nothing acquires job_lock while holding import_lock) guarantees
                 # this reset cannot erase a durable dirty_from mid-import.
                 async with self.import_lock:
-                    previous = self._import_store
-                    await async_clear_import_state(self.hass, self.entry.entry_id)
-                    # The reset forgets import progress, not the recorder rows:
-                    # the record of which midnight rows hold a DAILY/MONTHLY
-                    # total still describes the kept statistics. Losing it would
-                    # let partial hours add on top of those totals.
-                    self._import_store = ImportStoreData(
-                        account_key=self.account_key,
-                        coarse_kwh_dates=dict(previous.coarse_kwh_dates),
-                        coarse_cost_dates=dict(previous.coarse_cost_dates),
-                        coarse_provenance_migration_done=previous.coarse_provenance_migration_done,
-                    )
-                    # Bind the replacement object: straggler saves holding the
-                    # pre-reset object (e.g. billing captured it mid-flight) are
-                    # dropped/substituted instead of resurrecting wiped state.
-                    bind_import_state_object(self.hass, self.entry.entry_id, self._import_store)
+                    # In place, on the one live object (fork issue 87): only
+                    # usage import progress is forgotten. The coarse record,
+                    # bill PDF index, PTR state, snapshots and the rest stay,
+                    # and every holder of the object sees the reset at once.
+                    reset_import_progress(self._import_store)
                     self._checkpoint = ImportCheckpoint(
                         last_imported_start=None,
                         last_imported_end=None,
@@ -1008,6 +992,10 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         correction_window_start=None,
                         failed_ranges=[],
                     )
+                    if not self._refresh_job_active:
+                        self._sync_progress = idle_snapshot()
+                    self.async_update_listeners()
+                    await async_save_import_state(self.hass, self.entry.entry_id, self._import_store)
             finally:
                 self.release_backfill_reservation()
 
