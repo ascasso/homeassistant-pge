@@ -19,7 +19,6 @@ from custom_components.pge_energy.backfill import (
     async_fetch_hourly_day,
 )
 from custom_components.pge_energy.const import (
-    DOMAIN,
     SYNC_STATUS_BACKFILLING,
     SYNC_STATUS_FAILED,
     TOKEN_FRESH_WINDOW_SECONDS,
@@ -36,6 +35,7 @@ from custom_components.pge_energy.models import UsageResolution, UsageResponse
 from custom_components.pge_energy.portal_auth import PortalAuthResult
 from custom_components.pge_energy.store import ImportStoreData
 from custom_components.pge_energy.time_util import PGE_TZ, local_day_bounds, today_local
+from tests.loaded_entries import add_loaded_entry
 
 LOGIN = "custom_components.pge_energy.portal_auth.async_login_or_refresh"
 
@@ -55,7 +55,7 @@ def _make_coordinator(*, concurrency: int = 4) -> PGECoordinator:
         side_effect=lambda coro, name="", eager_start=False: asyncio.create_task(coro)
     )
     hass.config_entries.async_update_entry = MagicMock()
-    hass.data = {DOMAIN: {}}
+    hass.data = {}
     entry = MagicMock()
     entry.entry_id = "entry1"
     entry.options = {"backfill_concurrency": concurrency}
@@ -79,7 +79,7 @@ def _make_coordinator(*, concurrency: int = 4) -> PGECoordinator:
     coord._import_store = ImportStoreData(account_key="keykeykeykeykeyk")
     coord.async_update_listeners = MagicMock()
     coord.async_request_refresh = AsyncMock()
-    hass.data[DOMAIN][entry.entry_id] = coord
+    add_loaded_entry(hass, coord)
     return coord
 
 

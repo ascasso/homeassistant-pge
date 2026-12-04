@@ -25,8 +25,8 @@ _LOGGER = logging.getLogger(__name__)
 
 LEGACY_TARIFF_STORE_KEY = f"{DOMAIN}.tariffs"
 LEGACY_TARIFF_STORE_VERSION = 1
-# Top-level hass.data key (not under hass.data[DOMAIN], which the last unload
-# drops) so a reload does not run the clean-up again in the same start.
+# Top-level hass.data key, which no unload drops, so a reload does not run
+# the clean-up again in the same start.
 TARIFF_CLEANUP_DONE_KEY = f"{DOMAIN}_tariff_store_cleanup"
 
 

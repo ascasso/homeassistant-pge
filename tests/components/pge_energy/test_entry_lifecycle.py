@@ -45,6 +45,7 @@ from custom_components.pge_energy.exceptions import PGEConnectionError
 from custom_components.pge_energy.options import resolve_polling_timedelta
 from custom_components.pge_energy.portal_auth import PortalAuthResult
 from custom_components.pge_energy.store import ImportStoreData
+from tests.loaded_entries import add_loaded_entry
 
 _ENTRY_DATA = {
     CONF_AUTH_MODE: AUTH_MODE_CREDENTIAL,
@@ -108,7 +109,7 @@ async def test_token_updates_do_not_reload():
     async with async_test_home_assistant(load_registries=False) as hass:
         entry = _add_entry(hass)
         reloads = _arm(hass, entry)
-        hass.data[DOMAIN] = {"entry1": object()}
+        entry.runtime_data = object()
 
         for token in ("t1", "t2"):
             hass.config_entries.async_update_entry(
@@ -118,12 +119,12 @@ async def test_token_updates_do_not_reload():
         assert reloads == []
 
         # The listener no longer consults whichever coordinator is registered.
-        hass.data[DOMAIN]["entry1"] = object()
+        entry.runtime_data = object()
         hass.config_entries.async_update_entry(
             entry,
             data={**entry.data, CONF_BEARER_TOKEN: "from-replacement"},
         )
-        hass.data[DOMAIN].pop("entry1")
+        del entry.runtime_data
         hass.config_entries.async_update_entry(
             entry,
             data={**entry.data, CONF_BEARER_TOKEN: "from-nobody"},
@@ -259,7 +260,7 @@ async def test_credentials_reload_once():
 
 def _make_coordinator(entry_id: str = "entry1") -> PGECoordinator:
     hass = MagicMock()
-    hass.data = {DOMAIN: {}}
+    hass.data = {}
     hass.config_entries.async_update_entry = MagicMock()
     entry = MagicMock()
     entry.entry_id = entry_id
@@ -396,7 +397,7 @@ async def test_reload_refresh_post_setup_admits_once(monkeypatch, caplog):
     monkeypatch.setattr("custom_components.pge_energy.async_call_later", _later)
     refreshes: list[str] = []
     hass = MagicMock()
-    hass.data = {DOMAIN: {}}
+    hass.data = {}
 
     def _install(entry_id: str) -> PGECoordinator:
         coord = _make_coordinator(entry_id)
@@ -411,7 +412,7 @@ async def test_reload_refresh_post_setup_admits_once(monkeypatch, caplog):
         coord.async_repair_dirty_if_needed = AsyncMock()
         coord.async_migrate_coarse_provenance_if_needed = AsyncMock()
         coord.async_refresh_lifetime_totals = AsyncMock()
-        hass.data[DOMAIN][entry_id] = coord
+        add_loaded_entry(hass, coord)
         return coord
 
     entry = MagicMock()
@@ -584,7 +585,7 @@ def _real_hass_coordinator(hass, entry) -> PGECoordinator:
     auth.cognito_rate_limit_remaining_seconds = MagicMock(return_value=0.0)
     coord = PGECoordinator(hass, entry, auth, MagicMock())
     coord._import_store = ImportStoreData(account_key="keykeykeykeykeyk")
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coord
+    entry.runtime_data = coord
     return coord
 
 

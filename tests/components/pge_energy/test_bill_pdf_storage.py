@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import Unauthorized
 
 import custom_components.pge_energy as pge_integration
@@ -35,6 +36,7 @@ from custom_components.pge_energy.const import BILL_PDF_SIGNED_URL_TTL, DOMAIN, 
 from custom_components.pge_energy.coordinator import PGECoordinator
 from custom_components.pge_energy.store import ImportStoreData
 from custom_components.pge_energy.websocket import websocket_bill_pdf_sign
+from tests.loaded_entries import add_loaded_entry
 
 ACCOUNT_KEY = "abcdabcdabcdabcd"
 OTHER_KEY = "1234123412341234"
@@ -459,14 +461,20 @@ def test_retained_record_defaults_to_the_summary_file():
     assert retained_bill_pdf_record(coordinator).relpath.endswith(FILENAME)
 
 
-def test_retained_url_needs_a_loaded_pge_entry():
+def _hass_with_entry(state: ConfigEntryState = ConfigEntryState.LOADED) -> MagicMock:
     hass = MagicMock()
-    hass.data = {DOMAIN: {ENTRY_ID: _coordinator(), LOGIN_BUDGET_DATA_KEY: MagicMock()}}
+    hass.data = {LOGIN_BUDGET_DATA_KEY: MagicMock()}
+    add_loaded_entry(hass, _coordinator(), entry_id=ENTRY_ID, state=state)
+    return hass
+
+
+def test_retained_url_needs_a_loaded_pge_entry():
+    hass = _hass_with_entry()
     assert retained_bill_pdf_url(hass, ENTRY_ID, FILENAME) == f"/api/pge_energy/bill_pdf/{ENTRY_ID}/{FILENAME}"
     assert retained_bill_pdf_url(hass, OTHER_ENTRY_ID, FILENAME) is None
     assert retained_bill_pdf_url(hass, LOGIN_BUDGET_DATA_KEY, FILENAME) is None
-    hass.data = {}
-    assert retained_bill_pdf_url(hass, ENTRY_ID, FILENAME) is None
+    for state in (ConfigEntryState.UNLOAD_IN_PROGRESS, ConfigEntryState.NOT_LOADED, ConfigEntryState.SETUP_RETRY):
+        assert retained_bill_pdf_url(_hass_with_entry(state), ENTRY_ID, FILENAME) is None
 
 
 # ------------------------------------------------------------ signing command
@@ -484,8 +492,7 @@ def _sign_msg(**extra) -> dict:
 
 
 def test_sign_command_is_admin_only():
-    hass = MagicMock()
-    hass.data = {DOMAIN: {ENTRY_ID: _coordinator()}}
+    hass = _hass_with_entry()
     connection = _connection(is_admin=False)
 
     with (
@@ -499,8 +506,7 @@ def test_sign_command_is_admin_only():
 
 
 def test_sign_command_signs_the_entry_own_path_for_the_asking_user():
-    hass = MagicMock()
-    hass.data = {DOMAIN: {ENTRY_ID: _coordinator()}}
+    hass = _hass_with_entry()
     connection = _connection(is_admin=True)
 
     with patch(
@@ -525,8 +531,7 @@ def test_sign_command_signs_the_entry_own_path_for_the_asking_user():
     ],
 )
 def test_sign_command_refuses_unknown_entries_and_files(msg: dict):
-    hass = MagicMock()
-    hass.data = {DOMAIN: {ENTRY_ID: _coordinator()}}
+    hass = _hass_with_entry()
     connection = _connection(is_admin=True)
 
     with patch("custom_components.pge_energy.websocket.async_sign_path") as sign:
@@ -538,8 +543,7 @@ def test_sign_command_refuses_unknown_entries_and_files(msg: dict):
 
 
 def test_sign_command_never_signs_as_the_content_user():
-    hass = MagicMock()
-    hass.data = {DOMAIN: {ENTRY_ID: _coordinator()}}
+    hass = _hass_with_entry()
     connection = _connection(is_admin=True, refresh_token_id=None)
 
     with patch("custom_components.pge_energy.websocket.async_sign_path") as sign:

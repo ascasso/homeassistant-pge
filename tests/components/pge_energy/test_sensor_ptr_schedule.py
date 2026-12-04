@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from custom_components.pge_energy.const import CONF_INCLUDE_BILLING, DOMAIN
+from custom_components.pge_energy.const import CONF_INCLUDE_BILLING
 from custom_components.pge_energy.sensor import (
     PGENextPtrEventDateSensor,
     PGEPtrEventEndSensor,
@@ -27,7 +27,7 @@ def _hass(entry: MagicMock) -> MagicMock:
     hass = MagicMock()
     coordinator = MagicMock()
     coordinator.account_key = "abc"
-    hass.data = {DOMAIN: {entry.entry_id: coordinator}}
+    entry.runtime_data = coordinator
     return hass
 
 

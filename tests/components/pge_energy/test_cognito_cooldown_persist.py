@@ -15,6 +15,7 @@ from custom_components.pge_energy.const import DOMAIN, LOGIN_BUDGET_DATA_KEY
 from custom_components.pge_energy.coordinator import PGECoordinator
 from custom_components.pge_energy.exceptions import PGERateLimitError
 from custom_components.pge_energy.store import ImportStoreData
+from tests.loaded_entries import add_loaded_entry
 
 LOGIN = "custom_components.pge_energy.portal_auth.async_login_or_refresh"
 SAVE = "custom_components.pge_energy.coordinator.async_save_import_state"
@@ -23,7 +24,7 @@ SAVE = "custom_components.pge_energy.coordinator.async_save_import_state"
 def _hass() -> MagicMock:
     hass = MagicMock()
     hass.is_stopping = False
-    hass.data = {DOMAIN: {}}
+    hass.data = {}
     hass.async_create_background_task = MagicMock(
         side_effect=lambda coro, name="", eager_start=False: asyncio.create_task(coro)
     )
@@ -55,7 +56,7 @@ def _coordinator(hass, auth: PGEAuthManager) -> PGECoordinator:
     entry.data = {"account_id": "acct", "account_key": "keykeykeykeykeyk"}
     coord = PGECoordinator(hass, entry, auth, MagicMock())
     coord._import_store = ImportStoreData(account_key="keykeykeykeykeyk")
-    hass.data[DOMAIN][entry.entry_id] = coord
+    add_loaded_entry(hass, coord)
     return coord
 
 

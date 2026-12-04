@@ -9,7 +9,7 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.components import persistent_notification
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
@@ -61,7 +61,13 @@ from .const import (
     SYNC_PHASE_HOURLY,
     SYNC_STATUS_BACKFILLING,
 )
-from .coordinator import PGECoordinator, clear_refresh_admission
+from .coordinator import (
+    PGEConfigEntry,
+    PGECoordinator,
+    clear_refresh_admission,
+    loaded_coordinator,
+    loaded_coordinators,
+)
 from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
 from .device_lookup import async_device_for_entry
 from .exceptions import PGEAuthenticationError, PGERateLimitError
@@ -91,8 +97,6 @@ from .time_util import iter_local_days, parse_pacific_bound, today_local
 from .websocket import async_setup_websocket
 
 _LOGGER = logging.getLogger(__name__)
-
-type PGEConfigEntry = ConfigEntry[PGECoordinator]
 
 # Generation of the update listener that is allowed to reload this entry.
 # A queued listener from a previous setup sees a mismatched generation and returns.
@@ -302,7 +306,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
     # them. Local file work only; it soft-fails and never blocks setup on PGE.
     await async_migrate_legacy_bill_pdfs(hass, coordinator.account_key)
 
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    entry.runtime_data = coordinator
 
     setup_statistics_sensors(hass, coordinator.account_key)
 
@@ -454,10 +458,9 @@ def _start_backfill_task(
 
 
 def _coordinator_for_entry(hass: HomeAssistant, entry_id: str) -> PGECoordinator | None:
-    # Only an account coordinator counts as a match: an entry_id from a service
-    # call is user input, and a key that is not an entry must not pass.
-    coordinator = hass.data.get(DOMAIN, {}).get(entry_id)
-    return coordinator if isinstance(coordinator, PGECoordinator) else None
+    # An entry_id from a service call is user input: only a loaded PGE entry
+    # matches, so an unloading entry never hands out its retired coordinator.
+    return loaded_coordinator(hass, entry_id)
 
 
 def async_device_progress_path(hass: HomeAssistant, entry_id: str, account_key: str) -> str | None:
@@ -540,9 +543,8 @@ def _async_setup_services(hass: HomeAssistant) -> None:
             elif err == "unknown_entry":
                 _LOGGER.error("Unknown entry_id for refresh: %s", entry_id)
             return
-        for eid, coordinator in list(hass.data.get(DOMAIN, {}).items()):
-            # Only account coordinators (the dict is keyed by entry_id).
-            if not isinstance(coordinator, PGECoordinator) or coordinator.sync_job_in_progress:
+        for eid, coordinator in loaded_coordinators(hass).items():
+            if coordinator.sync_job_in_progress:
                 continue
             await async_start_manual_refresh(hass, eid)
 
@@ -949,7 +951,8 @@ async def _async_retry_failed_ranges(
 
 async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
     _cancel_post_setup_resume(entry.entry_id)
-    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    runtime_data = getattr(entry, "runtime_data", None)
+    coordinator = runtime_data if isinstance(runtime_data, PGECoordinator) else None
     if coordinator is not None:
         # Retire before the first await so a still-running post-setup cannot
         # persist a token onto the entry this unload is replacing.
@@ -974,12 +977,18 @@ async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool
             )
         discard_store_cache(entry.entry_id)
         forget_resolver(entry.entry_id)
-        hass.data[DOMAIN].pop(entry.entry_id, None)
-        remaining = [key for key, value in hass.data.get(DOMAIN, {}).items() if isinstance(value, PGECoordinator)]
+        # Home Assistant drops entry.runtime_data after this returns. An entry
+        # still being set up counts as remaining: it may already have
+        # registered the services and panel it shares with this one.
+        remaining = [
+            other
+            for other in hass.config_entries.async_entries(DOMAIN)
+            if other.entry_id != entry.entry_id
+            and other.state in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_IN_PROGRESS)
+        ]
         if not remaining:
             # The login budget and Cognito cooldown live under their own key
             # (LOGIN_BUDGET_DATA_KEY) and are kept, so a reload cannot reset them.
-            hass.data.pop(DOMAIN, None)
             async_teardown_panel(hass)
             if hass.services.has_service(DOMAIN, "refresh"):
                 hass.services.async_remove(DOMAIN, "refresh")

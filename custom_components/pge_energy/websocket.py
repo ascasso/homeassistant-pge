@@ -121,7 +121,7 @@ from .const import (
     STATISTIC_ID_SUFFIX_YTD_PROGRAM_SAVINGS,
     WS_SETUP_KEY,
 )
-from .coordinator import PGECoordinator
+from .coordinator import PGECoordinator, loaded_coordinators
 from .device_lookup import async_device_for_entry
 from .options import get_entry_option
 from .tod_pricing import tod_overrides_from_entry
@@ -402,11 +402,8 @@ def websocket_accounts(
     msg: dict[str, Any],
 ) -> None:
     """Return credential-free account metadata for every loaded entry."""
-    domain_data = hass.data.get(DOMAIN, {})
     accounts = [
-        _account_payload(hass, entry_id, coordinator)
-        for entry_id, coordinator in domain_data.items()
-        if isinstance(coordinator, PGECoordinator)
+        _account_payload(hass, entry_id, coordinator) for entry_id, coordinator in loaded_coordinators(hass).items()
     ]
     connection.send_result(msg["id"], {"accounts": accounts})
 
@@ -420,22 +417,17 @@ def websocket_sync_subscribe(
     msg: dict[str, Any],
 ) -> None:
     """Push sync progress for all entries; tears down on connection close."""
-    domain_data = hass.data.get(DOMAIN, {})
     unsubs: list[Any] = []
 
     def _push_all() -> None:
         payload = {
             "entries": [
-                _sync_payload(entry_id, coordinator)
-                for entry_id, coordinator in hass.data.get(DOMAIN, {}).items()
-                if isinstance(coordinator, PGECoordinator)
+                _sync_payload(entry_id, coordinator) for entry_id, coordinator in loaded_coordinators(hass).items()
             ]
         }
         connection.send_message(websocket_api.event_message(msg["id"], payload))
 
-    for entry_id, coordinator in domain_data.items():
-        if not isinstance(coordinator, PGECoordinator):
-            continue
+    for entry_id, coordinator in loaded_coordinators(hass).items():
         # Capture entry_id for the closure even though we push all entries.
         _ = entry_id
         unsubs.append(coordinator.async_add_listener(_push_all))

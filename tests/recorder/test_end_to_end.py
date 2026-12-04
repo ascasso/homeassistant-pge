@@ -146,7 +146,7 @@ class EndToEnd:
 
     @property
     def coordinator(self) -> PGECoordinator:
-        return self.hass.data[DOMAIN][self.entry.entry_id]
+        return self.entry.runtime_data
 
     def entity_id(self, platform: str, suffix: str) -> str:
         entity_id = er.async_get(self.hass).async_get_entity_id(platform, DOMAIN, f"{ACCOUNT_KEY}_{suffix}")
