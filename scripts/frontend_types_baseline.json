@@ -1,23 +1,4 @@
 {
   "description": "Known findings of scripts/check_frontend_types.mjs (fork issue 49). Keyed by file, code and name, never by line. Delete an entry when its finding is fixed; the check fails if an entry no longer occurs, or if a finding is not listed. `count` defaults to 1.",
-  "findings": [
-    {
-      "file": "pge-panel.js",
-      "code": "TS6133",
-      "name": "FACTORY_RENDERERS",
-      "note": "Not in issue 53: imported from chart-gallery.js and never used. Delete the import."
-    },
-    {
-      "file": "pge-panel.js",
-      "code": "TS6133",
-      "name": "aggregateEstimatedCostSeries",
-      "note": "Not in issue 53: imported from data.js and never used. Delete the import."
-    },
-    {
-      "file": "pge-panel.js",
-      "code": "TS6133",
-      "name": "formatSignedKwh",
-      "note": "Not in issue 53: imported from data.js and never used. Delete the import."
-    }
-  ]
+  "findings": []
 }
