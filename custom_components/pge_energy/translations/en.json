@@ -143,6 +143,7 @@
       }
     },
     "error": {
+      "cannot_connect": "Failed to connect to PGE API",
       "invalid_auth": "Invalid authentication credentials",
       "mfa_unsupported": "This PGE account requires MFA, which is not supported",
       "captcha_unsupported": "PGE login requires CAPTCHA/device challenge, which is not supported",

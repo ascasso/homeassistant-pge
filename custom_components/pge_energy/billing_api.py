@@ -496,7 +496,8 @@ class PGEBillingApiClient:
             try:
                 origin = await hosts.acquire(self._session, exclude=exclude)
             except PGEConnectionError as exc:
-                last_error = exc
+                # No host left. A failure a host gave says more than the empty sweep.
+                last_error = last_error or exc
                 if _attempt + 1 >= MAX_AUTH_ATTEMPTS:
                     break
                 await asyncio.sleep(min(2**_attempt, 8))
