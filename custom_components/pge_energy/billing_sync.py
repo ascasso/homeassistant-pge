@@ -46,7 +46,6 @@ from .exceptions import (
 )
 from .options import get_entry_option
 from .statistics import async_wait_recorder_queue
-from .store import async_save_import_state
 
 if TYPE_CHECKING:
     from .coordinator import PGECoordinator
@@ -181,7 +180,7 @@ async def async_run_billing_sync(
         store.billing_last_error = None
         # Persist account/programs/tracker so cold-boot soft-fail keeps sensors warm.
         _persist_warm_snapshots(coordinator, store)
-        await async_save_import_state(hass, entry.entry_id, store)
+        await coordinator.async_save_store()
     except Exception as exc:  # noqa: BLE001 - billing is soft-fail by design
         message = str(exc)
         _LOGGER.warning("Billing sync soft-failed for %s: %s", account_key[:8], message)
@@ -194,7 +193,7 @@ async def async_run_billing_sync(
         # poll cannot drop account/programs/tracker sensors back to unknown.
         _persist_warm_snapshots(coordinator, store)
         try:
-            await async_save_import_state(hass, entry.entry_id, store)
+            await coordinator.async_save_store()
         except Exception:  # pragma: no cover - store failure is non-fatal
             _LOGGER.debug("Failed to persist billing_last_error", exc_info=True)
 
@@ -376,7 +375,6 @@ async def _async_page_ledger(
     refresh changes nothing.
     """
     store = coordinator.import_store
-    entry = coordinator.entry
     account_key = coordinator.account_key
     account_id = coordinator.account_id
 
@@ -417,7 +415,7 @@ async def _async_page_ledger(
                     empty_runs,
                     _EMPTY_PAGE_RUN_LIMIT,
                 )
-                await async_save_import_state(hass, entry.entry_id, store)
+                await coordinator.async_save_store()
                 return
             _LOGGER.warning(
                 "Billing history stayed empty at offset %s of %s over %s syncs; treating it as the end",
@@ -457,7 +455,12 @@ async def _async_page_ledger(
         if to_import:
             await async_import_ledger_events(hass, account_key, account_id, to_import)
             # The importer queues writes; the next page reads the running totals.
-            await async_wait_recorder_queue(hass)
+            if not await async_wait_recorder_queue(hass):
+                # Not committed in time: stop before the checkpoint, so the next
+                # sync fetches these rows again from the saved offset instead of
+                # building totals that may miss them (fork issue 106).
+                _LOGGER.debug("Billing history stopped at offset %s: the recorder has not committed the import", offset)
+                return
             for event in to_import:
                 index_bill_from_ledger_event(store, event)
 
@@ -471,7 +474,7 @@ async def _async_page_ledger(
                 store.billing_history_empty_runs = 0
             store.billing_history_offset = min(offset, total)
             store.billing_history_complete = reached_end
-            await async_save_import_state(hass, entry.entry_id, store)
+            await coordinator.async_save_store()
 
         if reached_end or already_complete:
             break

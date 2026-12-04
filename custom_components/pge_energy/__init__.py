@@ -9,7 +9,7 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.components import persistent_notification
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
@@ -22,7 +22,7 @@ from homeassistant.helpers.service import async_register_admin_service
 from .api import PGEApiClient
 from .api_host import apply_configured_host, forget_resolver
 from .auth import PGEAuthManager
-from .backfill import async_backfill_range, async_fetch_hourly_day
+from .backfill import BACKFILL_STOP_ERRORS, async_backfill_range, async_fetch_hourly_day
 from .bill_pdf import async_migrate_legacy_bill_pdfs
 from .bill_pdf_cleanup import async_remove_bill_pdf_parse_artifacts
 from .bill_pdf_view import async_setup_bill_pdf_view
@@ -61,10 +61,16 @@ from .const import (
     SYNC_PHASE_HOURLY,
     SYNC_STATUS_BACKFILLING,
 )
-from .coordinator import PGECoordinator, clear_refresh_admission
+from .coordinator import (
+    PGEConfigEntry,
+    PGECoordinator,
+    clear_refresh_admission,
+    loaded_coordinator,
+    loaded_coordinators,
+)
 from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
 from .device_lookup import async_device_for_entry
-from .exceptions import PGEAuthenticationError, PGERateLimitError
+from .import_transaction import ImportOutcome, async_import_locked
 from .options import (
     get_entry_option,
     history_incomplete,
@@ -80,19 +86,12 @@ from .statistics import (
     async_migrate_signed_usage_split,
     setup_statistics_sensors,
 )
-from .store import (
-    async_flush_import_state,
-    async_save_import_state,
-    clear_retired_import_object,
-    discard_store_cache,
-)
-from .tariff_updater import TariffUpdaterCoordinator
+from .store import async_flush_import_state, discard_store_cache
+from .tariff_cleanup import async_remove_legacy_tariff_store
 from .time_util import iter_local_days, parse_pacific_bound, today_local
-from .websocket import async_setup_websocket
+from .websocket import async_announce_entry_setup, async_announce_entry_unloaded, async_setup_websocket
 
 _LOGGER = logging.getLogger(__name__)
-
-type PGEConfigEntry = ConfigEntry[PGECoordinator]
 
 # Generation of the update listener that is allowed to reload this entry.
 # A queued listener from a previous setup sees a mismatched generation and returns.
@@ -302,7 +301,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
     # them. Local file work only; it soft-fails and never blocks setup on PGE.
     await async_migrate_legacy_bill_pdfs(hass, coordinator.account_key)
 
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    entry.runtime_data = coordinator
 
     setup_statistics_sensors(hass, coordinator.account_key)
 
@@ -323,13 +322,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
     async_setup_bill_pdf_view(hass)
     await async_setup_panel(hass)
 
-    # Domain-global tariff updater (shared by all PGE entries).
-    tariff_key = f"{DOMAIN}_tariff_updater"
-    tariff_coord = hass.data.get(DOMAIN, {}).get(tariff_key)
-    if tariff_coord is None:
-        tariff_coord = TariffUpdaterCoordinator(hass)
-        hass.data[DOMAIN][tariff_key] = tariff_coord
-    await tariff_coord.async_start(entry)
+    # Rates ship with releases (fork issue 50): drop the old tariff updater's
+    # Store file once per start. Local file work only; never raises.
+    await async_remove_legacy_tariff_store(hass)
 
     # Never await PGE network / recorder drains inside async_setup_entry —
     # that deadlocks HA bootstrap (entry waits on I/O; bootstrap waits on entry).
@@ -340,6 +335,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
         name=f"{DOMAIN}_post_setup_{entry.entry_id[:8]}",
     )
     coordinator.bind_post_setup_task(task)
+
+    # An open panel moves its sync subscription to this coordinator.
+    async_announce_entry_setup(hass, entry.entry_id, coordinator)
 
     return True
 
@@ -458,10 +456,9 @@ def _start_backfill_task(
 
 
 def _coordinator_for_entry(hass: HomeAssistant, entry_id: str) -> PGECoordinator | None:
-    # The domain dict also holds the tariff updater, so only an account
-    # coordinator counts as a match.
-    coordinator = hass.data.get(DOMAIN, {}).get(entry_id)
-    return coordinator if isinstance(coordinator, PGECoordinator) else None
+    # An entry_id from a service call is user input: only a loaded PGE entry
+    # matches, so an unloading entry never hands out its retired coordinator.
+    return loaded_coordinator(hass, entry_id)
 
 
 def async_device_progress_path(hass: HomeAssistant, entry_id: str, account_key: str) -> str | None:
@@ -544,9 +541,8 @@ def _async_setup_services(hass: HomeAssistant) -> None:
             elif err == "unknown_entry":
                 _LOGGER.error("Unknown entry_id for refresh: %s", entry_id)
             return
-        for eid, coordinator in list(hass.data.get(DOMAIN, {}).items()):
-            # Skip the tariff updater, which shares this dict.
-            if not isinstance(coordinator, PGECoordinator) or coordinator.sync_job_in_progress:
+        for eid, coordinator in loaded_coordinators(hass).items():
+            if coordinator.sync_job_in_progress:
                 continue
             await async_start_manual_refresh(hass, eid)
 
@@ -714,8 +710,6 @@ async def _async_resume_backfill(
 async def _async_persist_on_teardown(
     hass: HomeAssistant,
     coordinator: PGECoordinator,
-    entry_id: str,
-    store,
     *,
     generation: int,
 ) -> None:
@@ -727,7 +721,7 @@ async def _async_persist_on_teardown(
     if hass.is_stopping or not coordinator.owns_backfill_generation(generation):
         return
     with contextlib.suppress(Exception):
-        await async_save_import_state(hass, entry_id, store, critical=False)
+        await coordinator.async_save_store(critical=False)
     with contextlib.suppress(Exception):
         await coordinator.async_persist_sync_progress()
 
@@ -787,7 +781,7 @@ async def _async_run_backfill(
             coordinator.set_backfill_state(True, start, end, generation=generation)
             store.target_start = start.isoformat()
             store.target_end = end.isoformat()
-            await async_save_import_state(hass, entry_id, store)
+            await coordinator.async_save_store()
 
             await async_backfill_range(hass, entry_id, coordinator, start, end)
             # Finish the billing ledger + programs alongside history backfill.
@@ -799,7 +793,7 @@ async def _async_run_backfill(
             if clear_targets and coordinator.owns_backfill_generation(generation):
                 store.target_start = None
                 store.target_end = None
-            await _async_persist_on_teardown(hass, coordinator, entry_id, store, generation=generation)
+            await _async_persist_on_teardown(hass, coordinator, generation=generation)
             raise
         except Exception as exc:
             _LOGGER.error("Backfill job failed for %s: %s", entry_id[:8], exc)
@@ -807,7 +801,7 @@ async def _async_run_backfill(
             if coordinator.owns_backfill_generation(generation):
                 store.target_start = None
                 store.target_end = None
-            await _async_persist_on_teardown(hass, coordinator, entry_id, store, generation=generation)
+            await _async_persist_on_teardown(hass, coordinator, generation=generation)
         finally:
             coordinator.set_backfill_state(False, generation=generation)
             coordinator.set_backfill_task(None, generation=generation)
@@ -816,19 +810,6 @@ async def _async_run_backfill(
                 await coordinator.async_request_refresh()
     finally:
         coordinator.reset_backfill_run_generation(token)
-
-
-async def _async_retry_checkpoint_save(hass: HomeAssistant, coordinator: PGECoordinator) -> bool:
-    """Durable checkpoint save for retry loops; False when it cannot land.
-
-    Callers must not mutate recorder data after False: without the durable
-    ``dirty_from`` marker a crash during import loses boot repair.
-    """
-    try:
-        result = await async_save_import_state(hass, coordinator.entry.entry_id, coordinator.import_store)
-    except TimeoutError:
-        return False
-    return result is not False
 
 
 async def _async_retry_failed_ranges(
@@ -847,9 +828,10 @@ async def _async_retry_failed_ranges(
         try:
             try:
                 _, intervals = await async_fetch_hourly_day(coordinator, day)
-            except (PGEAuthenticationError, PGERateLimitError) as exc:
-                # Every later day would hit the same rejection and ask for
-                # another login. Stop; the days stay failed for the next retry.
+            except BACKFILL_STOP_ERRORS as exc:
+                # Every later day would hit the same rejection (or the same
+                # failed login) and ask for another login. Stop; the days stay
+                # failed for the next retry.
                 _LOGGER.warning("Retry of failed days stopped at %s: %s", iso, exc)
                 return
             clipped = clip_hourly_to_local_day(day, intervals or [])
@@ -857,103 +839,36 @@ async def _async_retry_failed_ranges(
             if is_invalid_closed_day(ok_complete, reason):
                 _LOGGER.warning("Retry day %s still invalid (%s)", iso, reason)
                 continue
-            import_failed: Exception | None = None
-            marker_blocked = False
-            record_pending = False
-            if clipped:
-                async with coordinator.import_lock:
-                    # Rebind to the CURRENT store: a concurrent checkpoint
-                    # reset may have replaced it while the network fetch ran.
-                    # Mutating/persisting the captured (obsolete) object would
-                    # import without a durable marker on the live store.
-                    store = coordinator.import_store
-                    # A prior importer's hard failure left its recovery marker
-                    # unrepaired. Replacing dirty_from here would destroy that
-                    # earliest repair boundary — stop retrying until repair
-                    # clears it (best-effort below, boot/correction otherwise).
-                    if store.dirty_from is not None:
-                        marker_blocked = True
-                    elif (
-                        not store.coarse_provenance_migration_done
-                        and not await coordinator.async_coarse_record_ready_locked()
-                    ):
-                        # Without the record of parked DAILY/MONTHLY totals
-                        # (its migration read failed), partial hours would be
-                        # added on top of a stored total. Stop; the days stay
-                        # failed and the next retry or poll retries the migration.
-                        record_pending = True
-                    else:
-                        # Crash-recovery transaction under import_lock: set the
-                        # marker, land it durably, import, then clear it. A
-                        # scheduled correction poll or backfill batch shares this
-                        # lock and dirty_from, so holding it end-to-end stops the
-                        # other importer from overwriting/clearing this day's
-                        # marker between save and clear (boot repair would lose
-                        # its boundary). The API fetch above stays lock-free.
-                        store.dirty_from = min(iv.start for iv in clipped).isoformat()
-                        # Gate on the durable marker: importing without it removes the
-                        # boot-repair guarantee on exactly the slow-storage path this
-                        # service exists for. The day stays failed for a later retry.
-                        if not await _async_retry_checkpoint_save(hass, coordinator):
-                            _LOGGER.warning("Retry %s skipped: checkpoint save timed out", iso)
-                            # Marker never reached disk — drop the in-memory value so a
-                            # later day/completion save cannot persist a phantom dirty_from.
-                            store.dirty_from = None
-                            continue
-                        try:
-                            # Retries import HOURLY rows only (no coarse total to
-                            # write ahead); the import reads and settles the
-                            # Store record of parked DAILY/MONTHLY totals.
-                            import_result = await async_import_with_baseline(
-                                hass,
-                                coordinator.account_key,
-                                clipped,
-                                include_cost=include_cost,
-                                account_id=coordinator.account_id,
-                                coarse_record=store,
-                            )
-                        except Exception as exc:
-                            # Marker stays retained (memory + disk): a partial
-                            # recorder write may exist. Stop the loop so the next
-                            # day's transaction cannot replace this earliest
-                            # boundary; best-effort repair runs after release.
-                            import_failed = exc
-                            _LOGGER.warning("Retry import failed for %s: %s — keeping recovery marker", iso, exc)
-                        else:
-                            store.dirty_from = None
-                            if iso in import_result.cost_failed_days:
-                                ok_complete = False
-                                if iso not in store.failed_local_dates:
-                                    store.failed_local_dates.append(iso)
-                            # Land the cleared marker before releasing the lock so the
-                            # next importer starts from an on-disk clean boundary.
-                            await _async_retry_checkpoint_save(hass, coordinator)
-                if record_pending:
-                    _LOGGER.warning(
-                        "Retry of failed days deferred at %s: coarse-total record not built yet "
-                        "(recorder read failed); will retry",
-                        iso,
-                    )
-                    return
-                if marker_blocked or import_failed is not None:
-                    # Repair outside the lock (repair takes import_lock itself).
-                    # On failure the marker persists and gates every importer
-                    # until boot or a correction poll heals it.
-                    await coordinator.async_repair_dirty_if_needed()
-                    return
-            if ok_complete:
-                if iso in store.failed_local_dates:
-                    store.failed_local_dates.remove(iso)
-                if iso not in store.completed_local_dates:
-                    store.completed_local_dates.append(iso)
-            await _async_retry_checkpoint_save(hass, coordinator)
+            if not clipped:
+                continue
+            attempt = await async_import_locked(
+                hass,
+                coordinator.entry.entry_id,
+                coordinator,
+                clipped,
+                include_cost=include_cost,
+                import_statistics=async_import_with_baseline,
+                complete_days=[iso] if ok_complete else (),
+            )
+            if attempt.outcome is ImportOutcome.OK:
+                continue
+            # Every other outcome stops: the day stays failed for a later retry.
+            if attempt.outcome is ImportOutcome.RECOVERY_PENDING:
+                # Another importer's marker: repair it (outside the lock).
+                await coordinator.async_repair_dirty_if_needed()
+            elif attempt.outcome is ImportOutcome.FATAL:
+                _LOGGER.warning("Retry import failed for %s: %s; the day stays failed", iso, attempt.error)
+            else:
+                _LOGGER.warning("Retry of failed days deferred at %s (%s); will retry", iso, attempt.outcome)
+            return
         except Exception as exc:
             _LOGGER.warning("Retry failed for %s: %s", iso, exc)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
     _cancel_post_setup_resume(entry.entry_id)
-    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    runtime_data = getattr(entry, "runtime_data", None)
+    coordinator = runtime_data if isinstance(runtime_data, PGECoordinator) else None
     if coordinator is not None:
         # Retire before the first await so a still-running post-setup cannot
         # persist a token onto the entry this unload is replacing.
@@ -967,11 +882,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool
     if coordinator is not None and not unload_ok:
         coordinator.unretire()
     if unload_ok:
-        # Stop domain-global tariff updater after platforms unload successfully.
-        tariff_key = f"{DOMAIN}_tariff_updater"
-        tariff_coord = hass.data.get(DOMAIN, {}).get(tariff_key)
-        if tariff_coord is not None:
-            await tariff_coord.async_stop(entry)
         with contextlib.suppress(Exception):
             # Land any coalesced write before the store cache is dropped. The
             # coordinator is already retired, so name its store object as the
@@ -983,24 +893,25 @@ async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool
             )
         discard_store_cache(entry.entry_id)
         forget_resolver(entry.entry_id)
-        hass.data[DOMAIN].pop(entry.entry_id, None)
-        remaining = [key for key, value in hass.data.get(DOMAIN, {}).items() if isinstance(value, PGECoordinator)]
+        async_announce_entry_unloaded(hass, entry.entry_id)
+        # Home Assistant drops entry.runtime_data after this returns. An entry
+        # still being set up counts as remaining: it may already have
+        # registered the services and panel it shares with this one.
+        remaining = [
+            other
+            for other in hass.config_entries.async_entries(DOMAIN)
+            if other.entry_id != entry.entry_id
+            and other.state in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_IN_PROGRESS)
+        ]
         if not remaining:
-            # Clean up domain-global tariff updater when last entry unloads.
-            tariff_coord = hass.data.get(DOMAIN, {}).get(tariff_key)
-            if tariff_coord is not None:
-                hass.data[DOMAIN].pop(tariff_key, None)
             # The login budget and Cognito cooldown live under their own key
             # (LOGIN_BUDGET_DATA_KEY) and are kept, so a reload cannot reset them.
-            hass.data.pop(DOMAIN, None)
             async_teardown_panel(hass)
             if hass.services.has_service(DOMAIN, "refresh"):
                 hass.services.async_remove(DOMAIN, "refresh")
                 hass.services.async_remove(DOMAIN, "backfill")
                 hass.services.async_remove(DOMAIN, "retry_failed_ranges")
                 hass.services.async_remove(DOMAIN, "reset_import_checkpoint")
-            if hass.services.has_service(DOMAIN, "refresh_tariffs"):
-                hass.services.async_remove(DOMAIN, "refresh_tariffs")
             for service in (
                 "set_ptr_event",
                 "clear_ptr_event",
@@ -1016,7 +927,6 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Purge this entry's external statistics so delete/re-add does not orphan history."""
     _cancel_post_setup_resume(entry.entry_id)
     clear_refresh_admission(entry.entry_id)
-    clear_retired_import_object(entry.entry_id)
     _UPDATE_LISTENER_GENERATION.pop(entry.entry_id, None)
     account_key = entry.data.get(CONF_ACCOUNT_KEY)
     if not account_key:
@@ -1068,13 +978,13 @@ async def _async_post_setup_body(
     await coordinator.async_repair_dirty_if_needed()
     await async_cleanup_orphaned_billing_entity_mirrors(
         hass,
-        entry_id=entry.entry_id,
+        save_store=coordinator.async_save_store,
         account_key=coordinator.account_key,
         store=coordinator.import_store,
     )
     await async_clear_bill_avg_temp_entity_statistics(
         hass,
-        entry_id=entry.entry_id,
+        save_store=coordinator.async_save_store,
         account_key=coordinator.account_key,
         store=coordinator.import_store,
     )
@@ -1082,7 +992,7 @@ async def _async_post_setup_body(
     # existed whether or not PDFs were downloaded (fork issue 51).
     await async_remove_bill_pdf_parse_artifacts(
         hass,
-        entry_id=entry.entry_id,
+        save_store=coordinator.async_save_store,
         account_key=coordinator.account_key,
         store=coordinator.import_store,
     )
@@ -1091,7 +1001,7 @@ async def _async_post_setup_body(
         coordinator.account_key,
         coordinator.import_store,
         account_id=coordinator.account_id,
-        entry_id=entry.entry_id,
+        save_store=coordinator.async_save_store,
     )
     await coordinator.async_refresh_lifetime_totals()
     if (

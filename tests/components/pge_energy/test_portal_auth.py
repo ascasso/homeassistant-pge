@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiohttp
 import pytest
 
+from custom_components.pge_energy.api_host import ApiHostResolver
+from custom_components.pge_energy.const import PGE_API_HOSTS
 from custom_components.pge_energy.exceptions import (
     PGEAuthenticationError,
     PGECaptchaUnsupportedError,
@@ -622,12 +624,18 @@ _NOT_A_REJECT = {
         (400, {"__type": "NotAuthorizedException", "message": "Unable to login because of security reasons."}),
         PGEAuthenticationError,
     ),
-    "server-error": ((500, {"__type": "InternalErrorException", "message": "boom"}), PGEAuthenticationError),
+    # A Cognito outage is a connection failure, not a refusal (fork issue 102).
+    "server-error": ((500, {"__type": "InternalErrorException", "message": "boom"}), PGEConnectionError),
+    "internal-error-400": ((400, {"__type": "InternalErrorException", "message": "boom"}), PGEConnectionError),
+    "json-503": ((503, {"message": "Service Unavailable"}), PGEConnectionError),
 }
 
 
 # The subset that must propagate without a second Cognito call.
-_NO_FALLBACK = {k: _NOT_A_REJECT[k] for k in ("mfa", "captcha", "throttle", "attempts-exceeded")}
+_NO_FALLBACK = {
+    k: _NOT_A_REJECT[k]
+    for k in ("mfa", "captcha", "throttle", "attempts-exceeded", "server-error", "internal-error-400", "json-503")
+}
 
 # Cognito refusals of the password step that are not a definite reject, with the
 # integration-written cause each must carry. The refresh credential may still work.
@@ -635,7 +643,6 @@ _REFUSALS = {
     "locked": (_NOT_A_REJECT["locked"][0], "PGE account appears locked"),
     "disabled": (_NOT_A_REJECT["disabled"][0], "PGE account appears disabled"),
     "risk-block": (_NOT_A_REJECT["risk-block"][0], "PGE login not authorized"),
-    "server-error": (_NOT_A_REJECT["server-error"][0], "PGE Cognito login failed (HTTP 500)"),
     "unclassified": ((400, {"oddField": "srv-text-sentinel"}), "PGE Cognito login failed (HTTP 400)"),
 }
 _INVALID_REFRESH = (400, {"__type": "NotAuthorizedException", "message": "Invalid Refresh Token"})
@@ -805,25 +812,32 @@ class TestDefinitePasswordReject:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "after_cognito",
+        ("after_cognito", "error"),
         [
-            [(500, {"error": "server_error"})],
-            [_APIGEE_OK, (500, {"errors": [{"message": "boom"}]})],
-            None,
+            ([(401, {})], PGEAuthenticationError),
+            ([_APIGEE_OK, (401, {})], PGEAuthenticationError),
+            # A server error is PGE failing, not the credential (fork issue 102).
+            ([_APIGEE_OK, (500, {"errors": [{"message": "boom"}]})], PGEConnectionError),
+            (None, PGEAuthenticationError),
         ],
-        ids=["token-exchange", "account-discovery", "missing-id-token"],
+        ids=["token-exchange", "account-discovery", "account-discovery-server-error", "missing-id-token"],
     )
-    async def test_failure_after_accepted_password_does_not_fall_back(self, after_cognito):
+    async def test_failure_after_accepted_password_does_not_fall_back(self, after_cognito, error):
         cognito_ok = (200, {"AuthenticationResult": {**_COGNITO_OK[1]["AuthenticationResult"], "RefreshToken": "new"}})
         if after_cognito is None:
             cognito_ok = (200, {"AuthenticationResult": {"RefreshToken": "new"}})
             after_cognito = []
         session = _mock_session_post([cognito_ok, *after_cognito])
-        with patch(_CLIENT_SESSION, return_value=session), pytest.raises(PGEAuthenticationError) as caught:
+        # One verified host: a discovery 5xx moves the login to the next host
+        # (fork issue 113), and with no other host it ends there.
+        resolver = ApiHostResolver(origins=(PGE_API_HOSTS[0],))
+        resolver.mark_verified_for_tests(PGE_API_HOSTS[0])
+        with patch(_CLIENT_SESSION, return_value=session), pytest.raises(error) as caught:
             await async_login_or_refresh(
                 email="user@example.com",
                 password="secret",
                 refresh_credential="must-not-be-used",
+                host_resolver=resolver,
             )
         assert not isinstance(caught.value, PGEPasswordRejectedError)
         assert _auth_flows(session) == ["USER_PASSWORD_AUTH"]

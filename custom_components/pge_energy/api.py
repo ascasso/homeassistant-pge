@@ -23,6 +23,9 @@ from .api_host import (
     get_resolver,
     graphql_url,
     host_detail,
+    is_redirect,
+    log_redirect,
+    redirect_failure,
 )
 from .auth import PGEAuthManager
 from .const import PGE_WIDGET_ORIGIN, PGE_WIDGET_REFERER
@@ -505,6 +508,8 @@ class PGEApiClient:
                 timeout=_INTROSPECTION_TIMEOUT,
                 allow_redirects=False,
             ) as resp:
+                if is_redirect(resp.status):
+                    log_redirect(resp, graphql_url(self._hosts.endpoint_origin()))
                 if resp.status != 200:
                     _LOGGER.info(
                         "%s source=%s introspection=failed status=%s",
@@ -625,7 +630,8 @@ class PGEApiClient:
             try:
                 origin = await self._hosts.acquire(self._session, exclude=exclude)
             except PGEConnectionError as exc:
-                last_error = exc
+                # No host left. A failure a host gave says more than the empty sweep.
+                last_error = last_error or exc
                 if _attempt + 1 >= MAX_AUTH_ATTEMPTS:
                     break
                 await asyncio.sleep(min(2**_attempt, 8))
@@ -637,7 +643,13 @@ class PGEApiClient:
                     json=payload,
                     headers=headers,
                     timeout=DEFAULT_TIMEOUT,
+                    allow_redirects=False,
                 ) as resp:
+                    if is_redirect(resp.status):
+                        exclude.add(origin)
+                        self._hosts.mark_failure(origin, status=resp.status)
+                        last_error = redirect_failure(resp, url)
+                        continue
                     if resp.status == 401:
                         raise PGEAuthenticationError("Token expired or invalid")
                     if resp.status == 403:

@@ -20,11 +20,22 @@ import aiohttp
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import aiohttp_client
 
-from .api_host import MAX_AUTH_ATTEMPTS, bill_pdf_url, host_detail, resolver_from_client
+from .api_host import (
+    MAX_AUTH_ATTEMPTS,
+    FailureClass,
+    bill_pdf_url,
+    classify_http,
+    content_type_of,
+    host_detail,
+    is_redirect,
+    redirect_failure,
+    resolver_from_client,
+)
 from .auth import PGEAuthManager
 from .bill_pdf_models import BillPdfFileRecord, BillPdfForm
+from .billing_api import _parse_retry_after
 from .const import BILL_PDF_MAX_BYTES, BILL_PDF_URL_BASE, PGE_PORTAL_ORIGIN, PGE_PORTAL_REFERER
-from .exceptions import PGEAuthenticationError, PGEAuthorizationError, PGEConnectionError
+from .exceptions import PGEAuthenticationError, PGEAuthorizationError, PGEConnectionError, PGERateLimitError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -47,6 +58,15 @@ _FILENAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_(?:detailed|simplified)\.pdf$")
 _MIGRATION_LOCK = threading.Lock()
 # ``tempfile.mkstemp(prefix=f".{filename}.")`` leftovers of an interrupted write.
 _TEMP_FILENAME_RE = re.compile(r"^\.\d{4}-\d{2}-\d{2}_(?:detailed|simplified)\.pdf\.[A-Za-z0-9_]+$")
+
+
+class BillPdfHostsUnavailableError(PGEConnectionError):
+    """No PGE API host was left for a bill PDF request (fork issue 130).
+
+    Every host failed (a transport failure, a timeout, a server answer, a
+    redirect) or is cooling down. Not about the bill: the next bill would meet
+    the same outage, so the PDF sync stops.
+    """
 
 
 def bill_pdf_form_flags(form: BillPdfForm) -> tuple[bool, bool]:
@@ -146,7 +166,8 @@ async def async_download_bill_pdf(
         try:
             origin = await hosts.acquire(session, exclude=exclude)
         except PGEConnectionError as exc:
-            last_error = exc
+            # No host left. A failure a host gave says more than the empty sweep.
+            last_error = last_error or exc
             if _attempt + 1 >= MAX_AUTH_ATTEMPTS:
                 break
             await asyncio.sleep(min(2**_attempt, 8))
@@ -166,7 +187,13 @@ async def async_download_bill_pdf(
                 json=payload,
                 headers=headers,
                 timeout=DEFAULT_TIMEOUT,
+                allow_redirects=False,
             ) as resp:
+                if is_redirect(resp.status):
+                    exclude.add(origin)
+                    hosts.mark_failure(origin, status=resp.status)
+                    last_error = redirect_failure(resp, url)
+                    continue
                 if resp.status == 404:
                     return None
                 if resp.status == 401:
@@ -176,12 +203,12 @@ async def async_download_bill_pdf(
                         continue
                     raise PGEAuthenticationError("Token expired or invalid")
                 if resp.status == 403:
+                    # Stops the PDF sync, which tries again next sync (fork issue 125).
                     raise PGEAuthorizationError("Access forbidden")
-                if resp.status in (502, 503, 504):
-                    exclude.add(origin)
-                    hosts.mark_failure(origin, status=resp.status)
-                    last_error = PGEConnectionError(host_detail(f"HTTP {resp.status}", url))
-                    continue
+                if resp.status == 429:
+                    # Stops the PDF sync, which tries again next sync (fork issue 113).
+                    delay = _parse_retry_after(resp.headers.get("Retry-After"))
+                    raise PGERateLimitError(f"Rate limited, retry after {delay:.0f}s", retry_after=delay)
                 if resp.status != 200:
                     body = await resp.text()
                     _LOGGER.debug(
@@ -189,6 +216,12 @@ async def async_download_bill_pdf(
                         resp.status,
                         len(body),
                     )
+                    kind = classify_http(resp.status, content_type=content_type_of(resp), body=body)
+                    if kind is FailureClass.HOST:
+                        exclude.add(origin)
+                        hosts.mark_failure(origin, status=resp.status)
+                        last_error = PGEConnectionError(host_detail(f"HTTP {resp.status}", url))
+                        continue
                     raise PGEConnectionError(host_detail(f"HTTP {resp.status}", url))
 
                 data = await resp.read()
@@ -210,9 +243,10 @@ async def async_download_bill_pdf(
             last_error = PGEConnectionError(host_detail(f"Connection failed ({type(exc).__name__})", url))
             continue
 
-    raise last_error or PGEConnectionError(
+    failure = last_error or PGEConnectionError(
         host_detail("PGE API host unavailable", url or bill_pdf_url(hosts.endpoint_origin()))
     )
+    raise BillPdfHostsUnavailableError(str(failure)) from failure
 
 
 async def async_write_bill_pdf(

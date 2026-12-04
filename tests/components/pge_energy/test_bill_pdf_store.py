@@ -191,6 +191,13 @@ def test_unreadable_attempt_time_is_due():
     assert bill_pdf_retry_due(attempt, datetime(2026, 7, 14, tzinfo=UTC))
 
 
-def test_malformed_tod_snapshot_is_ignored():
-    loaded = ImportStoreData.from_dict({"account_key": "acct1234", "tod_snapshot": "not-a-dict"})
-    assert loaded.tod_snapshot is None
+@pytest.mark.parametrize(
+    "old_value",
+    [{"rates": {"off_peak": 0.09}, "savings_total": 12.5, "fetched_at": "2026-07-13T07:00:00+00:00"}, "not-a-dict"],
+)
+def test_removed_tod_snapshot_key_is_ignored_and_dropped(old_value):
+    """Stores written before fork issue 57 hold a portal ``tod_snapshot``; it is no longer read or written."""
+    loaded = ImportStoreData.from_dict({"account_key": "acct1234", "tod_snapshot": old_value})
+    assert loaded.account_key == "acct1234"
+    assert not hasattr(loaded, "tod_snapshot")
+    assert "tod_snapshot" not in loaded.to_dict()

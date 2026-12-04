@@ -2,13 +2,18 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from custom_components.pge_energy.const import (
+    ENTITY_NAME_LIFETIME_COMPENSATION,
+    ENTITY_NAME_LIFETIME_COST,
+    ENTITY_NAME_LIFETIME_EXPORT,
+    ENTITY_NAME_LIFETIME_IMPORT,
+)
 from custom_components.pge_energy.statistics import (
     _as_utc_datetime,
     _build_compensation_metadata,
     _build_consumption_metadata,
     _build_cost_metadata,
     _build_return_metadata,
-    _entity_statistic_name,
 )
 from custom_components.pge_energy.time_util import iter_local_days, local_day_bounds
 
@@ -47,17 +52,38 @@ class TestStatisticDisplayNames:
     def test_energy_source_uses_account_number(self):
         meta = _build_consumption_metadata("abc123key", account_id="1071234567")
         assert meta["name"] == "PGE 1071234567 grid consumption"
-        assert _entity_statistic_name() == "Lifetime import"
 
     def test_cost_source_uses_account_number(self):
         meta = _build_cost_metadata("abc123key", account_id="1071234567")
         assert meta["name"] == "PGE 1071234567 energy cost"
-        assert _entity_statistic_name(cost=True) == "Lifetime cost"
 
     def test_return_and_compensation_names(self):
         account_id = "1071234567"
         key = "abc123key"
         assert _build_return_metadata(key, account_id=account_id)["name"] == "PGE 1071234567 return to grid"
-        assert _entity_statistic_name(return_energy=True) == "Lifetime export"
         assert _build_compensation_metadata(key, account_id=account_id)["name"] == "PGE 1071234567 export compensation"
-        assert _entity_statistic_name(compensation=True) == "Lifetime compensation"
+
+    def test_entity_titles_differ_from_external_titles(self):
+        """Issue #37: Energy lists both, so a shared title picks the sensor by mistake.
+
+        Home Assistant titles the entity statistic with the entity's friendly
+        name (device name plus entity name).
+        """
+        account_id = "1071234567"
+        key = "abc123key"
+        external = {
+            builder(key, account_id=account_id)["name"]
+            for builder in (
+                _build_consumption_metadata,
+                _build_return_metadata,
+                _build_cost_metadata,
+                _build_compensation_metadata,
+            )
+        }
+        for name in (
+            ENTITY_NAME_LIFETIME_IMPORT,
+            ENTITY_NAME_LIFETIME_EXPORT,
+            ENTITY_NAME_LIFETIME_COST,
+            ENTITY_NAME_LIFETIME_COMPENSATION,
+        ):
+            assert f"PGE {account_id} {name}" not in external

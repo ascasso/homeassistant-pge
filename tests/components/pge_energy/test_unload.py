@@ -4,16 +4,18 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 
 from custom_components.pge_energy import async_unload_entry
 from custom_components.pge_energy.const import DOMAIN
-from custom_components.pge_energy.coordinator import PGECoordinator
+from custom_components.pge_energy.coordinator import PGECoordinator, loaded_coordinator
+from tests.loaded_entries import add_loaded_entry
 
 
 @pytest.mark.asyncio
 async def test_unload_cancels_backfill_task():
     hass = MagicMock()
-    hass.data = {DOMAIN: {}}
+    hass.data = {}
     hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
     hass.services.async_remove = MagicMock()
     hass.services.has_service = MagicMock(return_value=True)
@@ -40,13 +42,13 @@ async def test_unload_cancels_backfill_task():
     task = asyncio.create_task(long_job())
     coord.set_backfill_task(task)
     coord.set_backfill_state(True)
-    hass.data[DOMAIN][entry.entry_id] = coord
+    add_loaded_entry(hass, coord, state=ConfigEntryState.UNLOAD_IN_PROGRESS)
 
     await started.wait()
     ok = await async_unload_entry(hass, entry)
     assert ok is True
     assert task.done()
-    assert entry.entry_id not in hass.data.get(DOMAIN, {})
+    assert DOMAIN not in hass.data
 
 
 def _coordinator(hass, entry_id: str) -> PGECoordinator:
@@ -62,14 +64,14 @@ def _coordinator(hass, entry_id: str) -> PGECoordinator:
     auth.auth_mode = "credential"
     auth.persistable_auth_data = lambda: {"bearer_token": "renewed"}
     coord = PGECoordinator(hass, entry, auth, MagicMock())
-    hass.data[DOMAIN][entry_id] = coord
+    add_loaded_entry(hass, coord)
     return coord
 
 
 @pytest.mark.asyncio
 async def test_unload_stops_post_setup():
     hass = MagicMock()
-    hass.data = {DOMAIN: {}}
+    hass.data = {}
     hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
     hass.config_entries.async_update_entry = MagicMock()
     hass.services.async_remove = MagicMock()
@@ -101,7 +103,7 @@ async def test_unload_stops_post_setup():
 @pytest.mark.asyncio
 async def test_retired_writer_cannot_update_entry():
     hass = MagicMock()
-    hass.data = {DOMAIN: {}}
+    hass.data = {}
     hass.config_entries.async_update_entry = MagicMock()
     coord = _coordinator(hass, "entry1")
     release = asyncio.Event()
@@ -132,7 +134,7 @@ async def test_retired_writer_cannot_update_entry():
 @pytest.mark.asyncio
 async def test_failed_unload_keeps_entry_and_spares_sibling():
     hass = MagicMock()
-    hass.data = {DOMAIN: {}}
+    hass.data = {}
     hass.config_entries.async_unload_platforms = AsyncMock(return_value=False)
     hass.config_entries.async_update_entry = MagicMock()
     hass.services.async_remove = MagicMock()
@@ -144,8 +146,8 @@ async def test_failed_unload_keeps_entry_and_spares_sibling():
     assert ok is False
     assert first.retired is False
     assert second.retired is False
-    assert hass.data[DOMAIN]["entry1"] is first
-    assert hass.data[DOMAIN]["entry2"] is second
+    assert first.entry.runtime_data is first
+    assert loaded_coordinator(hass, "entry2") is second
 
     second.persist_auth_to_entry()
     hass.config_entries.async_update_entry.assert_called_once()
@@ -155,7 +157,7 @@ async def test_failed_unload_keeps_entry_and_spares_sibling():
 async def test_unload_flush_names_the_retiring_store():
     """Unload retires the coordinator first, so its final flush must name the store."""
     hass = MagicMock()
-    hass.data = {DOMAIN: {}}
+    hass.data = {}
     hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
     hass.services.async_remove = MagicMock()
     hass.services.has_service = MagicMock(return_value=True)
@@ -168,3 +170,37 @@ async def test_unload_flush_names_the_retiring_store():
     assert ok is True
     assert coord.retired is True
     flush.assert_awaited_once_with(hass, "entry1", retiring=store)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sibling_state", "torn_down"),
+    [
+        (ConfigEntryState.LOADED, False),
+        # A sibling still in set-up may already have registered the shared
+        # services and panel.
+        (ConfigEntryState.SETUP_IN_PROGRESS, False),
+        (ConfigEntryState.UNLOAD_IN_PROGRESS, True),
+        (ConfigEntryState.SETUP_RETRY, True),
+        (ConfigEntryState.NOT_LOADED, True),
+    ],
+)
+async def test_last_active_entry_tears_down_services(sibling_state: ConfigEntryState, torn_down: bool):
+    hass = MagicMock()
+    hass.data = {}
+    hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
+    hass.services.async_remove = MagicMock()
+    hass.services.has_service = MagicMock(return_value=True)
+    first = _coordinator(hass, "entry1")
+    add_loaded_entry(hass, first, state=ConfigEntryState.UNLOAD_IN_PROGRESS)
+    sibling = _coordinator(hass, "entry2")
+    add_loaded_entry(hass, sibling, state=sibling_state)
+
+    with (
+        patch("custom_components.pge_energy.async_flush_import_state", AsyncMock(return_value=True)),
+        patch("custom_components.pge_energy.async_teardown_panel") as teardown,
+    ):
+        assert await async_unload_entry(hass, first.entry) is True
+
+    assert teardown.called is torn_down
+    assert hass.services.async_remove.called is torn_down

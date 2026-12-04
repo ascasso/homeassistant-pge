@@ -50,8 +50,10 @@ from custom_components.pge_energy.const import (
     HistoryMode,
     PollingIntervalUnit,
 )
+from custom_components.pge_energy.coordinator import PGECoordinator
 from custom_components.pge_energy.exceptions import PGEAuthenticationError
 from custom_components.pge_energy.portal_auth import PortalAuthResult
+from tests.loaded_entries import add_loaded_entry
 
 
 class TestPGEConfigFlow:
@@ -700,6 +702,39 @@ class TestPGEOptionsFlow:
         assert result["data"][CONF_API_HOST] == "https://api.portlandgeneral.com"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stored", "shown", "saved"),
+        [
+            ("https://evil.example", None, None),
+            ("not a url", None, None),
+            ("https://gw.portlandgeneral.com/pge-graphql", None, None),
+            ("https://gw.portlandgeneral.com", "https://gw.portlandgeneral.com", "https://gw.portlandgeneral.com"),
+        ],
+    )
+    async def test_options_settings_prefills_only_a_valid_api_host(self, stored, shown, saved):
+        """A stored host that setup ignores (fork issue 8) is not prefilled, so saving works."""
+        flow = PGEOptionsFlow()
+        entry = MagicMock()
+        entry.entry_id = "entry1"
+        entry.options = {CONF_API_HOST: stored}
+        entry.data = {}
+        flow.hass = MagicMock()
+        flow.handler = "entry1"
+        flow.hass.config_entries.async_get_known_entry = MagicMock(return_value=entry)
+
+        form = await flow.async_step_settings()
+        assert form["type"] == "form"
+        field = next(f for f in form["data_schema"].schema if getattr(f, "schema", f) == CONF_API_HOST)
+        default = field.default() if callable(field.default) else None
+        assert default == shown
+
+        # Submit the form untouched: the schema fills the defaults, as the frontend would.
+        submitted = form["data_schema"]({})
+        result = await flow.async_step_settings(submitted)
+        assert result["type"] == "create_entry"
+        assert result["data"][CONF_API_HOST] == saved
+
+    @pytest.mark.asyncio
     async def test_options_settings_requires_start_date(self):
         flow = PGEOptionsFlow()
         entry = MagicMock()
@@ -735,7 +770,7 @@ class TestPGEOptionsFlow:
         entry.entry_id = "entry1"
         entry.options = {}
         entry.data = {CONF_ACCOUNT_ID: "1071234567"}
-        coordinator = MagicMock()
+        coordinator = MagicMock(spec=PGECoordinator)
         coordinator.sync_job_in_progress = True
         coordinator.account_key = "abc"
         coordinator.sync_progress.status = "backfilling"
@@ -743,7 +778,8 @@ class TestPGEOptionsFlow:
         flow.hass = MagicMock()
         flow.handler = "entry1"
         flow.hass.config_entries.async_get_known_entry = MagicMock(return_value=entry)
-        flow.hass.data = {"pge_energy": {"entry1": coordinator}}
+        flow.hass.data = {}
+        add_loaded_entry(flow.hass, coordinator, entry=entry)
 
         with patch(
             "custom_components.pge_energy.async_device_progress_path",
@@ -760,13 +796,14 @@ class TestPGEOptionsFlow:
         entry.entry_id = "entry1"
         entry.options = {}
         entry.data = {CONF_ACCOUNT_ID: "1071234567"}
-        coordinator = MagicMock()
+        coordinator = MagicMock(spec=PGECoordinator)
         coordinator.sync_job_in_progress = False
         coordinator.account_key = "abc"
         flow.hass = MagicMock()
         flow.handler = "entry1"
         flow.hass.config_entries.async_get_known_entry = MagicMock(return_value=entry)
-        flow.hass.data = {"pge_energy": {"entry1": coordinator}}
+        flow.hass.data = {}
+        add_loaded_entry(flow.hass, coordinator, entry=entry)
 
         with (
             patch(

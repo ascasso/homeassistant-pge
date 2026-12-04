@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from freezegun.api import FrozenDateTimeFactory
@@ -64,7 +65,10 @@ from homeassistant.helpers.json import json_dumps
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import TemperatureConverter
 from pytest_homeassistant_custom_component.common import async_fire_time_changed, mock_component
-from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
+from pytest_homeassistant_custom_component.components.recorder.common import (
+    async_wait_recording_done,
+    do_adhoc_statistics,
+)
 
 import custom_components.pge_energy as pge_init
 from custom_components.pge_energy import api_host, backfill
@@ -73,6 +77,7 @@ from custom_components.pge_energy.auth import generate_stable_account_key
 from custom_components.pge_energy.const import DOMAIN, VERSION
 from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
 from custom_components.pge_energy.diagnostics import async_get_config_entry_diagnostics
+from custom_components.pge_energy.websocket import websocket_sync_subscribe
 from tests.recorder.pge_fake_backend import (
     API_HOST,
     BIG_MIDNIGHT,
@@ -96,6 +101,8 @@ HISTORY_START = date(2026, 7, 16)
 DAILY_DAYS = (date(2026, 7, 16), date(2026, 7, 17), date(2026, 7, 18))
 HOURLY_DAYS = (date(2026, 7, 19), date(2026, 7, 20), date(2026, 7, 21))
 TODAY_HOUR = datetime(2026, 7, 22, 0, tzinfo=PACIFIC)
+# Before the oldest row of the billing ledger fixture.
+BILLING_HISTORY_START = datetime(2019, 1, 1, tzinfo=UTC)
 
 EMAIL = "e2e-user@example.com"
 # Synthetic. Asserted by comparison only, so a failure never prints it.
@@ -119,7 +126,6 @@ SERVICES = (
     "clear_ptr_event",
     "acknowledge_ptr_event",
     "download_bill_pdf",
-    "refresh_tariffs",
 )
 
 # Left by the bill PDF parser that 0.13 removed (fork issue 51). Seeded before
@@ -147,7 +153,7 @@ class EndToEnd:
 
     @property
     def coordinator(self) -> PGECoordinator:
-        return self.hass.data[DOMAIN][self.entry.entry_id]
+        return self.entry.runtime_data
 
     def entity_id(self, platform: str, suffix: str) -> str:
         entity_id = er.async_get(self.hass).async_get_entity_id(platform, DOMAIN, f"{ACCOUNT_KEY}_{suffix}")
@@ -387,11 +393,13 @@ def _cumulative(rows: list[tuple[datetime, Decimal]]) -> list[tuple[datetime, fl
     return out
 
 
-async def _statistics(hass: HomeAssistant, statistic_id: str) -> list[dict[str, Any]]:
+async def _statistics(
+    hass: HomeAssistant, statistic_id: str, start: datetime = datetime(2026, 7, 1, tzinfo=UTC)
+) -> list[dict[str, Any]]:
     stats = await hass.async_add_executor_job(
         statistics_during_period,
         hass,
-        datetime(2026, 7, 1, tzinfo=UTC),
+        start,
         datetime(2026, 7, 23, tzinfo=UTC),
         {statistic_id},
         "hour",
@@ -519,7 +527,7 @@ async def test_entities_show_the_synced_values(e2e: EndToEnd) -> None:
     assert store.target_start is None
 
 
-async def test_statistics_are_imported_and_mirrored(e2e: EndToEnd) -> None:
+async def test_statistics_are_imported_on_external_ids_only(e2e: EndToEnd) -> None:
     hass = e2e.hass
     consumption = _cumulative(_expected_consumption_rows())
     cost = _cumulative(_expected_cost_rows())
@@ -534,18 +542,11 @@ async def test_statistics_are_imported_and_mirrored(e2e: EndToEnd) -> None:
         (start, pytest.approx(temp)) for start, temp in _expected_temperature_rows()
     ]
 
-    # The mirror onto the Lifetime import and Lifetime cost sensors holds every
-    # row that started more than two hours before now: all of them here.
-    mirrored = await _statistics(hass, e2e.entity_id("sensor", "energy"))
-    assert _as_rows(mirrored) == _approx_rows(consumption)
-    mirrored_cost = await _statistics(hass, e2e.entity_id("sensor", "cost"))
-    assert _as_rows(mirrored_cost) == _approx_rows(cost)
-    # The recorder shows an entity's statistics in the entity's unit: Celsius
-    # on the metric test instance.
-    mirrored_temperature = await _statistics(hass, e2e.entity_id("sensor", "latest_temperature"))
-    assert [(dt_util.utc_from_timestamp(r["start"]), r["mean"]) for r in mirrored_temperature] == [
-        (start, pytest.approx(_celsius(temp))) for start, temp in _expected_temperature_rows()
-    ]
+    # Fork issues 35 and 52: Home Assistant alone writes the sensors' own
+    # statistic ids. Its periodic compile is off in this test, so any row on
+    # them would be one the integration wrote.
+    for suffix in ("energy", "return", "cost", "compensation", "latest_temperature"):
+        assert await _statistics(hass, e2e.entity_id("sensor", suffix), BILLING_HISTORY_START) == [], suffix
 
     # Nothing was exported. Hourly rows still write an explicit zero return
     # (DAILY net rows never invent one); compensation gets no rows at all.
@@ -553,6 +554,21 @@ async def test_statistics_are_imported_and_mirrored(e2e: EndToEnd) -> None:
     returned = await _statistics(hass, _external("return"))
     assert _as_rows(returned) == [(start, 0.0, 0.0) for start in hourly_starts]
     assert await _statistics(hass, _external("compensation")) == []
+
+
+async def test_billing_sums_are_imported_on_external_ids_only(e2e: EndToEnd) -> None:
+    """Lifetime billed and Lifetime payments: the ledger sums land only on external ids."""
+    hass = e2e.hass
+    for suffix, sensor in (("bill_amount", "lifetime_billed"), ("payment_amount", "lifetime_payments")):
+        external = await _statistics(hass, _external(suffix), BILLING_HISTORY_START)
+        # The first ledger page, one cumulative chain whose total the sensor shows.
+        assert len(external) > 1, suffix
+        running = 0.0
+        for row in external:
+            running += row["state"]
+            assert row["sum"] == pytest.approx(running), suffix
+        assert float(e2e.state("sensor", sensor).state) == pytest.approx(running), sensor
+        assert await _statistics(hass, e2e.entity_id("sensor", sensor), BILLING_HISTORY_START) == [], sensor
 
 
 async def test_coarse_totals_sit_on_midnight_and_are_never_counted_twice(e2e: EndToEnd) -> None:
@@ -683,22 +699,15 @@ async def test_services(e2e: EndToEnd, freezer: FrozenDateTimeFactory, caplog: p
     with pytest.raises(HomeAssistantError, match="Unknown bill date"):
         await e2e.call("download_bill_pdf", {"entry_id": entry_id, "bill_date": "2020-01-01"})
 
-    # refresh_tariffs reads the public page-data; the rates match the bundled
-    # catalog, so the check succeeds without adding a row.
-    tariffs = hass.data[DOMAIN][f"{DOMAIN}_tariff_updater"]
-    rows_before = len(tariffs.tod_rows)
-    await e2e.call("refresh_tariffs", {})
-    assert tariffs.store_data.last_error is None
-    assert tariffs.store_data.last_success is not None
-    assert datetime.fromisoformat(tariffs.store_data.last_success) >= NOW + timedelta(seconds=120)
-    assert len(tariffs.tod_rows) == rows_before
-
-    # reset_import_checkpoint forgets the import bookkeeping, not the history
-    # and not the record of DAILY totals.
+    # reset_import_checkpoint forgets the import bookkeeping, not the history,
+    # the record of DAILY totals or the bill PDF index (fork issue 87).
     lifetime = e2e.state("sensor", "energy").state
+    pdf_index = dict(e2e.coordinator.import_store.bill_pdf_index)
+    assert pdf_index
     await e2e.call("reset_import_checkpoint", {"entry_id": entry_id})
     assert e2e.coordinator.import_store.completed_local_dates == []
     assert sorted(e2e.coordinator.import_store.coarse_kwh_dates) == [d.isoformat() for d in DAILY_DAYS]
+    assert e2e.coordinator.import_store.bill_pdf_index == pdf_index
     assert e2e.state("sensor", "energy").state == lifetime
     assert await _statistics(hass, _external("consumption")), "reset_import_checkpoint must not purge history"
 
@@ -754,11 +763,12 @@ async def test_download_diagnostics(e2e: EndToEnd) -> None:
 
 def _is_pge_handle(handle: asyncio.TimerHandle) -> bool:
     text = repr(handle)
-    return "pge_energy" in text or "PGE" in text or "Tariff" in text
+    return "pge_energy" in text or "PGE" in text
 
 
 async def test_unload_and_reload_from_stored_state(e2e: EndToEnd, caplog: pytest.LogCaptureFixture) -> None:
     hass, entry, backend = e2e.hass, e2e.entry, e2e.backend
+    caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy.coordinator")
     watched = {
         "sensor": ("energy", "cost", "latest_interval", "sync_status", "yesterday_energy", "amount_due"),
         "binary_sensor": ("ptr_event_active",),
@@ -782,10 +792,11 @@ async def test_unload_and_reload_from_stored_state(e2e: EndToEnd, caplog: pytest
     await _settle(hass)
     assert entry.state is ConfigEntryState.LOADED
     assert len(backend.requests) == requests_before
-    # A real reload inside the window: the new coordinator finds the window
-    # claimed by the one it replaced, which is the reload-loop ERROR.
-    assert "PGE reload loop detected" in caplog.text
-    e2e.expected_errors.append(f"PGE reload loop detected for {entry.entry_id[:8]}; next refresh in ")
+    # One reload inside the window is not a loop (fork issue 39): the new
+    # coordinator finds the window claimed by the one it replaced and defers
+    # at DEBUG, with no ERROR.
+    assert "PGE reload loop detected" not in caplog.text
+    assert "deferred after a reload" in caplog.text
     after = {(p, s): e2e.state(p, s).state for p, suffixes in watched.items() for s in suffixes}
     assert after == before
     # Pytest stops capturing output for a moment between the test and its
@@ -793,10 +804,72 @@ async def test_unload_and_reload_from_stored_state(e2e: EndToEnd, caplog: pytest
     await async_wait_recording_done(hass)
 
 
+async def test_open_panel_subscription_follows_an_entry_reload(e2e: EndToEnd) -> None:
+    """Fork issue 107: the subscription moves to the coordinator of a reloaded entry."""
+    hass, entry = e2e.hass, e2e.entry
+    old = e2e.coordinator
+    connection = MagicMock()
+    connection.subscriptions = {}
+    entity_listeners = len(old._listeners)
+    websocket_sync_subscribe(hass, connection, {"id": 5, "type": f"{DOMAIN}/sync/subscribe"})
+    assert len(old._listeners) == entity_listeners + 1
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert old._listeners == {}
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await _settle(hass)
+    new = e2e.coordinator
+    assert new is not old
+    # The new entities listen too; the subscription added one more.
+    assert old._listeners == {}
+    entity_listeners = len(new._listeners) - 1
+    assert entity_listeners > 0
+
+    # The reload sent a snapshot of the new coordinator, and a sync event on it
+    # reaches the panel.
+    pushed = [call.args[0] for call in connection.send_message.call_args_list]
+    assert pushed[-1]["id"] == 5
+    assert [row["entry_id"] for row in pushed[-1]["event"]["entries"]] == [entry.entry_id]
+    connection.send_message.reset_mock()
+    new.async_update_listeners()
+    assert connection.send_message.call_count == 1
+
+    connection.subscriptions[5]()
+    assert len(new._listeners) == entity_listeners
+    await async_wait_recording_done(hass)
+
+
+async def test_three_reloads_in_a_row_log_one_reload_loop_error(
+    e2e: EndToEnd, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fork issue 39: reloads one and two defer at DEBUG, the third logs the ERROR."""
+    hass, entry, backend = e2e.hass, e2e.entry, e2e.backend
+    caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy.coordinator")
+    requests_before = len(backend.requests)
+    for reload_number in (1, 2, 3):
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await _settle(hass)
+        assert entry.state is ConfigEntryState.LOADED
+        assert caplog.text.count("PGE reload loop detected") == (1 if reload_number == 3 else 0)
+    assert caplog.text.count("deferred after a reload") == 2
+    assert len(backend.requests) == requests_before
+    e2e.expected_errors.append(f"PGE reload loop detected for {entry.entry_id[:8]}; next refresh in ")
+    await async_wait_recording_done(hass)
+
+
 async def test_remove_entry_clears_its_statistics(e2e: EndToEnd) -> None:
     hass, entry = e2e.hass, e2e.entry
-    mirrored = e2e.entity_id("sensor", "energy")
+    sensor_id = e2e.entity_id("sensor", "energy")
     assert await _statistics(hass, _external("consumption"))
+    # Home Assistant's own compile of the Lifetime import sensor: the 19:55
+    # period, which also writes the 19:00 hourly row.
+    do_adhoc_statistics(hass, start=NOW.replace(minute=55))
+    await async_wait_recording_done(hass)
+    compiled = await _statistics(hass, sensor_id)
+    assert [dt_util.utc_from_timestamp(row["start"]) for row in compiled] == [NOW.replace(minute=0)]
 
     # Removal unloads the entry, then waits for the recorder to clear the
     # entry's external statistics (an ``on_done`` callback, fork issue 65).
@@ -806,6 +879,6 @@ async def test_remove_entry_clears_its_statistics(e2e: EndToEnd) -> None:
     assert hass.config_entries.async_get_entry(entry.entry_id) is None
     for suffix in ("consumption", "cost", "return", "compensation", "temperature"):
         assert await _statistics(hass, _external(suffix)) == [], suffix
-    # The mirrored entity statistics belong to Home Assistant's sensor and stay.
-    assert await _statistics(hass, mirrored)
+    # The entity statistics belong to Home Assistant's sensor and stay.
+    assert await _statistics(hass, sensor_id) == compiled
     assert _pending_pge_tasks() == []

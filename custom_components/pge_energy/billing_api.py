@@ -15,6 +15,8 @@ from .api_host import (
     content_type_of,
     graphql_url,
     host_detail,
+    is_redirect,
+    redirect_failure,
     resolver_from_client,
 )
 from .auth import PGEAuthManager
@@ -494,7 +496,8 @@ class PGEBillingApiClient:
             try:
                 origin = await hosts.acquire(self._session, exclude=exclude)
             except PGEConnectionError as exc:
-                last_error = exc
+                # No host left. A failure a host gave says more than the empty sweep.
+                last_error = last_error or exc
                 if _attempt + 1 >= MAX_AUTH_ATTEMPTS:
                     break
                 await asyncio.sleep(min(2**_attempt, 8))
@@ -515,7 +518,13 @@ class PGEBillingApiClient:
                     json=payload,
                     headers=headers,
                     timeout=DEFAULT_TIMEOUT,
+                    allow_redirects=False,
                 ) as resp:
+                    if is_redirect(resp.status):
+                        exclude.add(origin)
+                        hosts.mark_failure(origin, status=resp.status)
+                        last_error = redirect_failure(resp, url)
+                        continue
                     if resp.status == 401:
                         if not renewed:
                             renewed = True

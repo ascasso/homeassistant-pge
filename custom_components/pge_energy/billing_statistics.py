@@ -1,10 +1,10 @@
 """Dual-publish billing / programs series into Home Assistant statistics.
 
-Every graphable billing numeric series is written both as an external
-``pge_energy:<account_key>_*`` statistic (source ``pge_energy``) and mirrored
-onto the matching ``sensor.pge_*`` recorder statistic_id, reusing the helpers
-from :mod:`.statistics` so the History / Statistics / Energy pickers behave the
-same as consumption / cost / temperature.
+Every graphable billing numeric series is written as an external
+``pge_energy:<account_key>_*`` statistic (source ``pge_energy``), reusing the
+helpers from :mod:`.statistics`. Nothing is written on ``sensor.pge_*``
+statistic ids: Home Assistant compiles those from the sensors' states (fork
+issues 35 and 52).
 
 Two shapes are used:
 
@@ -32,7 +32,6 @@ from datetime import UTC, datetime
 from typing import Any
 
 from homeassistant.components.recorder import get_instance
-from homeassistant.components.recorder.const import DOMAIN as RECORDER_DOMAIN
 from homeassistant.components.recorder.models.statistics import StatisticMetaData
 from homeassistant.components.recorder.statistics import (
     StatisticMeanType,
@@ -50,8 +49,6 @@ from .const import (
     ENTITY_UNIQUE_AMOUNT_DUE,
     ENTITY_UNIQUE_BILL_AVG_TEMPERATURE,
     ENTITY_UNIQUE_LAST_PAYMENT_AMOUNT,
-    ENTITY_UNIQUE_LIFETIME_BILLED,
-    ENTITY_UNIQUE_LIFETIME_PAYMENTS,
     ENTITY_UNIQUE_YTD_PROGRAM_SAVINGS,
     STATISTIC_ID_SUFFIX_ACCOUNT_BALANCE,
     STATISTIC_ID_SUFFIX_AMOUNT_DUE,
@@ -69,13 +66,12 @@ from .options import pge_display_name
 # plan explicitly calls for importing them here.
 from .statistics import (  # noqa: PLC2701
     _as_utc_datetime,
-    _async_mirror_entity_statistics,
     _get_statistic_id,
     _mean_stat_row,
     _stat_row,
     async_resolve_sensor_entity_id,
 )
-from .store import ImportStoreData, async_save_import_state
+from .store import ImportStoreData, SaveStore
 
 # Monetary mean sensors use state_class=None; entity mirrors recreate
 # STATE_CLASS_REMOVED_ISSUE until their recorder metadata is cleared once.
@@ -130,19 +126,6 @@ def _external_sum_metadata(stat_id: str, name: str, *, unit: str | None, unit_cl
         name=name,
         source=DOMAIN,
         statistic_id=stat_id,
-        unit_class=unit_class,
-        unit_of_measurement=unit,
-    )
-
-
-def _entity_sum_metadata(entity_id: str, name: str, *, unit: str | None, unit_class: str | None) -> StatisticMetaData:
-    return StatisticMetaData(
-        has_mean=False,
-        mean_type=StatisticMeanType.NONE,
-        has_sum=True,
-        name=name,
-        source=RECORDER_DOMAIN,
-        statistic_id=entity_id,
         unit_class=unit_class,
         unit_of_measurement=unit,
     )
@@ -248,7 +231,6 @@ async def _async_import_sum_series(
     account_id: str | None,
     *,
     suffix: str,
-    entity_suffix: str | None,
     points: dict[datetime, float],
     unit: str | None,
     unit_class: str | None,
@@ -277,14 +259,6 @@ async def _async_import_sum_series(
         _external_sum_metadata(stat_id, name, unit=unit, unit_class=unit_class),
         rows,
     )
-    if entity_suffix is not None:
-        _async_mirror_entity_statistics(
-            hass,
-            account_key=account_key,
-            unique_suffix=entity_suffix,
-            entity_metadata=_entity_sum_metadata("sensor._", name, unit=unit, unit_class=unit_class),
-            stats=rows,
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -396,7 +370,6 @@ async def async_import_ledger_events(
         account_key,
         account_id,
         suffix=STATISTIC_ID_SUFFIX_BILL_AMOUNT,
-        entity_suffix=ENTITY_UNIQUE_LIFETIME_BILLED,
         points=bill_amount,
         unit=_USD,
         unit_class=None,
@@ -407,7 +380,6 @@ async def async_import_ledger_events(
         account_key,
         account_id,
         suffix=STATISTIC_ID_SUFFIX_BILL_KWH,
-        entity_suffix=None,
         points=bill_kwh,
         unit=UnitOfEnergy.KILO_WATT_HOUR,
         unit_class="energy",
@@ -418,7 +390,6 @@ async def async_import_ledger_events(
         account_key,
         account_id,
         suffix=STATISTIC_ID_SUFFIX_PAYMENT_AMOUNT,
-        entity_suffix=ENTITY_UNIQUE_LIFETIME_PAYMENTS,
         points=payment_amount,
         unit=_USD,
         unit_class=None,
@@ -460,16 +431,16 @@ async def async_refresh_billing_lifetime_totals(
 async def async_cleanup_orphaned_billing_entity_mirrors(
     hass: HomeAssistant,
     *,
-    entry_id: str,
+    save_store: SaveStore,
     account_key: str,
     store: ImportStoreData,
 ) -> bool:
     """Clear entity statistics for the four monetary mean sensors once per entry.
 
     HA raises ``STATE_CLASS_REMOVED_ISSUE`` whenever recorder metadata exists for
-    an entity whose live state is numeric with ``state_class=None``. Dropping
-    ``entity_suffix`` stops new mirrors; this clears existing metadata so repairs
-    actually resolve. Returns True when cleanup ran (or was already done).
+    an entity whose live state is numeric with ``state_class=None``. The
+    integration writes no entity statistics; this clears the metadata older
+    versions left so repairs actually resolve. Returns True when cleanup ran (or was already done).
     """
     if store.billing_mirror_cleanup_done:
         return True
@@ -516,14 +487,14 @@ async def async_cleanup_orphaned_billing_entity_mirrors(
         )
 
     store.billing_mirror_cleanup_done = True
-    await async_save_import_state(hass, entry_id, store)
+    await save_store()
     return True
 
 
 async def async_clear_bill_avg_temp_entity_statistics(
     hass: HomeAssistant,
     *,
-    entry_id: str,
+    save_store: SaveStore,
     account_key: str,
     store: ImportStoreData,
 ) -> bool:
@@ -543,7 +514,7 @@ async def async_clear_bill_avg_temp_entity_statistics(
     entity_id = async_resolve_sensor_entity_id(hass, account_key, ENTITY_UNIQUE_BILL_AVG_TEMPERATURE)
     if entity_id is None:
         store.bill_avg_temp_mirror_cleanup_done = True
-        await async_save_import_state(hass, entry_id, store)
+        await save_store()
         return True
 
     done = asyncio.Event()
@@ -580,5 +551,5 @@ async def async_clear_bill_avg_temp_entity_statistics(
         )
 
     store.bill_avg_temp_mirror_cleanup_done = True
-    await async_save_import_state(hass, entry_id, store)
+    await save_store()
     return True

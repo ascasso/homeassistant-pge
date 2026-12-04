@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from homeassistant.components.http.auth import async_sign_path
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
 from yarl import URL
@@ -23,10 +24,11 @@ from custom_components.pge_energy.bill_pdf_models import BillPdfForm
 from custom_components.pge_energy.bill_pdf_store import set_bill_pdf_file, upsert_bill_pdf_identity
 from custom_components.pge_energy.bill_pdf_sync import build_bill_pdf_summary
 from custom_components.pge_energy.bill_pdf_view import async_setup_bill_pdf_view
-from custom_components.pge_energy.const import BILL_PDF_URL_BASE, DOMAIN
+from custom_components.pge_energy.const import BILL_PDF_URL_BASE, DOMAIN, LOGIN_BUDGET_DATA_KEY
 from custom_components.pge_energy.coordinator import PGECoordinator
 from custom_components.pge_energy.store import ImportStoreData
 from custom_components.pge_energy.websocket import async_setup_websocket
+from tests.loaded_entries import add_config_entry
 
 ENTRY_A = "01ENTRYAAAAAAAAAAAAAAAAAAA"
 ENTRY_B = "01ENTRYBBBBBBBBBBBBBBBBBBB"
@@ -56,7 +58,7 @@ async def _add_entry(hass: HomeAssistant, entry_id: str, account_key: str, files
         bill = upsert_bill_pdf_identity(coordinator.import_store, bill_date=bill_date, encrypted_bill_id="enc")
         set_bill_pdf_file(bill, record)
     coordinator.bill_pdf_summary = build_bill_pdf_summary(coordinator.import_store, "detailed", entry_id=entry_id)
-    hass.data.setdefault(DOMAIN, {})[entry_id] = coordinator
+    add_config_entry(hass, entry_id, coordinator)
     return coordinator
 
 
@@ -124,7 +126,7 @@ async def test_an_entry_serves_only_its_own_files(bills: HomeAssistant, hass_cli
 
     # The URL takes a config entry id. An account key, an unknown id, or a
     # non-entry key of the integration's data does not select a folder.
-    for entry_id in (KEY_B, "01ENTRYCCCCCCCCCCCCCCCCCCC", f"{DOMAIN}_tariff_updater"):
+    for entry_id in (KEY_B, "01ENTRYCCCCCCCCCCCCCCCCCCC", LOGIN_BUDGET_DATA_KEY):
         assert (await client.get(_url(entry_id, SHARED))).status == 404, entry_id
 
 
@@ -162,11 +164,20 @@ async def test_indexed_file_missing_on_disk_is_404(bills: HomeAssistant, hass_cl
     assert (await client.get(_url(ENTRY_A, SHARED))).status == 404
 
 
-async def test_unloaded_entry_is_404(bills: HomeAssistant, hass_client) -> None:
-    bills.data[DOMAIN].pop(ENTRY_A)
+@pytest.mark.parametrize(
+    "state",
+    [ConfigEntryState.NOT_LOADED, ConfigEntryState.UNLOAD_IN_PROGRESS, ConfigEntryState.SETUP_RETRY],
+)
+async def test_unloaded_entry_is_404(bills: HomeAssistant, hass_client, state: ConfigEntryState) -> None:
+    # The entry keeps its coordinator in runtime_data while it unloads, and
+    # after a failed set-up; only a loaded entry serves files.
+    entry = bills.config_entries.async_get_entry(ENTRY_A)
+    entry.mock_state(bills, state)
+    assert entry.runtime_data is not None
     client = await hass_client()
 
     assert (await client.get(_url(ENTRY_A, SHARED))).status == 404
+    assert (await client.get(_url(ENTRY_B, SHARED))).status == 200
 
 
 async def test_signed_url_opens_the_pdf_without_a_token(

@@ -15,6 +15,9 @@ asyncio_mode = "auto"
 # Recorder suite alone: pytest tests/recorder -p homeassistant -o addopts= -q
 testpaths = ["tests/components"]
 addopts = ["-p", "no:homeassistant"]
+# A test still running after this many seconds dumps every thread's stack
+# (fork issue 110). It does not stop the test; the CI step timeout does.
+faulthandler_timeout = 120
 filterwarnings = [
   "error::RuntimeWarning",
   "ignore:Inheritance class HomeAssistantApplication from web.Application is discouraged:DeprecationWarning",
@@ -60,7 +63,7 @@ follow_imports = "skip"
 module = "custom_components.pge_energy"
 disable_error_code = [
   "assignment",  # 1
-  "no-untyped-def",  # 2
+  "no-untyped-def",  # 1
 ]
 
 [[tool.mypy.overrides]]
@@ -111,31 +114,6 @@ disable_error_code = [
 [[tool.mypy.overrides]]
 module = "custom_components.pge_energy.statistics"
 disable_error_code = [
-  "arg-type",  # 11
+  "arg-type",  # 8
   "no-untyped-def",  # 1
-  "operator",  # 1
-]
-
-[[tool.mypy.overrides]]
-module = "custom_components.pge_energy.store"
-disable_error_code = [
-  "arg-type",  # 2
-  "assignment",  # 1
-  "return-value",  # 5
-  "union-attr",  # 2
-]
-
-[[tool.mypy.overrides]]
-module = "custom_components.pge_energy.tariff_store"
-disable_error_code = [
-  "arg-type",  # 1
-  "return-value",  # 1
-]
-
-[[tool.mypy.overrides]]
-module = "custom_components.pge_energy.tariff_updater"
-disable_error_code = [
-  "arg-type",  # 2
-  "assignment",  # 2
-  "union-attr",  # 6
 ]

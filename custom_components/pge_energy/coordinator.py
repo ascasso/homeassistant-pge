@@ -7,7 +7,7 @@ import time
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -23,7 +23,6 @@ from .billing_models import (
     NetMeteringSnapshot,
     ProgramsSnapshot,
     RateCompareSnapshot,
-    TodSnapshot,
 )
 from .billing_statistics import async_refresh_billing_lifetime_totals
 from .billing_sync import async_run_billing_sync
@@ -50,14 +49,15 @@ from .exceptions import (
     PGEAuthenticationError,
     PGECaptchaUnsupportedError,
     PGEConnectionError,
-    PGEDiscoveryIncompleteError,
     PGEGraphQLError,
+    PGELoginConnectionError,
     PGEMfaUnsupportedError,
     PGEPasswordRejectedError,
     PGERateLimitError,
     PGESchemaError,
     PGETokenRejectedError,
 )
+from .import_transaction import ImportOutcome, async_import_locked
 from .models import (
     DataFreshness,
     ImportCheckpoint,
@@ -78,13 +78,10 @@ from .statistics import (
 )
 from .store import (
     ImportStoreData,
-    async_clear_import_state,
     async_load_import_state,
     async_save_import_state,
-    bind_import_state_object,
     import_state_backoff_remaining,
-    invalidate_import_state_object,
-    restore_import_state_object,
+    reset_import_progress,
 )
 from .sync_progress import (
     apply_progress_math,
@@ -93,7 +90,7 @@ from .sync_progress import (
     snapshot_to_store_fields,
 )
 from .time_util import iter_local_days, local_day_bounds, today_local
-from .tod_pricing import TodPricingCoordinator, tod_snapshot_from_dict, tod_snapshot_to_dict
+from .tod_pricing import TodPricingCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -114,30 +111,14 @@ def _format_statistics_import_error(hass: HomeAssistant, exc: BaseException) -> 
     return f"Statistics import failed: {exc}"
 
 
-class _CorrectionImportError(Exception):
-    """Internal control flow: correction import raised with the marker retained.
-
-    Escapes the ``import_lock`` transaction so the handler can run runtime
-    repair AFTER the lock releases (repair takes the lock itself) and before
-    any waiting importer can replace the retained recovery boundary.
-    """
-
-    def __init__(self, message: str, cause: BaseException) -> None:
-        super().__init__(message)
-        self.cause = cause
-
-
-class _RecoveryPendingError(Exception):
-    """Internal control flow: a retained dirty_from blocks a new import."""
-
-
-class _CoarseRecordPendingError(Exception):
-    """Internal control flow: the record of parked totals is not built yet."""
-
-
-_COARSE_RECORD_PENDING_MESSAGE = (
-    "Statistics import deferred: coarse-total record not built yet (recorder read failed); will retry"
-)
+# Poll soft-fail messages for a transaction that did not import.
+_IMPORT_NOT_RUN_MESSAGES = {
+    ImportOutcome.DEFERRED: "correction import deferred: checkpoint not saved, or the entry is unloading",
+    ImportOutcome.RECOVERY_PENDING: "correction import skipped: retained recovery marker awaiting repair",
+    ImportOutcome.RECORD_PENDING: (
+        "Statistics import deferred: coarse-total record not built yet (recorder read failed); will retry"
+    ),
+}
 
 
 # Per-entry monotonic deadline for the next admitted network refresh.
@@ -148,6 +129,12 @@ _REFRESH_NEXT_MONOTONIC: dict[str, float] = {}
 # the claim. The dict keeps the token alive, so an identity check cannot match
 # a different coordinator the way a reused ``id()`` could.
 _REFRESH_CLAIMER: dict[str, object] = {}
+# Per-entry (count, token of the last coordinator counted) of reloads whose
+# refresh was suppressed in a row. One reload is not a loop (fork issue 39), so
+# the ERROR waits for ``RELOAD_LOOP_ERROR_THRESHOLD`` of them. Module level so
+# it survives the reload; reset when a refresh is admitted.
+_RELOAD_SUPPRESSIONS: dict[str, tuple[int, object]] = {}
+RELOAD_LOOP_ERROR_THRESHOLD = 3
 
 
 def _monotonic() -> float:
@@ -170,6 +157,7 @@ def claim_refresh_admission(entry_id: str, claimer: object | None = None) -> boo
     if refresh_admission_remaining(entry_id) > 0:
         return False
     _REFRESH_NEXT_MONOTONIC[entry_id] = _monotonic() + RELOAD_REFRESH_COOLDOWN_SECONDS
+    _RELOAD_SUPPRESSIONS.pop(entry_id, None)
     if claimer is None:
         _REFRESH_CLAIMER.pop(entry_id, None)
     else:
@@ -182,14 +170,28 @@ def refresh_admission_claimed_by(entry_id: str, claimer: object) -> bool:
     return _REFRESH_CLAIMER.get(entry_id) is claimer
 
 
+def note_reload_suppression(entry_id: str, coordinator_token: object) -> int:
+    """Count a refresh suppressed by an earlier coordinator's window; return the count.
+
+    Each replacement coordinator counts once, however often it is suppressed.
+    """
+    count, last = _RELOAD_SUPPRESSIONS.get(entry_id, (0, None))
+    if last is not coordinator_token:
+        count += 1
+        _RELOAD_SUPPRESSIONS[entry_id] = (count, coordinator_token)
+    return count
+
+
 def clear_refresh_admission(entry_id: str | None = None) -> None:
     """Drop admission state for one entry, or every entry on HA shutdown."""
     if entry_id is None:
         _REFRESH_NEXT_MONOTONIC.clear()
         _REFRESH_CLAIMER.clear()
+        _RELOAD_SUPPRESSIONS.clear()
         return
     _REFRESH_NEXT_MONOTONIC.pop(entry_id, None)
     _REFRESH_CLAIMER.pop(entry_id, None)
+    _RELOAD_SUPPRESSIONS.pop(entry_id, None)
 
 
 def _parse_store_dt(raw: str | None) -> datetime | None:
@@ -264,8 +266,6 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.lifetime_payments_usd: float | None = None
         self.lifetime_billed_usd: float | None = None
         self.bill_pdf_summary: dict[str, Any] = {}
-        # Last-good portal Time of Day pricing snapshot (soft-fail, never blanked).
-        self.tod_snapshot: TodSnapshot | None = None
         self.net_metering_snapshot: NetMeteringSnapshot | None = None
         self.rate_compare_snapshot: RateCompareSnapshot | None = None
         # Set for the whole unload, including the gap before a replacement is registered.
@@ -403,12 +403,12 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         still between cancellation points cannot update the live entry.
         """
         self._retired = True
-        invalidate_import_state_object(self.entry.entry_id, self._import_store)
+        self._import_store.retired = True
 
     def unretire(self) -> None:
         """Platform unload failed; this coordinator is still the live one."""
         self._retired = False
-        restore_import_state_object(self.entry.entry_id, self._import_store)
+        self._import_store.retired = False
 
     def network_refresh_delay(self) -> tuple[float, bool]:
         """Seconds to wait, and whether the reload breaker is one of the reasons."""
@@ -436,8 +436,10 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def note_refresh_suppressed(self) -> float:
         """Log a suppressed refresh and return how many seconds to wait.
 
-        The reload-loop ERROR is logged only when an earlier coordinator for
-        this entry claimed the window, which means the entry was set up again.
+        A refresh suppressed because an earlier coordinator for this entry
+        claimed the window means the entry was set up again. One such reload
+        logs at DEBUG; the reload-loop ERROR starts at the
+        ``RELOAD_LOOP_ERROR_THRESHOLD``-th in a row.
         A later poll of this same coordinator inside its own window (for
         example the refresh asked for when a short backfill ends) is only
         deferred, and logs at DEBUG.
@@ -456,11 +458,18 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 delay,
             )
         elif reload_blocked:
-            _LOGGER.error(
-                "PGE reload loop detected for %s; next refresh in %.0fs",
-                entry_id[:8],
-                delay,
-            )
+            if note_reload_suppression(self.entry.entry_id, self._admission_token) >= RELOAD_LOOP_ERROR_THRESHOLD:
+                _LOGGER.error(
+                    "PGE reload loop detected for %s; next refresh in %.0fs",
+                    entry_id[:8],
+                    delay,
+                )
+            else:
+                _LOGGER.debug(
+                    "PGE refresh for %s deferred after a reload; next refresh in %.0fs",
+                    entry_id[:8],
+                    delay,
+                )
         elif import_state_backoff_remaining(self.entry.entry_id) > 0:
             _LOGGER.warning(
                 "PGE import state save still stalled for %s; next refresh in %.0fs",
@@ -618,7 +627,6 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._import_store = await async_load_import_state(self.hass, self.entry.entry_id)
         if not self._import_store.account_key:
             self._import_store.account_key = self.account_key
-        self.tod_snapshot = tod_snapshot_from_dict(self._import_store.tod_snapshot)
         self.net_metering_snapshot = NetMeteringSnapshot.from_dict(self._import_store.net_metering_snapshot)
         self.rate_compare_snapshot = RateCompareSnapshot.from_dict(self._import_store.rate_compare_snapshot)
         self._hydrate_sensor_snapshots_from_store()
@@ -703,7 +711,20 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._retired:
             return
         self._apply_sensor_snapshots_to_store()
-        await async_save_import_state(self.hass, self.entry.entry_id, self._import_store, critical=critical)
+        await self.async_save_store(critical=critical)
+
+    async def async_save_store(self, *, critical: bool = True) -> bool | None:
+        """Save this coordinator's import Store; the only way production code saves it.
+
+        Refused (False) once unload has retired this coordinator, so a service
+        call or task that still holds it cannot overwrite the live entry's
+        Store. Otherwise the contract of ``async_save_import_state``: a critical
+        save may raise ``TimeoutError``, and False means the save was discarded.
+        """
+        if self._retired:
+            _LOGGER.debug("Import state save refused: coordinator for %s is unloaded", self.entry.entry_id[:8])
+            return False
+        return await async_save_import_state(self.hass, self.entry.entry_id, self._import_store, critical=critical)
 
     async def async_start_tod(self) -> None:
         """Start the TOD transition coordinator (period/rate recompute + wake-up)."""
@@ -724,13 +745,6 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_stop_ptr(self) -> None:
         await self.ptr.async_stop()
-
-    async def async_set_tod_snapshot(self, snapshot: TodSnapshot | None) -> None:
-        """Replace the portal TOD snapshot, persist, and refresh the rate card."""
-        self.tod_snapshot = snapshot
-        self._import_store.tod_snapshot = tod_snapshot_to_dict(snapshot)
-        await async_save_import_state(self.hass, self.entry.entry_id, self._import_store, critical=False)
-        await self.tod.async_refresh()
 
     def update_sync_progress(
         self,
@@ -765,20 +779,6 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._import_store.sync_started_at = datetime.now(UTC).isoformat()
         self._import_store.api_host = resolver_from_client(self.client).snapshot()
 
-    async def _async_save_import_store_resilient(self) -> bool:
-        """Checkpoint save that survives timeouts instead of failing the poll.
-
-        Returns False when the state could not be landed durably; callers that
-        need a crash-recovery marker must not mutate recorder data afterwards.
-        """
-        if self._retired:
-            return False
-        try:
-            result = await async_save_import_state(self.hass, self.entry.entry_id, self._import_store)
-        except TimeoutError:
-            return False
-        return result is not False
-
     async def async_persist_sync_progress(self) -> None:
         if self._retired or self._is_stale_backfill_generation():
             return
@@ -787,14 +787,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Terminal states are fail-closed: a suppressed timeout here would
             # leave the previous in-progress status on disk while the job
             # reports done — the next boot could misreport the outcome.
-            await async_save_import_state(self.hass, self.entry.entry_id, self._import_store)
+            await self.async_save_store()
             return
-        await async_save_import_state(
-            self.hass,
-            self.entry.entry_id,
-            self._import_store,
-            critical=False,
-        )
+        await self.async_save_store(critical=False)
 
     def begin_sync_job(
         self,
@@ -923,7 +918,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # importer behind the full repair → clear → persist sequence.
                 self._import_store.dirty_from = None
                 try:
-                    saved = await async_save_import_state(self.hass, self.entry.entry_id, self._import_store)
+                    saved = await self.async_save_store()
                 except TimeoutError:
                     # Best-effort containment: slow storage must not turn a
                     # successful repair into a coordinator update failure.
@@ -936,8 +931,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._import_store.dirty_from = dirty.isoformat()
                     return
                 if saved is False:
-                    # Discarded as stale: a checkpoint reset/reload replaced the
-                    # canonical store and owns the file now — nothing to clear.
+                    # Discarded: an unload retired this coordinator.
                     return
         except Exception as exc:
             _LOGGER.error("dirty_from repair failed: %s", exc)
@@ -964,8 +958,6 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         right before it writes and defers when it returns False; a failed
         migration (recorder read) is retried here. Never raises.
         """
-        # Read the live store: a checkpoint reset may have replaced the
-        # object while the caller waited for the lock.
         if self._import_store.coarse_provenance_migration_done:
             return True
         try:
@@ -974,7 +966,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.account_key,
                 self._import_store,
                 include_cost=self.include_cost,
-                entry_id=self.entry.entry_id,
+                save_store=self.async_save_store,
             )
         except Exception as exc:
             _LOGGER.error("Coarse-total record migration failed: %s", exc)
@@ -986,8 +978,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 raise UpdateFailed("Cannot reset checkpoint while backfill is running")
             # Hold the backfill reservation for the full reset: the reserve
             # path does not take job_lock, so a new backfill could otherwise
-            # start during the slow empty-state write and capture the pre-reset
-            # store object. Released in finally.
+            # start during the slow reset write. Released in finally.
             self._backfill_reserved = True
             try:
                 # Reset vs import transactions: correction polling and failed-range
@@ -996,22 +987,11 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # nothing acquires job_lock while holding import_lock) guarantees
                 # this reset cannot erase a durable dirty_from mid-import.
                 async with self.import_lock:
-                    previous = self._import_store
-                    await async_clear_import_state(self.hass, self.entry.entry_id)
-                    # The reset forgets import progress, not the recorder rows:
-                    # the record of which midnight rows hold a DAILY/MONTHLY
-                    # total still describes the kept statistics. Losing it would
-                    # let partial hours add on top of those totals.
-                    self._import_store = ImportStoreData(
-                        account_key=self.account_key,
-                        coarse_kwh_dates=dict(previous.coarse_kwh_dates),
-                        coarse_cost_dates=dict(previous.coarse_cost_dates),
-                        coarse_provenance_migration_done=previous.coarse_provenance_migration_done,
-                    )
-                    # Bind the replacement object: straggler saves holding the
-                    # pre-reset object (e.g. billing captured it mid-flight) are
-                    # dropped/substituted instead of resurrecting wiped state.
-                    bind_import_state_object(self.hass, self.entry.entry_id, self._import_store)
+                    # In place, on the one live object (fork issue 87): only
+                    # usage import progress is forgotten. The coarse record,
+                    # bill PDF index, PTR state, snapshots and the rest stay,
+                    # and every holder of the object sees the reset at once.
+                    reset_import_progress(self._import_store)
                     self._checkpoint = ImportCheckpoint(
                         last_imported_start=None,
                         last_imported_end=None,
@@ -1019,6 +999,10 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         correction_window_start=None,
                         failed_ranges=[],
                     )
+                    if not self._refresh_job_active:
+                        self._sync_progress = idle_snapshot()
+                    self.async_update_listeners()
+                    await self.async_save_store()
             finally:
                 self.release_backfill_reservation()
 
@@ -1057,7 +1041,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._retired:
             return
         try:
-            await async_save_import_state(self.hass, self.entry.entry_id, self._import_store, critical=False)
+            await self.async_save_store(critical=False)
         except Exception as exc:  # noqa: BLE001 - losing it costs at most one login after a restart
             _LOGGER.debug("PGE Cognito cooldown save failed: %s", exc)
 
@@ -1147,16 +1131,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._reauth_requested:
             return
         self._reauth_requested = True
-        self.hass.async_create_task(
-            self.hass.config_entries.flow.async_init(
-                DOMAIN,
-                context={
-                    "source": SOURCE_REAUTH,
-                    "entry_id": self.entry.entry_id,
-                },
-                data=dict(self.entry.data),
-            )
-        )
+        # Home Assistant's own path: it takes the entry's reauth lock, skips a
+        # second flow while one is open, and creates the repair issue.
+        self.entry.async_start_reauth(self.hass)
 
     async def _async_soft_fail_poll(
         self,
@@ -1379,17 +1356,10 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 auth_failed=False,
                 hard_exc=exc,
             )
-        except PGEDiscoveryIncompleteError as exc:
-            return await self._async_soft_fail_poll(
-                str(exc),
-                tracking=tracking,
-                auth_failed=self.auth_manager.auth_mode != "credential",
-                hard_exc=exc,
-            )
         except PGERateLimitError as exc:
-            # Cognito throttle / password-attempt lockout — retain sensors, no reauth.
+            # Login rate limit (Cognito or PGE API) or its cooldown — retain sensors, no reauth.
             return await self._async_soft_fail_poll(
-                f"Cognito rate limited: {exc}",
+                f"{exc.service} rate limited: {exc}" if exc.service else f"Rate limited: {exc}",
                 tracking=tracking,
                 auth_failed=False,
                 hard_exc=exc,
@@ -1474,17 +1444,20 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     tracking=tracking,
                     hard_exc=exc,
                 )
+            except PGELoginConnectionError as exc:
+                # A renewal after a 401 failed to log in. Not this day's
+                # failure, and the next day would log in again (fork issue 130).
+                return await self._async_soft_fail_poll(
+                    str(exc),
+                    tracking=tracking,
+                    hard_exc=exc,
+                )
             except (PGEConnectionError, PGEGraphQLError, PGESchemaError) as exc:
                 self._last_api_error = str(exc)
                 failed_days.append(iso)
                 if iso not in self._import_store.failed_local_dates:
                     self._import_store.failed_local_dates.append(iso)
-                await async_save_import_state(
-                    self.hass,
-                    self.entry.entry_id,
-                    self._import_store,
-                    critical=False,
-                )
+                await self.async_save_store(critical=False)
                 days_finished += 1
                 if tracking:
                     self.update_sync_progress(
@@ -1509,12 +1482,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._import_store.completed_local_dates.remove(iso)
                 if clipped:
                     all_intervals.extend(clipped)
-                await async_save_import_state(
-                    self.hass,
-                    self.entry.entry_id,
-                    self._import_store,
-                    critical=False,
-                )
+                await self.async_save_store(critical=False)
                 days_finished += 1
                 if tracking:
                     self.update_sync_progress(
@@ -1557,122 +1525,40 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self._newest_interval is None or newest > self._newest_interval:
                 self._newest_interval = newest
 
-            dirty_from = min(iv.start for iv in all_intervals).isoformat()
-            # Persist tip before recorder import so a soft-fail still survives restart.
+            # Persist tip before recorder import so a soft-fail still survives
+            # restart. Enqueued: an hourly import makes no durable save of its own.
             self._apply_sensor_snapshots_to_store()
-            try:
-                async with self.import_lock:
-                    # Gate: a prior importer's hard failure left its recovery
-                    # marker unrepaired. Overwriting dirty_from here would
-                    # destroy the earliest repair boundary — bail out and let
-                    # the post-transaction handler repair instead.
-                    if self._import_store.dirty_from is not None:
-                        raise _RecoveryPendingError
-                    # Gate: without the record of parked DAILY/MONTHLY totals
-                    # (its migration read failed), partial hours would be added
-                    # on top of a stored total. Retry the migration; defer the
-                    # import while it still fails.
-                    if not await self.async_coarse_record_ready_locked():
-                        raise _CoarseRecordPendingError
-                    # Crash-recovery transaction under import_lock: land the
-                    # marker durably, import, then clear it — backfill batches and
-                    # failed-range retries share this lock and dirty_from, so
-                    # holding it end-to-end stops them from overwriting or erasing
-                    # this marker mid-import (a crash would lose boot repair).
-                    # Assign INSIDE the lock: a prior lock owner clears the shared
-                    # field as part of its own transaction, so a pre-lock
-                    # assignment could be erased before we ever save it.
-                    self._import_store.dirty_from = dirty_from
-                    if not await self._async_save_import_store_resilient():
-                        # The durable dirty_from marker did not land: a crash during the
-                        # recorder import would lose boot repair. Soft-fail this cycle —
-                        # days stay incomplete and the next poll retries; the tip merge
-                        # above remains valid in memory and Store keeps last-good data.
-                        # Clear the in-memory marker so terminal soft-fail persistence
-                        # cannot write a phantom dirty_from that never reached disk.
-                        self._import_store.dirty_from = None
-                        err = "import-state checkpoint save timed out before correction import"
-                        self._last_api_error = err
-                        return await self._async_soft_fail_poll(err, tracking=tracking)
-                    try:
-                        # Correction polls import HOURLY rows only, so there is
-                        # no coarse total to write ahead; the import still reads
-                        # and settles the Store record of parked totals.
-                        import_result = await async_import_with_baseline(
-                            self.hass,
-                            self.account_key,
-                            all_intervals,
-                            include_cost=self.include_cost,
-                            account_id=self.account_id,
-                            coarse_record=self._import_store,
-                        )
-                    except Exception as exc:
-                        # Marker stays retained (memory + disk): a partial recorder
-                        # write may exist. Escape the transaction so the handler
-                        # below can run runtime repair AFTER import_lock releases —
-                        # repairing under the lock would deadlock, and releasing
-                        # without repair would let a waiting importer replace this
-                        # boundary before it is rebuilt.
-                        raise _CorrectionImportError(
-                            _format_statistics_import_error(self.hass, exc),
-                            exc,
-                        ) from exc
-
-                    # Cost/temperature ack soft-fails still clear dirty_from so the
-                    # correction window is not stranded; mark those days for retry.
-                    soft_failed = set(import_result.cost_failed_days)
-                    for iso in soft_failed:
-                        if iso not in failed_days:
-                            failed_days.append(iso)
-                        if iso in verified_days:
-                            verified_days.remove(iso)
-                        if iso not in self._import_store.failed_local_dates:
-                            self._import_store.failed_local_dates.append(iso)
-                        if iso in self._import_store.completed_local_dates:
-                            self._import_store.completed_local_dates.remove(iso)
-
-                    self._import_store.dirty_from = None
-                    self._import_store.last_imported_start = min(iv.start for iv in all_intervals).isoformat()
-                    self._import_store.last_imported_end = max(iv.end for iv in all_intervals).isoformat()
-                    for iso in verified_days:
-                        if iso not in self._import_store.completed_local_dates:
-                            self._import_store.completed_local_dates.append(iso)
-                        if iso in self._import_store.failed_local_dates:
-                            self._import_store.failed_local_dates.remove(iso)
-                    # Clear the durable pre-import marker (and land completions) while
-                    # still holding the lock. Retry once so a single slow-storage stall
-                    # does not leave dirty_from on disk after a successful import.
-                    post_saved = False
-                    for _attempt in range(2):
-                        if await self._async_save_import_store_resilient():
-                            post_saved = True
-                            break
-                    if not post_saved:
-                        _LOGGER.warning(
-                            "Post-import checkpoint save timed out after retry; "
-                            "dirty_from/completions may lag on disk until the next durable save"
-                        )
-            except _CorrectionImportError as exc:
-                # Best-effort immediate repair of the dirty suffix so the next
-                # importer is not gated on the retained marker; if repair fails
-                # the marker persists for boot repair and the gates in the
-                # backfill/retry/correction paths defer until it heals.
-                await self.async_repair_dirty_if_needed()
+            await self.async_save_store(critical=False)
+            attempt = await async_import_locked(
+                self.hass,
+                self.entry.entry_id,
+                self,
+                all_intervals,
+                include_cost=self.include_cost,
+                import_statistics=async_import_with_baseline,
+                complete_days=verified_days,
+            )
+            if attempt.error is not None:
+                # FATAL: the days stay incomplete and the next poll imports
+                # them again; an hourly import set no marker to repair.
                 return await self._async_soft_fail_poll(
-                    str(exc),
+                    _format_statistics_import_error(self.hass, attempt.error),
                     tracking=tracking,
-                    hard_exc=exc.cause,
+                    hard_exc=attempt.error,
                 )
-            except _RecoveryPendingError:
-                await self.async_repair_dirty_if_needed()
-                err = "correction import skipped: retained recovery marker awaiting repair"
-                self._last_api_error = err
-                return await self._async_soft_fail_poll(err, tracking=tracking)
-            except _CoarseRecordPendingError:
+            if attempt.result is None:
+                if attempt.outcome is ImportOutcome.RECOVERY_PENDING:
+                    await self.async_repair_dirty_if_needed()
                 # Nothing was written and no day is marked complete; the tip
                 # merged above keeps the sensors current. The next poll retries.
-                self._last_api_error = _COARSE_RECORD_PENDING_MESSAGE
-                return await self._async_soft_fail_poll(_COARSE_RECORD_PENDING_MESSAGE, tracking=tracking)
+                err = _IMPORT_NOT_RUN_MESSAGES[attempt.outcome]
+                self._last_api_error = err
+                return await self._async_soft_fail_poll(err, tracking=tracking)
+            for iso in attempt.result.cost_failed_days:
+                if iso not in failed_days:
+                    failed_days.append(iso)
+                if iso in verified_days:
+                    verified_days.remove(iso)
             try:
                 await self.async_refresh_lifetime_totals()
             except Exception as exc:
@@ -1766,3 +1652,27 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._backfill_reserved = False
         self._backfill_oldest = oldest
         self._backfill_newest = newest
+
+
+type PGEConfigEntry = ConfigEntry[PGECoordinator]
+
+
+def loaded_coordinators(hass: HomeAssistant) -> dict[str, PGECoordinator]:
+    """Return the coordinator of every loaded PGE entry, keyed by entry id.
+
+    Only an entry in the LOADED state counts. An entry that is being set up,
+    unloading, failed, or not loaded is left out, so a service call,
+    websocket command, or bill PDF request cannot reach a retired coordinator
+    or one left on ``runtime_data`` by a failed setup.
+    """
+    coordinators: dict[str, PGECoordinator] = {}
+    for entry in hass.config_entries.async_loaded_entries(DOMAIN):
+        coordinator = getattr(entry, "runtime_data", None)
+        if isinstance(coordinator, PGECoordinator):
+            coordinators[entry.entry_id] = coordinator
+    return coordinators
+
+
+def loaded_coordinator(hass: HomeAssistant, entry_id: str) -> PGECoordinator | None:
+    """Return the coordinator of one loaded PGE entry, or None."""
+    return loaded_coordinators(hass).get(entry_id)

@@ -12,7 +12,6 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     PERCENTAGE,
     EntityCategory,
@@ -30,7 +29,6 @@ from .const import (
     CONF_INCLUDE_DIAGNOSTICS,
     DEFAULT_INCLUDE_BILLING,
     DEFAULT_INCLUDE_DIAGNOSTICS,
-    DOMAIN,
     E_TOU_PERIODS,
     ENABLE_TOD_SENSORS,
     ENTITY_NAME_LIFETIME_COMPENSATION,
@@ -98,7 +96,7 @@ from .const import (
     STATISTIC_ID_SUFFIX_TEMPERATURE,
     STATISTIC_ID_SUFFIX_YTD_PROGRAM_SAVINGS,
 )
-from .coordinator import PGECoordinator
+from .coordinator import PGEConfigEntry, PGECoordinator
 from .entity import PGEBaseEntity
 from .models import UsageInterval
 from .options import get_entry_option
@@ -185,10 +183,10 @@ def _sum_compensation(intervals: list[UsageInterval]) -> float | None:
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: PGEConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    coordinator: PGECoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     account_key = coordinator.account_key
 
     entities: list[PGEBaseEntity] = [
@@ -585,96 +583,115 @@ class PGEHourlyCompensationSensor(PGEBaseEntity, SensorEntity):
         }
 
 
-class PGECurrentDayEnergySensor(PGEBaseEntity, SensorEntity):
+class _PacificDayTotalSensor(PGEBaseEntity, SensorEntity):
+    """A TOTAL sensor whose value is the sum of one Pacific day (fork issue 99).
+
+    Home Assistant's statistics compile adds ``new_state - old_state`` to the sum
+    of a ``total`` sensor, decreases included, unless ``last_reset`` changed:
+    then it starts a new cycle. These sensors drop at every day change (30 kWh
+    yesterday, 25 kWh the day after), so each reports the start of the Pacific
+    day its value sums, ``_day_offset`` days before the current Pacific day, and
+    no ``last_reset`` while it has no value.
+    """
+
+    _day_offset: int
+    _attr_state_class = SensorStateClass.TOTAL
+
+    def _day_sum(self, intervals: list[UsageInterval]) -> float | None:
+        raise NotImplementedError
+
+    @property
+    def native_value(self) -> float | None:
+        start, end = _pacific_day_bounds_utc(self._day_offset)
+        return self._day_sum(_intervals_in_range(self.coordinator.recent_intervals, start, end))
+
+    @property
+    def last_reset(self) -> datetime | None:
+        if self.native_value is None:
+            return None
+        return _pacific_day_bounds_utc(self._day_offset)[0]
+
+
+class PGECurrentDayEnergySensor(_PacificDayTotalSensor):
     _attr_name = "Current day energy"
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
     _attr_device_class = SensorDeviceClass.ENERGY
-    _attr_state_class = SensorStateClass.TOTAL
+    _day_offset = 0
     _attr_unique_id: str
 
     def __init__(self, coordinator: PGECoordinator, account_key: str) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{account_key}_current_day_energy"
 
-    @property
-    def native_value(self) -> float | None:
-        start, end = _pacific_day_bounds_utc(0)
-        return _sum_kwh(_intervals_in_range(self.coordinator.recent_intervals, start, end))
+    def _day_sum(self, intervals: list[UsageInterval]) -> float | None:
+        return _sum_kwh(intervals)
 
 
-class PGECurrentDayCostSensor(PGEBaseEntity, SensorEntity):
+class PGECurrentDayCostSensor(_PacificDayTotalSensor):
     _attr_name = "Current day cost"
     _attr_native_unit_of_measurement = "USD"
     _attr_device_class = SensorDeviceClass.MONETARY
-    _attr_state_class = SensorStateClass.TOTAL
+    _day_offset = 0
     _attr_unique_id: str
 
     def __init__(self, coordinator: PGECoordinator, account_key: str) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{account_key}_current_day_cost"
 
-    @property
-    def native_value(self) -> float | None:
-        start, end = _pacific_day_bounds_utc(0)
-        return _sum_cost(_intervals_in_range(self.coordinator.recent_intervals, start, end))
+    def _day_sum(self, intervals: list[UsageInterval]) -> float | None:
+        return _sum_cost(intervals)
 
 
-class PGEYesterdayEnergySensor(PGEBaseEntity, SensorEntity):
+class PGEYesterdayEnergySensor(_PacificDayTotalSensor):
     _attr_name = "Yesterday energy"
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
     _attr_device_class = SensorDeviceClass.ENERGY
-    _attr_state_class = SensorStateClass.TOTAL
+    _day_offset = 1
     _attr_unique_id: str
 
     def __init__(self, coordinator: PGECoordinator, account_key: str) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{account_key}_{ENTITY_UNIQUE_YESTERDAY_ENERGY}"
 
-    @property
-    def native_value(self) -> float | None:
-        start, end = _pacific_day_bounds_utc(1)
-        return _sum_kwh(_intervals_in_range(self.coordinator.recent_intervals, start, end))
+    def _day_sum(self, intervals: list[UsageInterval]) -> float | None:
+        return _sum_kwh(intervals)
 
 
-class PGEYesterdayReturnSensor(PGEBaseEntity, SensorEntity):
+class PGEYesterdayReturnSensor(_PacificDayTotalSensor):
     _attr_name = "Yesterday return"
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
     _attr_device_class = SensorDeviceClass.ENERGY
-    _attr_state_class = SensorStateClass.TOTAL
+    _day_offset = 1
     _attr_unique_id: str
 
     def __init__(self, coordinator: PGECoordinator, account_key: str) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{account_key}_{ENTITY_UNIQUE_YESTERDAY_RETURN}"
 
-    @property
-    def native_value(self) -> float | None:
-        start, end = _pacific_day_bounds_utc(1)
-        return _sum_return_kwh(_intervals_in_range(self.coordinator.recent_intervals, start, end))
+    def _day_sum(self, intervals: list[UsageInterval]) -> float | None:
+        return _sum_return_kwh(intervals)
 
 
-class PGEYesterdayCostSensor(PGEBaseEntity, SensorEntity):
+class PGEYesterdayCostSensor(_PacificDayTotalSensor):
     _attr_name = "Yesterday cost"
     _attr_native_unit_of_measurement = "USD"
     _attr_device_class = SensorDeviceClass.MONETARY
-    _attr_state_class = SensorStateClass.TOTAL
+    _day_offset = 1
     _attr_unique_id: str
 
     def __init__(self, coordinator: PGECoordinator, account_key: str) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{account_key}_{ENTITY_UNIQUE_YESTERDAY_COST}"
 
-    @property
-    def native_value(self) -> float | None:
-        start, end = _pacific_day_bounds_utc(1)
-        return _sum_cost(_intervals_in_range(self.coordinator.recent_intervals, start, end))
+    def _day_sum(self, intervals: list[UsageInterval]) -> float | None:
+        return _sum_cost(intervals)
 
 
-class PGEYesterdayCompensationSensor(PGEBaseEntity, SensorEntity):
+class PGEYesterdayCompensationSensor(_PacificDayTotalSensor):
     _attr_name = "Yesterday compensation"
     _attr_native_unit_of_measurement = "USD"
     _attr_device_class = SensorDeviceClass.MONETARY
-    _attr_state_class = SensorStateClass.TOTAL
+    _day_offset = 1
     _attr_unique_id: str
     _attr_entity_registry_enabled_default = False
 
@@ -682,10 +699,8 @@ class PGEYesterdayCompensationSensor(PGEBaseEntity, SensorEntity):
         super().__init__(coordinator)
         self._attr_unique_id = f"{account_key}_{ENTITY_UNIQUE_YESTERDAY_COMPENSATION}"
 
-    @property
-    def native_value(self) -> float | None:
-        start, end = _pacific_day_bounds_utc(1)
-        return _sum_compensation(_intervals_in_range(self.coordinator.recent_intervals, start, end))
+    def _day_sum(self, intervals: list[UsageInterval]) -> float | None:
+        return _sum_compensation(intervals)
 
 
 class PGELastUpdateSensor(PGEBaseEntity, SensorEntity):
@@ -904,6 +919,13 @@ def _bill(coordinator: PGECoordinator) -> BillDetails | None:
 
 
 class PGEAccountBalanceSensor(_BillingStatSensor):
+    """Account balance; today the same value as amount due (fork issue 100).
+
+    The integration reads no separate balance field yet, so this sensor and its
+    ``_account_balance`` series report ``billInfo.amountDue``. The entity and
+    statistic ids stay so a real balance source can replace the value later.
+    """
+
     _attr_translation_key = "account_balance"
     _attr_native_unit_of_measurement = "USD"
     _attr_device_class = SensorDeviceClass.MONETARY
@@ -1436,17 +1458,16 @@ class _TodSensor(PGEBaseEntity, SensorEntity):
         attrs: dict[str, Any] = {
             "account_key": self._account_key,
             "rate_source": tod.current_rate_source,
+            "rate_effective_from": rate_card.tod_effective_from,
             "basic_rate": rate_card.basic_rate,
             "basic_rate_source": rate_card.basic_source,
+            "basic_rate_effective_from": rate_card.basic_effective_from,
         }
         for period in E_TOU_PERIODS:
             attrs[f"{period}_rate"] = rate_card.rates.get(period)
             attrs[f"{period}_source"] = rate_card.sources.get(period)
         if tod.next_transition_at is not None:
             attrs["next_transition_at"] = tod.next_transition_at.isoformat()
-        snapshot = tod.tod_snapshot
-        if snapshot is not None and snapshot.fetched_at is not None:
-            attrs["portal_fetched_at"] = snapshot.fetched_at.isoformat()
         return attrs
 
 
@@ -1495,8 +1516,7 @@ class PGETodVsBasicSavingsSensor(_TodSensor):
 
     ``None`` until the portal exposes a savings figure; the panel computes its
     own local counterfactual from the rate card when this is unavailable.
-    Prefers the legacy pricing-plan ``savings_total`` snapshot and falls back
-    to the confirmed ``getRateCompare`` savings aggregate.
+    Reads the confirmed ``getRateCompare`` savings aggregate.
     """
 
     _attr_translation_key = "tod_vs_basic_savings"
@@ -1509,9 +1529,6 @@ class PGETodVsBasicSavingsSensor(_TodSensor):
 
     @property
     def native_value(self) -> float | None:
-        snapshot = self.coordinator.tod.tod_snapshot
-        if snapshot is not None and snapshot.savings_total is not None:
-            return snapshot.savings_total
         rate_compare = self.coordinator.rate_compare_snapshot
         if rate_compare is not None and rate_compare.has_data:
             return rate_compare.savings

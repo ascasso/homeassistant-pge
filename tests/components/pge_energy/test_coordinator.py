@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -9,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
+from custom_components.pge_energy import store as store_mod
 from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
 from custom_components.pge_energy.exceptions import (
     PGEAuthenticationError,
@@ -17,7 +19,7 @@ from custom_components.pge_energy.exceptions import (
     PGESchemaError,
     PGETokenRejectedError,
 )
-from custom_components.pge_energy.models import UsageInterval, UsageResolution, UsageResponse
+from custom_components.pge_energy.models import SyncProgressSnapshot, UsageInterval, UsageResolution, UsageResponse
 from custom_components.pge_energy.statistics import ImportBaselineResult
 from custom_components.pge_energy.store import ImportStoreData
 from custom_components.pge_energy.time_util import local_day_bounds, today_local
@@ -232,15 +234,14 @@ async def test_auth_fail_keeps_retained_data_and_requests_reauth():
     coord._lifetime_energy_kwh = 123.0
     coord.data = {"intervals": list(prior), "failed_days": []}
     coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=PGEAuthenticationError("bad pw"))
-    coord.hass.async_create_task = MagicMock()
-    coord.hass.config_entries.flow.async_init = AsyncMock()
+    coord.entry.async_start_reauth = MagicMock()
 
     data = await coord._async_update_data()
     assert data["stale"] is True
     assert coord.recent_intervals == prior
     assert coord.lifetime_energy_kwh == 123.0
     assert coord._reauth_requested is True
-    coord.hass.async_create_task.assert_called_once()
+    coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
 
 
 @pytest.mark.asyncio
@@ -249,8 +250,7 @@ async def test_auth_fail_without_retained_state_raises():
 
     empty = _make_coordinator(auth_mode="credential")
     empty.auth_manager.ensure_valid_token = AsyncMock(side_effect=PGEAuthenticationError("bad pw"))
-    empty.hass.async_create_task = MagicMock()
-    empty.hass.config_entries.flow.async_init = AsyncMock()
+    empty.entry.async_start_reauth = MagicMock()
     with pytest.raises(ConfigEntryAuthFailed):
         await empty._async_update_data()
 
@@ -341,6 +341,33 @@ async def test_cold_boot_connection_error_restores_sensor_snapshots():
 
 
 @pytest.mark.asyncio
+async def test_load_store_accepts_a_store_with_the_removed_tod_snapshot_key():
+    """A Store from before fork issue 57 still loads; the portal snapshot is ignored, not restored."""
+    raw = ImportStoreData(account_key="keykeykeykeykeyk").to_dict()
+    raw["tod_snapshot"] = {"rates": {"off_peak": 0.09}, "savings_total": 12.5}
+    store = ImportStoreData.from_dict(raw)
+    coord = _make_coordinator(auth_mode="credential")
+    with (
+        patch(
+            "custom_components.pge_energy.coordinator.async_load_import_state",
+            AsyncMock(return_value=store),
+        ),
+        patch(
+            "custom_components.pge_energy.coordinator.async_refresh_lifetime_totals",
+            AsyncMock(),
+        ),
+        patch(
+            "custom_components.pge_energy.coordinator.async_refresh_billing_lifetime_totals",
+            AsyncMock(return_value=(None, None)),
+        ),
+    ):
+        await coord.async_load_store()
+
+    assert not hasattr(coord, "tod_snapshot")
+    assert "tod_snapshot" not in coord.import_store.to_dict()
+
+
+@pytest.mark.asyncio
 async def test_import_soft_fail_persists_tip_intervals():
     """Recorder import failure must still leave tip intervals on the Store."""
     coord = _make_coordinator()
@@ -384,8 +411,8 @@ async def test_import_soft_fail_persists_tip_intervals():
 
 
 @pytest.mark.asyncio
-async def test_correction_import_failure_retains_marker_and_repairs():
-    """A hard import failure keeps the recovery boundary and repairs best-effort."""
+async def test_correction_import_failure_leaves_days_incomplete():
+    """A hard import failure soft-fails the poll; the hourly days stay incomplete, no marker is set."""
     coord = _make_coordinator()
     repair = AsyncMock()
     coord.async_repair_dirty_if_needed = repair
@@ -419,10 +446,12 @@ async def test_correction_import_failure_retains_marker_and_repairs():
     ):
         data = await coord._async_update_data()
 
-    # The retained marker survives the failed poll (repair stub simulated
-    # failure by not clearing it) so boot/correction repair keeps its boundary.
-    assert coord._import_store.dirty_from is not None
-    # Runtime repair was attempted after the lock released.
+    # An hourly import sets no recovery marker (fork issue 52): the next poll
+    # imports the same days again and that rewrites every sum.
+    assert coord._import_store.dirty_from is None
+    assert coord._import_store.completed_local_dates == []
+    # The transaction still asks for a repair after the lock is released;
+    # with no marker the real repair returns at once.
     repair.assert_awaited_once()
     assert data.get("stale") is True
 
@@ -486,13 +515,13 @@ async def test_cognito_rate_limit_keeps_retained_data_without_reauth():
     coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=PGERateLimitError("rate limited", retry_after=60))
     # Longer than any sync-clock-stretched polling interval so Cognito cooldown wins.
     coord.auth_manager.cognito_rate_limit_remaining_seconds = MagicMock(return_value=50_000.0)
-    coord.hass.async_create_task = MagicMock()
+    coord.entry.async_start_reauth = MagicMock()
 
     data = await coord._async_update_data()
     assert data["stale"] is True
     assert coord.recent_intervals == prior
     assert coord._reauth_requested is False
-    coord.hass.async_create_task.assert_not_called()
+    coord.entry.async_start_reauth.assert_not_called()
     assert coord.update_interval == timedelta(seconds=50_000)
 
 
@@ -737,7 +766,7 @@ async def test_soft_fail_poll_contains_terminal_save_timeout():
 
 @pytest.mark.asyncio
 async def test_correction_checkpoint_saves_hold_import_lock():
-    """Marker save, import, and clear-save all run inside the import_lock."""
+    """The hourly poll import makes no durable save; its clear-save is queued inside the import_lock."""
     coord = _make_coordinator()
     completed = (today_local() - timedelta(days=1)).isoformat()
     coord._import_store.completed_local_dates = [completed]
@@ -788,19 +817,65 @@ async def test_correction_checkpoint_saves_hold_import_lock():
             "custom_components.pge_energy.coordinator.async_save_import_state",
             AsyncMock(side_effect=_rec_save),
         ),
+        # Billing saves through the coordinator too, after the import and
+        # outside the import lock; it is not part of this transaction.
+        patch("custom_components.pge_energy.coordinator.async_run_billing_sync", AsyncMock()),
     ):
         await coord._async_update_data()
 
-    durable = [(locked, marker) for critical, locked, marker in records if critical]
-    assert len(durable) >= 3  # pre-import marker + post-import clear (+ import)
-    assert all(locked for locked, _ in durable), records
-    # The pre-import durable save must observe the call-time marker even
-    # though the simulated prior lock owner cleared anything set pre-lock.
-    # Its value is the earliest corrected-interval start, which the import
-    # records as last_imported_start.
-    assert durable[0] == (True, coord._import_store.last_imported_start)
-    assert durable[0][1] is not None
-    assert durable[-1][1] is None  # clear-save lands the emptied marker
+    # No durable save at all, and no save ever carried a marker (fork issue
+    # 52: an all-HOURLY import has no write-ahead).
+    assert [marker for critical, _locked, marker in records if critical] == ["import"], records
+    assert all(marker in (None, "import") for _c, _l, marker in records), records
+    # One save policy for every importer (fork issue 52): the clear-save is
+    # enqueued, not inline, and still queued under the lock.
+    after_import = records[records.index((True, True, "import")) + 1]
+    assert after_import == (False, True, None)
+
+
+@pytest.mark.asyncio
+async def test_ten_polls_make_no_durable_store_write():
+    """The hourly poll import makes no inline durable save (fork issue 52, step 5).
+
+    Measured with the counting save below: before the change, 10 polls made
+    10 critical saves (the pre-import marker) and 20 enqueued ones; now 0
+    critical and 30 enqueued (the tip is now enqueued before the import),
+    which the debounced writer coalesces.
+    """
+    coord = _make_coordinator()
+
+    async def fake_usage(start, end, resolution=UsageResolution.HOURLY):
+        day = start.astimezone(local_day_bounds(today_local())[0].tzinfo).date()
+        return UsageResponse(
+            resolution=UsageResolution.HOURLY,
+            intervals=_full_day_intervals(day) if day != today_local() else [],
+            total_kwh=None,
+            total_cost=None,
+            is_tod=None,
+            acct_type=None,
+        )
+
+    coord.async_get_usage_with_auth_retry = AsyncMock(side_effect=fake_usage)
+    saves: list[bool] = []
+
+    async def _count_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
+        saves.append(critical)
+
+    with (
+        patch(
+            "custom_components.pge_energy.coordinator.async_import_with_baseline",
+            AsyncMock(return_value=ImportBaselineResult(1)),
+        ),
+        patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock(side_effect=_count_save)),
+        patch("custom_components.pge_energy.coordinator.async_run_billing_sync", AsyncMock()),
+    ):
+        for _ in range(10):
+            data = await _poll(coord)
+            assert not data.get("stale")
+
+    assert coord._import_store.completed_local_dates
+    # (critical, enqueued)
+    assert (saves.count(True), saves.count(False)) == (0, 30)
 
 
 @pytest.mark.asyncio
@@ -809,11 +884,11 @@ async def test_reset_checkpoint_waits_for_import_transaction():
     coord = _make_coordinator()
     clear_calls: list[bool] = []
 
-    async def _rec_clear(hass, entry_id):  # noqa: ARG001
+    async def _rec_clear(hass, entry_id, data, *, critical=True):  # noqa: ARG001
         clear_calls.append(coord.import_lock.locked())
 
     with patch(
-        "custom_components.pge_energy.coordinator.async_clear_import_state",
+        "custom_components.pge_energy.coordinator.async_save_import_state",
         AsyncMock(side_effect=_rec_clear),
     ):
         await coord.import_lock.acquire()  # an import transaction is active
@@ -831,18 +906,176 @@ async def test_reset_checkpoint_holds_backfill_reservation():
     """A new backfill cannot reserve the slot while a reset is in flight."""
     coord = _make_coordinator()
 
-    async def _rec_clear(hass, entry_id):  # noqa: ARG001
-        # Mid-reset (slow empty write): the slot must stay reserved.
+    async def _rec_clear(hass, entry_id, data, *, critical=True):  # noqa: ARG001
+        # Mid-reset (slow write): the slot must stay reserved.
         assert coord.try_reserve_backfill() is False
 
     with patch(
-        "custom_components.pge_energy.coordinator.async_clear_import_state",
+        "custom_components.pge_energy.coordinator.async_save_import_state",
         AsyncMock(side_effect=_rec_clear),
     ):
         await coord.async_reset_checkpoint()
 
     assert coord.backfill_in_progress is False  # released afterwards
     assert coord.try_reserve_backfill() is True
+
+
+# Fork issue 87: a checkpoint reset clears usage import progress and keeps the
+# rest of the Store. Every ImportStoreData field must be in exactly one set.
+_RESET_FIELDS = {
+    "target_start",
+    "target_end",
+    "completed_local_dates",
+    "failed_local_dates",
+    "dirty_from",
+    "last_commit",
+    "last_imported_start",
+    "last_imported_end",
+    "sync_status",
+    "sync_phase",
+    "sync_done",
+    "sync_total",
+    "sync_percent",
+    "sync_started_at",
+    "sync_eta_seconds",
+    "sync_message",
+    "sync_error",
+}
+_KEPT_FIELDS = {
+    "schema_version",
+    "account_key",
+    "billing_history_offset",
+    "billing_history_total",
+    "billing_history_complete",
+    "billing_history_empty_runs",
+    "billing_last_success",
+    "billing_failed_pages",
+    "billing_last_error",
+    "billing_mirror_cleanup_done",
+    "bill_avg_temp_mirror_cleanup_done",
+    "signed_usage_split_migration_done",
+    "coarse_kwh_dates",
+    "coarse_cost_dates",
+    "coarse_provenance_migration_done",
+    "bill_pdf_index",
+    "bill_pdf_last_success",
+    "bill_pdf_last_error",
+    "bill_pdf_parse_cleanup_done",
+    "net_metering_snapshot",
+    "rate_compare_snapshot",
+    "account_snapshot",
+    "programs_snapshot",
+    "tracker_estimates",
+    "tip_intervals",
+    "last_successful_update",
+    "newest_interval",
+    "api_host",
+    "cognito_rate_limit_until",
+    "ptr_scheduled_event",
+    "ptr_seen_event_dates",
+    "ptr_detected_event",
+    "ptr_detection_initialized",
+}
+
+
+def _field_default(f: dataclasses.Field):
+    return f.default_factory() if f.default_factory is not dataclasses.MISSING else f.default
+
+
+def _filled_value(f: dataclasses.Field):
+    default = _field_default(f)
+    if isinstance(default, bool):
+        return not default
+    if isinstance(default, int):
+        return default + 7
+    if isinstance(default, list):
+        return [f"{f.name}-item"]
+    if isinstance(default, dict):
+        return {f"{f.name}-key": "daily"}
+    return f"{f.name}-value"
+
+
+@pytest.mark.asyncio
+async def test_reset_checkpoint_clears_import_progress_and_keeps_every_other_field():
+    """Fill every Store field, reset, and check each one was cleared or kept."""
+    fields = dataclasses.fields(ImportStoreData)
+    names = {f.name for f in fields}
+    assert not names - _RESET_FIELDS - _KEPT_FIELDS, "classify the new field as reset or kept"
+    assert not _RESET_FIELDS & _KEPT_FIELDS
+    assert names == _RESET_FIELDS | _KEPT_FIELDS
+    assert set(store_mod.IMPORT_PROGRESS_FIELDS) == _RESET_FIELDS
+
+    coord = _make_coordinator()
+    store = coord._import_store
+    filled = {}
+    for f in fields:
+        filled[f.name] = _filled_value(f)
+        assert filled[f.name] != _field_default(f), f.name
+        setattr(store, f.name, filled[f.name])
+    coord._sync_progress = SyncProgressSnapshot(status="complete", phase="idle", done=3, total=3, percent=100)
+    saved: list[tuple[ImportStoreData, bool]] = []
+
+    async def _rec_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
+        saved.append((data, critical))
+
+    with patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock(side_effect=_rec_save)):
+        await coord.async_reset_checkpoint()
+
+    assert coord.import_store is store  # reset in place, not replaced
+    assert saved == [(store, True)]
+    for f in fields:
+        expected = _field_default(f) if f.name in _RESET_FIELDS else filled[f.name]
+        assert getattr(store, f.name) == expected, f.name
+    # In-memory mirrors of the reset fields follow.
+    assert coord.checkpoint.last_imported_end is None
+    assert coord.failed_ranges == []
+    assert coord.sync_progress.status == "idle"
+    assert coord.sync_progress.done == 0
+
+
+@pytest.mark.asyncio
+async def test_reset_save_lands_after_a_stalled_pre_reset_write(monkeypatch):
+    """A pre-reset write stalls, the reset saves, the stall ends: disk holds the reset."""
+    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 0.05)
+    release = asyncio.Event()
+    disk: list[dict] = []
+
+    class _StallFirstWrite:
+        hass = None
+        writes = 0
+
+        async def async_save(self, payload):
+            self.writes += 1
+            if self.writes == 1:
+                await release.wait()
+            disk.append(payload)
+
+    coord = _make_coordinator()
+    coord.hass.async_create_background_task = lambda target, **_kw: asyncio.get_running_loop().create_task(target)
+    store = coord._import_store
+    store.completed_local_dates = ["2024-06-01"]
+    store.target_start = "2024-06-01T00:00:00-07:00"
+    store.target_end = "2024-06-02T00:00:00-07:00"
+    store.ptr_scheduled_event = {"start": "2024-07-01T17:00:00-07:00"}
+    try:
+        with patch.object(store_mod, "_store_for_entry", return_value=_StallFirstWrite()):
+            with pytest.raises(TimeoutError):
+                await store_mod.async_save_import_state(coord.hass, "entry1", store, critical=True)
+            with pytest.raises(TimeoutError):  # deferred behind the stalled write
+                await coord.async_reset_checkpoint()
+            assert disk == []
+            release.set()
+            state = store_mod._SAVE_STATES["entry1"]
+            while state.running is not None or state.queued is not None:
+                await asyncio.sleep(0)
+    finally:
+        store_mod._SAVE_STATES.pop("entry1", None)
+        store_mod._STORES.pop("entry1", None)
+
+    assert disk[0]["completed_local_dates"] == ["2024-06-01"]  # the stalled pre-reset write
+    assert disk[-1]["completed_local_dates"] == []
+    assert disk[-1]["target_start"] is None
+    assert disk[-1]["ptr_scheduled_event"] == {"start": "2024-07-01T17:00:00-07:00"}
 
 
 @pytest.mark.asyncio
@@ -966,23 +1199,11 @@ def _retain_usage(coord: PGECoordinator) -> list[UsageInterval]:
     return prior
 
 
-def _bind_reauth(coord: PGECoordinator) -> list[asyncio.Task]:
-    """Schedule reauth coroutines on the running loop so tests can drain them."""
-    tasks: list[asyncio.Task] = []
-
-    def _schedule(coro):
-        task = asyncio.get_running_loop().create_task(coro)
-        tasks.append(task)
-        return task
-
-    coord.hass.async_create_task = MagicMock(side_effect=_schedule)
-    coord.hass.config_entries.flow.async_init = AsyncMock()
-    return tasks
-
-
-async def _drain(tasks: list[asyncio.Task]) -> None:
-    if tasks:
-        await asyncio.gather(*tasks)
+def _bind_reauth(coord: PGECoordinator) -> list[object]:
+    """Record each `entry.async_start_reauth(hass)` call the coordinator makes."""
+    reauth_starts: list[object] = []
+    coord.entry.async_start_reauth = MagicMock(side_effect=reauth_starts.append)
+    return reauth_starts
 
 
 async def _poll(coord: PGECoordinator) -> dict:
@@ -1018,7 +1239,7 @@ async def test_poll_auth_error_reports_reason_and_type(cause, usage_error, renew
     prior = _retain_usage(coord)
     coord._refresh_job_active = True
     coord.async_persist_sync_progress = AsyncMock()
-    tasks = _bind_reauth(coord)
+    reauth_starts = _bind_reauth(coord)
     exposed = cause or renew_error
     assert exposed is not None
     if cause is not None:
@@ -1028,10 +1249,7 @@ async def test_poll_auth_error_reports_reason_and_type(cause, usage_error, renew
         coord.auth_manager.force_renew = AsyncMock(side_effect=renew_error)
 
     caplog.set_level(logging.ERROR, logger="custom_components.pge_energy.coordinator")
-    try:
-        data = await coord._async_update_data()
-    finally:
-        await _drain(tasks)
+    data = await coord._async_update_data()
 
     assert data["stale"] is True
     assert coord.recent_intervals == prior
@@ -1043,8 +1261,8 @@ async def test_poll_auth_error_reports_reason_and_type(cause, usage_error, renew
     assert "will retry" in caplog.text
     assert detail in (coord.sync_progress.error or "")
     assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is True
-    assert len(tasks) == 1
-    coord.hass.config_entries.flow.async_init.assert_awaited_once()
+    assert len(reauth_starts) == 1
+    coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
     if usage_error is not None:
         assert coord.client.get_usage.await_count == 1
         coord.auth_manager.force_renew.assert_awaited_once()
@@ -1084,17 +1302,14 @@ async def test_poll_graphql_auth_error_does_not_expose_server_secrets(caplog):
 
     coord = _make_coordinator(auth_mode="credential")
     _retain_usage(coord)
-    tasks = _bind_reauth(coord)
+    _bind_reauth(coord)
 
     async def _usage(*_args, **_kwargs):
         _parse_usage_response(_poisoned_graphql_auth_body(), UsageResolution.HOURLY, "key")
 
     coord.client.get_usage = AsyncMock(side_effect=_usage)
     caplog.set_level(logging.ERROR, logger="custom_components.pge_energy.coordinator")
-    try:
-        await coord._async_update_data()
-    finally:
-        await _drain(tasks)
+    await coord._async_update_data()
 
     exposed = f"{coord._last_api_error or ''}\n{caplog.text}\n{coord.sync_progress.error or ''}"
     assert "unauthenticated" in (coord._last_api_error or "").lower()
@@ -1118,7 +1333,7 @@ async def test_poll_captcha_keeps_data_without_reauth(where):
     """CAPTCHA stops the attempt, keeps retained data, and does not ask for a password."""
     coord = _make_coordinator(auth_mode="credential")
     prior = _retain_usage(coord)
-    tasks = _bind_reauth(coord)
+    reauth_starts = _bind_reauth(coord)
     challenge = PGECaptchaUnsupportedError(_CAPTCHA_REASON)
     if where == "initial":
         coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=challenge)
@@ -1130,17 +1345,14 @@ async def test_poll_captcha_keeps_data_without_reauth(where):
     else:
         coord.client.get_usage = AsyncMock(side_effect=challenge)
 
-    try:
-        data = await coord._async_update_data()
-    finally:
-        await _drain(tasks)
+    data = await coord._async_update_data()
 
     assert data["stale"] is True
     assert data["intervals"] == prior
     assert coord.recent_intervals == prior
     assert coord.lifetime_energy_kwh == 123.0
-    assert tasks == []
-    coord.hass.config_entries.flow.async_init.assert_not_called()
+    assert reauth_starts == []
+    coord.entry.async_start_reauth.assert_not_called()
     assert _CAPTCHA_DETAIL in (coord._last_api_error or "")
     assert coord._reauth_requested is False
     if where == "initial":
@@ -1168,7 +1380,7 @@ async def test_poll_rejected_token_keeps_data_without_reauth(where):
     """The login budget stopping a poll is not a reason to ask for the password."""
     coord = _make_coordinator(auth_mode="credential")
     prior = _retain_usage(coord)
-    tasks = _bind_reauth(coord)
+    reauth_starts = _bind_reauth(coord)
     rejected = PGETokenRejectedError(_TOKEN_REJECTED_REASON, retry_after=57.0)
     if where == "initial":
         coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=rejected)
@@ -1178,17 +1390,14 @@ async def test_poll_rejected_token_keeps_data_without_reauth(where):
         coord.client.get_usage = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
         coord.auth_manager.force_renew = AsyncMock(side_effect=rejected)
 
-    try:
-        data = await coord._async_update_data()
-    finally:
-        await _drain(tasks)
+    data = await coord._async_update_data()
 
     assert data["stale"] is True
     assert data["intervals"] == prior
     assert coord.recent_intervals == prior
     assert coord.lifetime_energy_kwh == 123.0
-    assert tasks == []
-    coord.hass.config_entries.flow.async_init.assert_not_called()
+    assert reauth_starts == []
+    coord.entry.async_start_reauth.assert_not_called()
     assert coord._reauth_requested is False
     assert coord._last_api_error == _TOKEN_REJECTED_DETAIL
     if where == "renew":
@@ -1204,17 +1413,14 @@ async def test_plain_auth_error_after_renewal_still_asks_for_the_password():
     """The contrast case: an auth error that is not a budget stop opens the prompt."""
     coord = _make_coordinator(auth_mode="credential")
     _retain_usage(coord)
-    tasks = _bind_reauth(coord)
+    _bind_reauth(coord)
     coord.client.get_usage = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
     coord.auth_manager.force_renew = AsyncMock(side_effect=PGEAuthenticationError("PGE login not authorized"))
 
-    try:
-        data = await coord._async_update_data()
-    finally:
-        await _drain(tasks)
+    data = await coord._async_update_data()
 
     assert data["stale"] is True
-    coord.hass.config_entries.flow.async_init.assert_awaited_once()
+    coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
     assert coord._reauth_requested is True
 
 
@@ -1225,7 +1431,7 @@ async def test_rejected_token_without_retained_state_is_update_failure(where):
     from homeassistant.exceptions import ConfigEntryAuthFailed
 
     coord = _make_coordinator(auth_mode="credential")
-    tasks = _bind_reauth(coord)
+    reauth_starts = _bind_reauth(coord)
     coord.entry.async_start_reauth_if_available = MagicMock()
     rejected = PGETokenRejectedError(_TOKEN_REJECTED_REASON, retry_after=57.0)
     if where == "initial":
@@ -1235,13 +1441,12 @@ async def test_rejected_token_without_retained_state_is_update_failure(where):
         coord.auth_manager.force_renew = AsyncMock(side_effect=rejected)
 
     await coord._async_refresh(log_failures=False)
-    await _drain(tasks)
 
     assert isinstance(coord.last_exception, UpdateFailed)
     assert not isinstance(coord.last_exception, ConfigEntryAuthFailed)
     assert _TOKEN_REJECTED_DETAIL in str(coord.last_exception)
-    assert tasks == []
-    coord.hass.config_entries.flow.async_init.assert_not_called()
+    assert reauth_starts == []
+    coord.entry.async_start_reauth.assert_not_called()
     coord.entry.async_start_reauth_if_available.assert_not_called()
     assert coord.last_update_success is False
 
@@ -1286,14 +1491,13 @@ async def test_mfa_during_usage_renewal_raises_config_entry_auth_failed():
     coord = _make_coordinator(auth_mode="credential")
     prior = _retain_usage(coord)
     coord._backfill_in_progress = True
-    tasks = _bind_reauth(coord)
+    reauth_starts = _bind_reauth(coord)
     coord.client.get_usage = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
     coord.auth_manager.force_renew = AsyncMock(side_effect=PGEMfaUnsupportedError("PGE login requires MFA"))
     with pytest.raises(ConfigEntryAuthFailed, match="MFA"):
         await coord._async_update_data()
-    await _drain(tasks)
-    assert tasks == []
-    coord.hass.config_entries.flow.async_init.assert_not_called()
+    assert reauth_starts == []
+    coord.entry.async_start_reauth.assert_not_called()
     assert coord._reauth_requested is False
     assert coord.recent_intervals == prior
     assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is False
@@ -1309,7 +1513,7 @@ async def test_captcha_without_retained_state_is_update_failure(where):
     from custom_components.pge_energy.sensor import PGEYesterdayEnergySensor
 
     coord = _make_coordinator(auth_mode="credential")
-    tasks = _bind_reauth(coord)
+    reauth_starts = _bind_reauth(coord)
     coord.entry.async_start_reauth_if_available = MagicMock()
     challenge = PGECaptchaUnsupportedError(_CAPTCHA_REASON)
     if where == "initial":
@@ -1318,13 +1522,12 @@ async def test_captcha_without_retained_state_is_update_failure(where):
         coord.client.get_usage = AsyncMock(side_effect=challenge)
 
     await coord._async_refresh(log_failures=False)
-    await _drain(tasks)
 
     assert isinstance(coord.last_exception, UpdateFailed)
     assert not isinstance(coord.last_exception, ConfigEntryAuthFailed)
     assert _CAPTCHA_DETAIL in str(coord.last_exception)
-    assert tasks == []
-    coord.hass.config_entries.flow.async_init.assert_not_called()
+    assert reauth_starts == []
+    coord.entry.async_start_reauth.assert_not_called()
     coord.entry.async_start_reauth_if_available.assert_not_called()
     assert coord.last_update_success is False
     assert coord.recent_intervals == []
@@ -1340,10 +1543,9 @@ async def test_captcha_with_retained_usage_keeps_yesterday_sensor():
 
     coord = _make_coordinator(auth_mode="credential")
     prior = _retain_usage(coord)
-    tasks = _bind_reauth(coord)
+    _bind_reauth(coord)
     coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=PGECaptchaUnsupportedError(_CAPTCHA_REASON))
     await coord._async_refresh(log_failures=False)
-    await _drain(tasks)
     sensor = PGEYesterdayEnergySensor(coord, coord.account_key)
     assert sensor.available is True
     assert sensor.native_value == float(len(prior))
@@ -1355,21 +1557,19 @@ async def test_auth_reauth_debounce_resets_after_success():
     """One flow for repeated failures, reset only by a real token, then one more flow."""
     coord = _make_coordinator(auth_mode="credential")
     _retain_usage(coord)
-    tasks = _bind_reauth(coord)
+    reauth_starts = _bind_reauth(coord)
     auth_error = PGEAuthenticationError("PGE login rejected (incorrect username or password)")
     coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=auth_error)
 
     await _poll(coord)
     await _poll(coord)
-    await _drain(tasks)
-    assert len(tasks) == 1
+    assert len(reauth_starts) == 1
     assert coord._reauth_requested is True
 
     coord._reauth_requested = True
     coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=PGECaptchaUnsupportedError(_CAPTCHA_REASON))
     await _poll(coord)
-    await _drain(tasks)
-    assert len(tasks) == 1
+    assert len(reauth_starts) == 1
     assert coord._reauth_requested is True
 
     coord.auth_manager.ensure_valid_token = AsyncMock(return_value="tok")
@@ -1395,17 +1595,15 @@ async def test_auth_reauth_debounce_resets_after_success():
         patch("custom_components.pge_energy.coordinator.async_run_billing_sync", AsyncMock()),
     ):
         await _poll(coord)
-    await _drain(tasks)
     assert coord._reauth_requested is False
-    assert len(tasks) == 1
+    assert len(reauth_starts) == 1
     assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is True
 
     coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=auth_error)
     await _poll(coord)
-    await _drain(tasks)
-    assert len(tasks) == 2
+    assert len(reauth_starts) == 2
     assert coord._reauth_requested is True
-    assert coord.hass.config_entries.flow.async_init.await_count == 2
+    assert coord.entry.async_start_reauth.call_count == 2
 
 
 @pytest.mark.asyncio
@@ -1441,7 +1639,7 @@ async def test_auth_failure_preserves_retained_snapshots():
         "failed": ["2024-05-01"],
         "imported_end": "2024-06-02T07:00:00+00:00",
     }
-    tasks = _bind_reauth(coord)
+    _bind_reauth(coord)
     coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=PGEAuthenticationError("PGE password reset required"))
     coord._refresh_job_active = True
 
@@ -1451,7 +1649,7 @@ async def test_auth_failure_preserves_retained_snapshots():
     coord.async_persist_sync_progress = _timeout_persist
     with (
         patch("custom_components.pge_energy.coordinator.async_import_with_baseline", AsyncMock()) as record_import,
-        patch("custom_components.pge_energy.coordinator.async_clear_import_state", AsyncMock()) as record_clear,
+        patch("custom_components.pge_energy.coordinator.reset_import_progress") as record_clear,
         patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock()) as record_save,
     ):
         data = await _poll(coord)
@@ -1460,7 +1658,6 @@ async def test_auth_failure_preserves_retained_snapshots():
         coord.auth_manager.force_renew = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
         coord._refresh_job_active = False
         await _poll(coord)
-    await _drain(tasks)
 
     assert data["stale"] is True
     assert coord.recent_intervals == before["intervals"]
@@ -1481,7 +1678,7 @@ async def test_auth_failure_preserves_retained_snapshots():
     assert coord._import_store.last_imported_end == before["imported_end"]
     assert "PGE password reset required" in (coord.sync_progress.error or "")
     record_import.assert_not_awaited()
-    record_clear.assert_not_awaited()
+    record_clear.assert_not_called()
     record_save.assert_not_awaited()
 
 
@@ -1493,12 +1690,11 @@ async def test_mfa_poll_still_raises_config_entry_auth_failed():
 
     coord = _make_coordinator(auth_mode="credential")
     _retain_usage(coord)
-    tasks = _bind_reauth(coord)
+    reauth_starts = _bind_reauth(coord)
     coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=PGEMfaUnsupportedError("PGE login requires MFA"))
     with pytest.raises(ConfigEntryAuthFailed, match="MFA"):
         await coord._async_update_data()
-    await _drain(tasks)
-    assert tasks == []
+    assert reauth_starts == []
 
 
 @pytest.mark.asyncio
@@ -1506,11 +1702,8 @@ async def test_backfill_poll_does_not_force_credential_login():
     coord = _make_coordinator(auth_mode="credential")
     _retain_usage(coord)
     coord._backfill_in_progress = True
-    tasks = _bind_reauth(coord)
+    _bind_reauth(coord)
     coord.client.get_usage = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
     coord.auth_manager.force_renew = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
-    try:
-        await coord._async_update_data()
-    finally:
-        await _drain(tasks)
+    await coord._async_update_data()
     assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is False

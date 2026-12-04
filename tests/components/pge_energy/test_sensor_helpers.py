@@ -6,6 +6,8 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import MagicMock
 
+import pytest
+from freezegun import freeze_time
 from homeassistant.components.sensor import SensorStateClass
 
 from custom_components.pge_energy.const import (
@@ -20,10 +22,16 @@ from custom_components.pge_energy.models import UsageInterval, UsageResolution
 from custom_components.pge_energy.sensor import (
     PGECompensationSensor,
     PGECostSensor,
+    PGECurrentDayCostSensor,
+    PGECurrentDayEnergySensor,
     PGEEnergySensor,
     PGEHourlyCostSensor,
     PGEHourlyEnergySensor,
     PGEReturnSensor,
+    PGEYesterdayCompensationSensor,
+    PGEYesterdayCostSensor,
+    PGEYesterdayEnergySensor,
+    PGEYesterdayReturnSensor,
     _intervals_in_range,
     _sum_compensation,
     _sum_cost,
@@ -31,9 +39,9 @@ from custom_components.pge_energy.sensor import (
     _sum_return_kwh,
 )
 from custom_components.pge_energy.statistics import (
-    _build_entity_consumption_metadata,
     _get_statistic_id,
 )
+from custom_components.pge_energy.time_util import PGE_TZ
 
 
 def _iv(hour: int, kwh: float, amount: float | None = 0.1, day: int = 23) -> UsageInterval:
@@ -85,15 +93,6 @@ class TestDayHelpers:
         assert _sum_kwh(day) == 5.0
 
 
-class TestEntityMetadata:
-    def test_entity_consumption_metadata_uses_recorder_source(self):
-        meta = _build_entity_consumption_metadata("sensor.pge_1_energy", "PGE Energy")
-        assert meta["source"] == "recorder"
-        assert meta["statistic_id"] == "sensor.pge_1_energy"
-        assert meta["has_sum"] is True
-        assert meta["unit_of_measurement"] == "kWh"
-
-
 class TestStatisticLinkedAttributes:
     def test_energy_sensor_exposes_external_statistic_id(self):
         coordinator = MagicMock()
@@ -143,3 +142,118 @@ class TestStatisticLinkedAttributes:
         assert sensor.state_class == SensorStateClass.MEASUREMENT
         # Point-in-time USD; MONETARY + measurement is rejected by HA core.
         assert sensor.device_class is None
+
+
+def _pacific(year: int, month: int, day: int, hour: int = 0, minute: int = 0, second: int = 0) -> datetime:
+    return datetime(year, month, day, hour, minute, second, tzinfo=PGE_TZ)
+
+
+def _pacific_hour(day: tuple[int, int, int], hour: int, kwh: float, amount: float | None) -> UsageInterval:
+    """One hourly interval that starts at ``hour`` Pacific on ``day``."""
+    start = _pacific(*day, hour).astimezone(UTC)
+    return UsageInterval(
+        account_key="abc",
+        resolution=UsageResolution.HOURLY,
+        start=start,
+        end=start + timedelta(hours=1),
+        kwh=Decimal(str(kwh)),
+        amount=Decimal(str(amount)) if amount is not None else None,
+        temperature=None,
+        usage_status="kWh-Delivered",
+        interval_size=900,
+        source_timestamp=None,
+    )
+
+
+_YESTERDAY_SENSORS = (
+    PGEYesterdayEnergySensor,
+    PGEYesterdayReturnSensor,
+    PGEYesterdayCostSensor,
+    PGEYesterdayCompensationSensor,
+)
+_CURRENT_SENSORS = (PGECurrentDayEnergySensor, PGECurrentDayCostSensor)
+
+
+def _day_sensor_coordinator(intervals: list[UsageInterval]) -> MagicMock:
+    coordinator = MagicMock()
+    coordinator.account_key = "abc"
+    coordinator.account_id = "1122334455"
+    coordinator.recent_intervals = intervals
+    return coordinator
+
+
+class TestDaySensorsLastReset:
+    """Fork issue 99: a TOTAL sensor that drops every day needs ``last_reset``."""
+
+    def test_the_six_sensors_stay_total(self):
+        for cls in (*_YESTERDAY_SENSORS, *_CURRENT_SENSORS):
+            assert cls(_day_sensor_coordinator([]), "abc").state_class == SensorStateClass.TOTAL
+
+    @pytest.mark.parametrize(
+        ("now", "yesterday", "today"),
+        [
+            # Mid-day: the two days are the Pacific calendar days around now.
+            (_pacific(2026, 7, 24, 12), (2026, 7, 23), (2026, 7, 24)),
+            # 30 seconds after midnight: "yesterday" has just become the 23rd.
+            (_pacific(2026, 7, 24, 0, 0, 30), (2026, 7, 23), (2026, 7, 24)),
+            # 30 seconds before midnight: still the 22nd, and the 23rd is current.
+            (_pacific(2026, 7, 23, 23, 59, 30), (2026, 7, 22), (2026, 7, 23)),
+            # Spring forward (23-hour day) and fall back (25-hour day): the
+            # reset is midnight of that day at its own UTC offset.
+            (_pacific(2026, 3, 9, 12), (2026, 3, 8), (2026, 3, 9)),
+            (_pacific(2026, 11, 2, 12), (2026, 11, 1), (2026, 11, 2)),
+        ],
+    )
+    def test_last_reset_is_the_start_of_the_day_the_value_sums(self, now, yesterday, today):
+        intervals = [
+            _pacific_hour(yesterday, 10, 3.0, 0.6),
+            _pacific_hour(yesterday, 11, -1.0, -0.2),
+            _pacific_hour(today, 0, 2.0, 0.4),
+        ]
+        with freeze_time(now):
+            for cls in _YESTERDAY_SENSORS:
+                sensor = cls(_day_sensor_coordinator(intervals), "abc")
+                assert sensor.native_value is not None
+                assert sensor.last_reset == _pacific(*yesterday).astimezone(UTC)
+                assert sensor.last_reset.tzinfo is not None
+            for cls in _CURRENT_SENSORS:
+                sensor = cls(_day_sensor_coordinator(intervals), "abc")
+                assert sensor.native_value is not None
+                assert sensor.last_reset == _pacific(*today).astimezone(UTC)
+
+    def test_value_and_reset_describe_the_same_day(self):
+        """The value sums exactly the day the reset names, at the day change."""
+        intervals = [_pacific_hour((2026, 7, 22), 9, 30.0, 6.0), _pacific_hour((2026, 7, 23), 9, 25.0, 5.0)]
+        seen = []
+        for now in (_pacific(2026, 7, 23, 23, 59, 30), _pacific(2026, 7, 24, 0, 0, 30)):
+            with freeze_time(now):
+                energy = PGEYesterdayEnergySensor(_day_sensor_coordinator(intervals), "abc")
+                seen.append((energy.native_value, energy.last_reset))
+        assert seen == [
+            (30.0, _pacific(2026, 7, 22).astimezone(UTC)),
+            (25.0, _pacific(2026, 7, 23).astimezone(UTC)),
+        ]
+
+    def test_no_last_reset_when_the_day_is_not_published_yet(self):
+        """Published data lags the wall clock: no value, so no reset."""
+        intervals = [_pacific_hour((2026, 7, 22), 9, 30.0, 6.0)]
+        with freeze_time(_pacific(2026, 7, 24, 12)):
+            for cls in (*_YESTERDAY_SENSORS, *_CURRENT_SENSORS):
+                sensor = cls(_day_sensor_coordinator(intervals), "abc")
+                assert sensor.native_value is None
+                assert sensor.last_reset is None
+
+    def test_no_last_reset_without_intervals(self):
+        with freeze_time(_pacific(2026, 7, 24, 12)):
+            for cls in (*_YESTERDAY_SENSORS, *_CURRENT_SENSORS):
+                assert cls(_day_sensor_coordinator([]), "abc").last_reset is None
+
+    def test_a_value_less_sensor_next_to_a_valued_one(self):
+        """Compensation needs amounts: kWh-only hours give it no value and no reset."""
+        intervals = [_pacific_hour((2026, 7, 23), 9, 3.0, None)]
+        with freeze_time(_pacific(2026, 7, 24, 12)):
+            energy = PGEYesterdayEnergySensor(_day_sensor_coordinator(intervals), "abc")
+            comp = PGEYesterdayCompensationSensor(_day_sensor_coordinator(intervals), "abc")
+            assert energy.last_reset == _pacific(2026, 7, 23).astimezone(UTC)
+            assert comp.native_value is None
+            assert comp.last_reset is None

@@ -54,7 +54,7 @@ retry_failed_ranges:
 
 reset_import_checkpoint:
   name: Reset import checkpoint
-  description: Clear persisted backfill/checkpoint state for a single entry (does not delete recorder history).
+  description: Forget usage import progress for a single entry (imported and failed days, backfill range, sync status) so the next backfill fetches every day again. Keeps recorder history and the rest of the stored state (bill PDFs, Peak Time Rebate, billing progress).
   fields:
     entry_id:
       name: Config entry ID
@@ -142,7 +142,3 @@ acknowledge_ptr_event:
       required: true
       selector:
         text:
-
-refresh_tariffs:
-  name: Refresh tariff sources
-  description: Check the PGE tariff pages now for a new Time of Day or Basic Service rate. Applies to all entries.

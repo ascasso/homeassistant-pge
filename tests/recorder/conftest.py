@@ -14,6 +14,8 @@ import threading
 import pytest
 from homeassistant.core import HomeAssistant
 
+from tests.recorder.row_counter import RecorderRowCounter
+
 
 @pytest.fixture
 def off_loop_event_sets(hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -38,3 +40,9 @@ def off_loop_event_sets(hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch) ->
 
     monkeypatch.setattr(asyncio.Event, "set", checked_set)
     return calls
+
+
+@pytest.fixture
+def recorder_rows(monkeypatch: pytest.MonkeyPatch) -> RecorderRowCounter:
+    """Count statistic rows the import path writes and reads (see ``row_counter``)."""
+    return RecorderRowCounter.install(monkeypatch)

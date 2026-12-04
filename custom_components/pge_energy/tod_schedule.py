@@ -6,18 +6,22 @@ Pure functions (no Home Assistant imports) that answer:
   including observed shifts.
 - :func:`period_at` — the E-TOU period for a Pacific local date/time.
 - :func:`next_transition` — when the current period next changes.
-- :func:`rate_for_period` — offline default price for a period.
 
 E-TOU (Oregon residential) weekday windows (all times Pacific):
     off-peak [21:00, 07:00), mid-peak [07:00, 17:00), on-peak [17:00, 21:00).
 
 Off-peak days — Saturday, Sunday, and observed holidays — are off-peak all day.
 
-The E-TOU calendar and default prices are adapted from the MIT-licensed
-"PGE Time-of-Day Price" integration by LJspice
-(https://github.com/LJspice/PGE-Pricing-HASS) — see the MIT attribution in
-``const.py``. All times are Pacific (America/Los_Angeles); callers must pass
-Pacific-local ``datetime`` / ``date`` / ``time`` values (see
+Prices are not here: they live in the effective-dated catalog in
+:mod:`custom_components.pge_energy.tod_tariff`, which ships with releases.
+
+Attribution: the E-TOU calendar (weekday windows, weekend/holiday off-peak
+days, observed holidays) is adapted from the MIT-licensed "PGE Time-of-Day
+Price" Home Assistant integration by LJspice
+(https://github.com/LJspice/PGE-Pricing-HASS), licensed under the MIT License.
+
+All times are Pacific (America/Los_Angeles); callers must pass Pacific-local
+``datetime`` / ``date`` / ``time`` values (see
 :mod:`custom_components.pge_energy.time_util`).
 """
 
@@ -27,7 +31,7 @@ import calendar
 from datetime import date, datetime, time, timedelta
 from functools import cache
 
-from .const import DEFAULT_TOD_RATES, E_TOU_PERIODS, TodPeriod
+from .const import E_TOU_PERIODS, TodPeriod
 
 # Fixed-date holidays that PGE observes (shifted when they fall on a weekend).
 _FIXED_HOLIDAYS: tuple[tuple[int, int], ...] = (
@@ -107,11 +111,6 @@ def period_at(day: date, t: time) -> TodPeriod:
     return windows[-1][2]
 
 
-def rate_for_period(period: TodPeriod) -> float:
-    """Offline default price (USD/kWh) for an E-TOU period."""
-    return float(DEFAULT_TOD_RATES.get(period.value, 0.0))
-
-
 def next_transition(dt: datetime) -> tuple[TodPeriod, datetime]:
     """Next period change strictly after *dt*.
 
@@ -176,5 +175,4 @@ __all__ = [
     "is_off_peak_day",
     "next_transition",
     "period_at",
-    "rate_for_period",
 ]

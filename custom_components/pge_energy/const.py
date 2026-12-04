@@ -2,7 +2,7 @@ from datetime import date, timedelta
 from enum import StrEnum
 
 DOMAIN = "pge_energy"
-VERSION = "0.13.0"
+VERSION = "0.14.0"
 PLATFORMS = ["sensor", "binary_sensor"]
 
 # Custom panel (registered once per HA instance, not per entry).
@@ -54,7 +54,6 @@ CONF_HISTORY_MODE = "history_mode"
 CONF_HISTORY_START_DATE = "history_start_date"
 CONF_API_HOST = "api_host"
 PGE_API_HOST_ENV = "PGE_API_HOST"
-PGE_API_HOST_ALLOW_FOREIGN_ENV = "PGE_API_HOST_ALLOW_FOREIGN"
 
 
 class HistoryMode(StrEnum):
@@ -105,36 +104,18 @@ ENTITY_UNIQUE_TOD_PRICE = "tod_price"
 ENTITY_UNIQUE_TOD_VS_BASIC_SAVINGS = "tod_vs_basic_savings"
 
 # Per-entry TOD configuration (options flow / WS save). Blank/unset overrides
-# fall through to portal cache then defaults.
+# fall through to the bundled rate catalog in tod_tariff.py.
 CONF_TOD_RATE_OFF_PEAK = "tod_rate_off_peak"
 CONF_TOD_RATE_MID_PEAK = "tod_rate_mid_peak"
 CONF_TOD_RATE_ON_PEAK = "tod_rate_on_peak"
 CONF_TOD_RATE_BASIC_SERVICE = "tod_rate_basic_service"
 
-# rate_source attribute values on the TOD sensors.
+# rate_source attribute values on the TOD sensors. ``catalog`` is the bundled
+# row effective today; ``default`` is the earliest row, used only when the date
+# is before every row (a wrong clock).
 RATE_SOURCE_OVERRIDE = "override"
-RATE_SOURCE_PORTAL = "portal"
+RATE_SOURCE_CATALOG = "catalog"
 RATE_SOURCE_DEFAULT = "default"
-
-# ---------------------------------------------------------------
-# Time of Day default rates (offline fallback).
-#
-# The E-TOU calendar (weekday windows, weekend/holiday off-peak days, observed
-# holidays) and the default prices are adapted from the MIT-licensed
-# "PGE Time-of-Day Price" Home Assistant integration by LJspice
-# (https://github.com/LJspice/PGE-Pricing-HASS), licensed under the MIT License.
-# These defaults (marketing FAQ rates) are only used when no portal rate card is
-# discoverable and the user has not configured an override — best-effort and
-# labelled "defaults" (not "official") in the UI.
-# ---------------------------------------------------------------
-DEFAULT_TOD_RATES: dict[str, float] = {
-    TodPeriod.OFF_PEAK.value: 0.0893,
-    TodPeriod.MID_PEAK.value: 0.1670,
-    TodPeriod.ON_PEAK.value: 0.4313,
-}
-# NOTE: DEFAULT_BASIC_RATE removed in v0.10.0 — replaced by effective-dated
-# BasicComparisonRow catalog in tod_tariff.py.  Every Basic value now comes from
-# a source-backed effective-dated comparison rate or an explicit override.
 
 # Portal rate-plan identifiers observed in the GQL responses.
 RATE_PLAN_TOU = "TOU"
@@ -229,7 +210,7 @@ STATISTIC_ID_SUFFIX_COST = "_cost"
 STATISTIC_ID_SUFFIX_COMPENSATION = "_compensation"
 STATISTIC_ID_SUFFIX_TEMPERATURE = "_temperature"
 
-# Billing / programs long-term statistic id suffixes (external + mirrored).
+# Billing / programs long-term statistic id suffixes (external).
 STATISTIC_ID_SUFFIX_ACCOUNT_BALANCE = "_account_balance"
 STATISTIC_ID_SUFFIX_AMOUNT_DUE = "_amount_due"
 STATISTIC_ID_SUFFIX_BILL_AMOUNT = "_bill_amount"
@@ -240,8 +221,8 @@ STATISTIC_ID_SUFFIX_YTD_PROGRAM_SAVINGS = "_ytd_program_savings"
 STATISTIC_ID_SUFFIX_LAST_PAYMENT_AMOUNT = "_last_payment_amount"
 
 # Entity unique-id suffixes (entity_id ≈ sensor.pge_<account>_<name>).
-# Long-term history for energy/cost/temperature is mirrored onto these entity
-# statistic_ids in addition to external pge_energy:… statistics.
+# Home Assistant alone compiles these entities' statistics; the integration
+# writes only the external pge_energy:… statistics (fork issues 35 and 52).
 # Friendly names stay distinct from external Energy labels (issue #37).
 ENTITY_NAME_LIFETIME_IMPORT = "Lifetime import"
 ENTITY_NAME_LIFETIME_EXPORT = "Lifetime export"
@@ -339,21 +320,14 @@ DEFAULT_BILL_PDF_RETENTION = "latest"
 CONF_BILL_PDF_ROLLING_COUNT = "bill_pdf_rolling_count"
 DEFAULT_BILL_PDF_ROLLING_COUNT = 12
 # Apigee origins. Preferred host is first. Paths below attach to whichever
-# origin the resolver marks active. See docs/DATA_CONTRACT.md.
+# origin the resolver marks active. Tokens go only to these hosts or to an
+# operator pin on PGE_API_HOST_SUFFIX (fork issues 7 and 8). See
+# docs/DATA_CONTRACT.md.
 # https://github.com/spencerthayer/homeassistant-pge/pull/39
 PGE_API_HOST_SUFFIX = ".portlandgeneral.com"
 PGE_API_HOSTS: tuple[str, ...] = (
     "https://api.portlandgeneral.com",
     "https://apix.portlandgeneral.com",
-)
-PGE_API_HOST_LABELS: tuple[str, ...] = (
-    "api",
-    "apix",
-    "api-gw",
-    "gw",
-    "portal",
-    "mobile",
-    "edge",
 )
 PGE_API_TOKEN_PATH = "/pg-token-implicit-aws/token"
 PGE_API_GRAPHQL_PATH = "/pge-graphql"
@@ -364,8 +338,6 @@ PGE_PORTAL_REFERER = "https://portlandgeneral.com/"
 PGE_WIDGET_ORIGIN = "https://widget.portlandgeneral.com"
 PGE_WIDGET_REFERER = "https://widget.portlandgeneral.com/"
 PGE_TOD_PAGE_URL = "https://portlandgeneral.com/about/info/pricing-plans/time-of-day"
-PGE_TOD_PAGE_DATA_URL = "https://portlandgeneral.com/page-data/about/info/pricing-plans/time-of-day/page-data.json"
-PGE_TARIFF_PAGE_DATA_URL = "https://portlandgeneral.com/page-data/about/info/rates-and-regulatory/tariff/page-data.json"
 BILL_PDF_MAX_BYTES = 10 * 1024 * 1024
 # Retained bill PDFs are served only by an authenticated, admin-only view at
 # ``BILL_PDF_URL_BASE/<entry_id>/<YYYY-MM-DD_form.pdf>``. The panel opens one

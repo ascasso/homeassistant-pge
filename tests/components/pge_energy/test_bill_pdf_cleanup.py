@@ -115,14 +115,14 @@ async def _run(registry, recorder, store, **patches):
     # fails here as it would on a real instance (issue 61).
     hass = MagicMock(spec=HomeAssistant)
     hass.loop = asyncio.get_running_loop()
+    save = AsyncMock()
     with (
         patch.object(bill_pdf_cleanup.er, "async_get", return_value=registry),
         patch.object(bill_pdf_cleanup, "get_instance", return_value=recorder),
-        patch.object(bill_pdf_cleanup, "async_save_import_state", AsyncMock()) as save,
         patch.object(bill_pdf_cleanup.asyncio, "Event", ThreadCheckedEvent),
         patch.object(bill_pdf_cleanup, "CLEAR_TIMEOUT_SECONDS", patches.get("timeout", 5.0)),
     ):
-        ok = await async_remove_bill_pdf_parse_artifacts(hass, entry_id="entry1", account_key=KEY, store=store)
+        ok = await async_remove_bill_pdf_parse_artifacts(hass, save_store=save, account_key=KEY, store=store)
     return ok, save
 
 
@@ -218,7 +218,8 @@ async def test_no_sensor_is_created_under_a_bill_pdf_unique_id(download_bill_pdf
     coordinator.account_key = KEY
     coordinator.entry = entry
     hass = MagicMock(spec=HomeAssistant)
-    hass.data = {DOMAIN: {entry.entry_id: coordinator}}
+    entry.runtime_data = coordinator
+    hass.data = {}
     added: list = []
 
     await sensor_platform.async_setup_entry(hass, entry, added.extend)

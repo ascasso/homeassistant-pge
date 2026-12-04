@@ -16,16 +16,42 @@
 - Passwords
 - MFA codes (not supported; still never log if observed)
 
+## Where tokens go
+
+The Cognito ID token, the Apigee bearer, and account data go only to `api.portlandgeneral.com`, `apix.portlandgeneral.com`, or the operator's pin (`PGE_API_HOST` or Configure, Sync settings, API host), which must be an `https` origin under `portlandgeneral.com`. No other host is tried or accepted (fork issues 7 and 8).
+
+## Outbound requests
+
+Requests to PGE and Cognito never follow redirects (`allow_redirects=False`), so a password, refresh token, ID token, or bearer token never goes to a host named in a `Location` header. A 3xx answer is a host failure. The log names only the status and the target hostname.
+
 ## Storage
 
 | Data                                 | Location         | Notes                                                                      |
 | ------------------------------------ | ---------------- | -------------------------------------------------------------------------- |
-| Email / password or refresh secret   | HA config entry  | HA’s storage trust boundary                                                |
-| Short-lived access token             | Memory preferred | Persist only when renewal requires it                                      |
+| Email, password, refresh token       | HA config entry  | Not encrypted; see [Credentials at rest](#credentials-at-rest)             |
+| Short-lived access token             | HA config entry  | Written back after each renewal; not encrypted                             |
 | Immutable `account_key`              | HA config entry  | Not derived from renewable person IDs                                      |
 | Encrypted account / premise / SA ids | HA config entry  | Opaque portal identifiers for billing/programs; redact in diagnostics/logs |
 | Import/backfill state                | HA `Store`       | No secrets; includes billing ledger offset checkpoint                      |
 | Statistics                           | HA recorder      | Cumulative energy/cost + billing mean/sum series                           |
+
+## Credentials at rest
+
+The PGE email, password and refresh token are stored in the Home Assistant config entry, in the file `.storage/core.config_entries`. The file is not encrypted. Every Home Assistant integration keeps its config entry data this way. The short-lived access token is stored there too.
+
+The file is in the config folder, and every Home Assistant backup includes the config folder. Anyone who can read the config folder, or a backup of it, can log in to the PGE account.
+
+What to do:
+
+- Keep backups encrypted. Home Assistant encrypts backups by default, and a backup location can turn that off. Check the setting for each location, and keep the encryption key (the emergency kit) somewhere safe and apart from the backups. A backup downloaded from the Home Assistant backup page is decrypted on the fly, so keep that file private or download it encrypted. See [Backups](https://www.home-assistant.io/common-tasks/general/backups/).
+- Restrict who can read the config folder and the backup storage.
+- Use a PGE password that you use nowhere else.
+
+Diagnostics redact these fields (see below), so a diagnostics download does not carry them.
+
+## No MFA
+
+The integration cannot answer an MFA or CAPTCHA challenge, so the PGE account must have MFA switched off. The password alone then opens the PGE account. Use a long, unique password for it, and see [Credentials at rest](#credentials-at-rest) for how the password is kept.
 
 ## Diagnostics redaction
 
@@ -45,13 +71,14 @@ A bill PDF holds the customer name, service address, account number, usage, and 
 
 - Static HTTP paths `/pge_energy_frontend/` and `/pge_energy_brand/` are unauthenticated (HA static-path default). They serve **only** the panel ES modules, vendored Apache ECharts, and bundled brand images — never Python sources, Store data, or credentials. Two prefixes are used so the integration package root is never exposed.
 - Sidebar panel `/pge` and websocket commands `pge_energy/accounts` / `pge_energy/sync/subscribe` / `pge_energy/bill_pdf/sign` require an **admin** Home Assistant user.
-- Every `pge_energy` service is registered with `async_register_admin_service`, so a signed-in non-admin user, or a stolen non-admin token, cannot call it (Home Assistant answers `Unauthorized`). That covers `refresh` (each refresh logs in to PGE with the stored password), `backfill`, `reset_import_checkpoint`, the bill PDF services, the Peak Time Rebate services, and `refresh_tariffs`. A call with no user in its context, as an automation or script run by Home Assistant makes it, is allowed.
+- Every `pge_energy` service is registered with `async_register_admin_service`, so a signed-in non-admin user, or a stolen non-admin token, cannot call it (Home Assistant answers `Unauthorized`). That covers `refresh` (each refresh logs in to PGE with the stored password), `backfill`, `reset_import_checkpoint`, the bill PDF services, and the Peak Time Rebate services. A call with no user in its context, as an automation or script run by Home Assistant makes it, is allowed.
 - Websocket payloads are credential-free (account_key, entity/statistic ids, sync progress, options). No password, bearer token, refresh secret, or encrypted person/account/premise/SA ids.
 
 ## Credential revocation
 
 1. Change the PGE portal password (and revoke sessions if the portal offers that).
 2. Remove the integration from Home Assistant.
+3. Older Home Assistant backups still hold the old password and refresh token. Keep them private after the change: a password change alone may not end the session that refresh token belongs to.
 
 ## Options / reauth
 

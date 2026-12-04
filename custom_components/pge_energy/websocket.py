@@ -8,8 +8,9 @@ from typing import Any
 import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.components.http.auth import async_sign_path
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 
 from .bill_pdf_view import retained_bill_pdf_url
 from .const import (
@@ -121,16 +122,17 @@ from .const import (
     STATISTIC_ID_SUFFIX_YTD_PROGRAM_SAVINGS,
     WS_SETUP_KEY,
 )
-from .coordinator import PGECoordinator
+from .coordinator import PGECoordinator, loaded_coordinators
 from .device_lookup import async_device_for_entry
 from .options import get_entry_option
-from .tod_pricing import (
-    resolve_basic_from_catalog,
-    tod_overrides_from_entry,
-)
-from .tod_tariff import serialize_tariff_catalogs
+from .tod_pricing import tod_overrides_from_entry
+from .tod_tariff import bundled_basic_rows, bundled_tod_rows, serialize_tariff_catalogs
 
 _LOGGER = logging.getLogger(__name__)
+
+# Dispatcher signals that let an open sync subscription follow an entry reload.
+SIGNAL_ENTRY_SETUP = f"{DOMAIN}_entry_setup"
+SIGNAL_ENTRY_UNLOADED = f"{DOMAIN}_entry_unloaded"
 
 _SENSOR_ROLES: dict[str, str] = {
     "energy": ENTITY_UNIQUE_ENERGY,
@@ -309,12 +311,11 @@ def _tod_enrolled_from_programs(programs_snap: object | None) -> bool | None:
 
 @callback
 def _tod_payload(coordinator: PGECoordinator) -> dict[str, Any]:
-    """Effective E-TOU period/rates/sources + portal snapshot + catalog data for the panel."""
+    """Effective E-TOU period/rates/sources + savings + the bundled rate catalog for the panel."""
     tod = coordinator.tod
     rate_card = tod.rate_card
-    snapshot = coordinator.tod_snapshot
-    savings_total = snapshot.savings_total if snapshot is not None else None
-    savings_source: str | None = "pricing_plan" if savings_total is not None else None
+    savings_total: float | None = None
+    savings_source: str | None = None
     rate_compare = coordinator.rate_compare_snapshot
     rate_compare_payload: dict[str, Any] | None = None
     if rate_compare is not None and rate_compare.has_data:
@@ -325,33 +326,15 @@ def _tod_payload(coordinator: PGECoordinator) -> dict[str, Any]:
             "comparison_period": rate_compare.comparison_period,
             "fetched_at": rate_compare.fetched_at.isoformat() if rate_compare.fetched_at else None,
         }
-        if savings_total is None and rate_compare.savings is not None:
+        if rate_compare.savings is not None:
             savings_total = rate_compare.savings
             savings_source = "rate_compare"
 
     enrolled = _tod_enrolled_from_programs(coordinator.programs_snapshot)
 
-    # Effective-dated catalog data from the domain tariff updater.
-    hass = coordinator.hass
-    tariff_key = f"{DOMAIN}_tariff_updater"
-    tariff_coord = hass.data.get(DOMAIN, {}).get(tariff_key)
-    tod_rows = tariff_coord.tod_rows if tariff_coord else []
-    basic_rows = tariff_coord.basic_rows if tariff_coord else []
-
-    # Serialize catalogs for the panel.
-    catalogs_payload = serialize_tariff_catalogs(tod_rows, basic_rows)
-
-    # Tariff updater status.
-    tariff_status: dict[str, Any] = {}
-    if tariff_coord is not None:
-        sd = tariff_coord.store_data
-        tariff_status = {
-            "last_attempt": sd.last_attempt,
-            "last_success": sd.last_success,
-            "next_check": sd.next_retry,
-            "is_stale": tariff_coord.is_stale,
-            "last_error": sd.last_error,
-        }
+    # The bundled effective-dated catalog (rates ship with releases, fork
+    # issue 50); the panel prices each hour with the row effective that day.
+    catalogs_payload = serialize_tariff_catalogs(bundled_tod_rows(), bundled_basic_rows())
 
     # Manual override validity check — "entire_range" only when all three TOD
     # periods and basic_service have overrides (estimator requires all four).
@@ -359,9 +342,6 @@ def _tod_payload(coordinator: PGECoordinator) -> dict[str, Any]:
     override_valid = {k: v for k, v in overrides.items() if isinstance(v, (int, float)) and v > 0}
     has_all_tod_overrides = all(p in override_valid for p in ("off_peak", "mid_peak", "on_peak"))
     has_all_overrides = has_all_tod_overrides and "basic_service" in override_valid
-
-    # Resolve basic comparison rate from catalog.
-    basic_rate_val, basic_src, basic_eff, basic_basis, basic_exc = resolve_basic_from_catalog(overrides, basic_rows)
 
     return {
         "period": tod.period.value,
@@ -376,18 +356,14 @@ def _tod_payload(coordinator: PGECoordinator) -> dict[str, Any]:
         "savings_total": savings_total,
         "savings_source": savings_source,
         "rate_compare": rate_compare_payload,
-        "portal_fetched_at": (
-            snapshot.fetched_at.isoformat() if snapshot is not None and snapshot.fetched_at else None
-        ),
         # New fields for v0.10.0
         "enrolled": enrolled,
         "catalogs": catalogs_payload,
-        "tariff_status": tariff_status,
-        "basic_comparison_rate": basic_rate_val,
-        "basic_comparison_source": basic_src,
-        "basic_comparison_effective_from": basic_eff,
-        "basic_comparison_component_basis": basic_basis,
-        "basic_comparison_exclusions": basic_exc,
+        "basic_comparison_rate": rate_card.basic_rate,
+        "basic_comparison_source": rate_card.basic_source,
+        "basic_comparison_effective_from": rate_card.basic_effective_from,
+        "basic_comparison_component_basis": rate_card.basic_component_basis,
+        "basic_comparison_exclusions": rate_card.basic_exclusions,
         "override_rates": override_valid,
         "override_scope": "entire_range" if has_all_overrides else None,
     }
@@ -427,13 +403,26 @@ def websocket_accounts(
     msg: dict[str, Any],
 ) -> None:
     """Return credential-free account metadata for every loaded entry."""
-    domain_data = hass.data.get(DOMAIN, {})
     accounts = [
-        _account_payload(hass, entry_id, coordinator)
-        for entry_id, coordinator in domain_data.items()
-        if isinstance(coordinator, PGECoordinator)
+        _account_payload(hass, entry_id, coordinator) for entry_id, coordinator in loaded_coordinators(hass).items()
     ]
     connection.send_result(msg["id"], {"accounts": accounts})
+
+
+@callback
+def async_announce_entry_setup(hass: HomeAssistant, entry_id: str, coordinator: PGECoordinator) -> None:
+    """Tell open sync subscriptions that an entry was set up (or set up again).
+
+    Sent at the end of a successful ``async_setup_entry``, while the entry is
+    still in SETUP_IN_PROGRESS, so the coordinator travels with the signal.
+    """
+    async_dispatcher_send(hass, SIGNAL_ENTRY_SETUP, entry_id, coordinator)
+
+
+@callback
+def async_announce_entry_unloaded(hass: HomeAssistant, entry_id: str) -> None:
+    """Tell open sync subscriptions that an entry was unloaded."""
+    async_dispatcher_send(hass, SIGNAL_ENTRY_UNLOADED, entry_id)
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/sync/subscribe"})
@@ -444,31 +433,64 @@ def websocket_sync_subscribe(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Push sync progress for all entries; tears down on connection close."""
-    domain_data = hass.data.get(DOMAIN, {})
-    unsubs: list[Any] = []
+    """Push sync progress for all entries; follows reloads; tears down on close.
 
-    def _push_all() -> None:
-        payload = {
-            "entries": [
-                _sync_payload(entry_id, coordinator)
-                for entry_id, coordinator in hass.data.get(DOMAIN, {}).items()
-                if isinstance(coordinator, PGECoordinator)
-            ]
-        }
+    A reload replaces the entry's coordinator, so the subscription listens for
+    the setup and unload signals and moves its listener with the entry. A
+    retired coordinator keeps no listener from here.
+    """
+    # entry id -> (coordinator listened to, its remove-listener callback)
+    attached: dict[str, tuple[PGECoordinator, CALLBACK_TYPE]] = {}
+    closed = False
+
+    def _push(coordinators: dict[str, PGECoordinator]) -> None:
+        payload = {"entries": [_sync_payload(entry_id, coordinator) for entry_id, coordinator in coordinators.items()]}
         connection.send_message(websocket_api.event_message(msg["id"], payload))
 
-    for entry_id, coordinator in domain_data.items():
-        if not isinstance(coordinator, PGECoordinator):
-            continue
-        # Capture entry_id for the closure even though we push all entries.
-        _ = entry_id
-        unsubs.append(coordinator.async_add_listener(_push_all))
+    def _push_all() -> None:
+        _push({entry_id: coordinator for entry_id, (coordinator, _unsub) in attached.items()})
+
+    def _detach(entry_id: str) -> None:
+        current = attached.pop(entry_id, None)
+        if current is not None:
+            current[1]()
+
+    def _attach(entry_id: str, coordinator: PGECoordinator) -> None:
+        current = attached.get(entry_id)
+        if current is not None and current[0] is coordinator:
+            return
+        _detach(entry_id)
+        attached[entry_id] = (coordinator, coordinator.async_add_listener(_push_all))
+
+    @callback
+    def _on_entry_setup(entry_id: str, coordinator: PGECoordinator) -> None:
+        if closed:
+            return
+        _attach(entry_id, coordinator)
+        # The entry is not LOADED yet, so send its snapshot directly. The panel
+        # merges snapshots by entry id.
+        _push({entry_id: coordinator})
+
+    @callback
+    def _on_entry_unloaded(entry_id: str) -> None:
+        if not closed:
+            _detach(entry_id)
+
+    for entry_id, coordinator in loaded_coordinators(hass).items():
+        _attach(entry_id, coordinator)
+    setup_unsub = async_dispatcher_connect(hass, SIGNAL_ENTRY_SETUP, _on_entry_setup)
+    unloaded_unsub = async_dispatcher_connect(hass, SIGNAL_ENTRY_UNLOADED, _on_entry_unloaded)
 
     @callback
     def _unsubscribe() -> None:
-        for unsub in unsubs:
-            unsub()
+        nonlocal closed
+        if closed:
+            return
+        closed = True
+        setup_unsub()
+        unloaded_unsub()
+        for entry_id in list(attached):
+            _detach(entry_id)
 
     connection.subscriptions[msg["id"]] = _unsubscribe
     connection.send_result(msg["id"])

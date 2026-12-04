@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 
 from custom_components.pge_energy import panel as panel_module
 from custom_components.pge_energy.const import (
@@ -26,6 +27,7 @@ from custom_components.pge_energy.panel import (
     async_teardown_panel,
 )
 from custom_components.pge_energy.panel_settings import PanelSettings, default_panel_settings
+from tests.loaded_entries import add_loaded_entry
 
 
 def test_panel_module_does_not_touch_frontend_user_sidebar_store():
@@ -202,7 +204,7 @@ async def test_unload_tears_down_panel_when_last_entry():
     from custom_components.pge_energy import async_unload_entry
 
     hass = MagicMock()
-    hass.data = {DOMAIN: {}, PANEL_SETUP_KEY: True}
+    hass.data = {PANEL_SETUP_KEY: True}
     hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
     hass.services.async_remove = MagicMock()
     hass.services.has_service = MagicMock(return_value=True)
@@ -216,7 +218,8 @@ async def test_unload_tears_down_panel_when_last_entry():
     auth.auth_mode = "credential"
     client = MagicMock()
     coord = PGECoordinator(hass, entry, auth, client)
-    hass.data[DOMAIN][entry.entry_id] = coord
+    # Home Assistant marks the entry unloading before it calls unload.
+    add_loaded_entry(hass, coord, state=ConfigEntryState.UNLOAD_IN_PROGRESS)
 
     with patch("custom_components.pge_energy.panel.frontend.async_remove_panel") as remove:
         ok = await async_unload_entry(hass, entry)
@@ -230,7 +233,6 @@ async def test_unload_tears_down_panel_when_last_entry():
         "backfill",
         "retry_failed_ranges",
         "reset_import_checkpoint",
-        "refresh_tariffs",
         "set_ptr_event",
         "clear_ptr_event",
         "acknowledge_ptr_event",

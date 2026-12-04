@@ -4,14 +4,13 @@ import asyncio
 import logging
 import math
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from typing import Any
 
 from homeassistant.components.recorder import get_instance
-from homeassistant.components.recorder.const import DOMAIN as RECORDER_DOMAIN
 from homeassistant.components.recorder.models.statistics import StatisticMetaData
 from homeassistant.components.recorder.statistics import (
     StatisticMeanType,
@@ -20,9 +19,7 @@ from homeassistant.components.recorder.statistics import (
     get_metadata,
     statistics_during_period,
 )
-from homeassistant.components.recorder.statistics import (
-    async_import_statistics as ha_async_import_statistics,
-)
+from homeassistant.components.recorder.tasks import SynchronizeTask
 from homeassistant.const import UnitOfEnergy, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
@@ -33,11 +30,6 @@ from .const import (
     COARSE_TIER_MONTHLY,
     DEFAULT_HISTORY_FLOOR,
     DOMAIN,
-    ENTITY_NAME_LIFETIME_COMPENSATION,
-    ENTITY_NAME_LIFETIME_COST,
-    ENTITY_NAME_LIFETIME_EXPORT,
-    ENTITY_NAME_LIFETIME_IMPORT,
-    ENTITY_NAME_OUTDOOR_TEMPERATURE,
     ENTITY_UNIQUE_COMPENSATION,
     ENTITY_UNIQUE_COST,
     ENTITY_UNIQUE_ENERGY,
@@ -56,7 +48,7 @@ from .const import (
 )
 from .models import UsageInterval, UsageResolution
 from .options import pge_display_name
-from .store import ImportStoreData, async_save_import_state
+from .store import ImportStoreData, SaveStore
 from .time_util import PGE_TZ, local_day_bounds, today_local
 from .usage_direction import split_signed_usage
 
@@ -265,29 +257,6 @@ def _statistic_display_name(
     return f"{base} grid consumption"
 
 
-def _entity_statistic_name(
-    *,
-    cost: bool = False,
-    temperature: bool = False,
-    return_energy: bool = False,
-    compensation: bool = False,
-) -> str:
-    """Label for the mirrored sensor statistic.
-
-    Must not match ``_statistic_display_name``. Home Assistant Energy lists both
-    series, and a shared title is how issue #37 picked the sensor by mistake.
-    """
-    if cost:
-        return ENTITY_NAME_LIFETIME_COST
-    if compensation:
-        return ENTITY_NAME_LIFETIME_COMPENSATION
-    if return_energy:
-        return ENTITY_NAME_LIFETIME_EXPORT
-    if temperature:
-        return ENTITY_NAME_OUTDOOR_TEMPERATURE
-    return ENTITY_NAME_LIFETIME_IMPORT
-
-
 def _as_utc_datetime(value: Any) -> datetime | None:
     """Normalize recorder/API starts to aware UTC datetimes."""
     if value is None:
@@ -377,99 +346,6 @@ def _build_temperature_metadata(account_key: str, account_id: str | None = None)
         unit_class="temperature",
         unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
     )
-
-
-def _build_entity_consumption_metadata(entity_id: str, name: str) -> StatisticMetaData:
-    """Recorder-linked energy statistics for a sensor entity_id."""
-    return StatisticMetaData(
-        has_mean=False,
-        mean_type=StatisticMeanType.NONE,
-        has_sum=True,
-        name=name,
-        source=RECORDER_DOMAIN,
-        statistic_id=entity_id,
-        unit_class="energy",
-        unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-    )
-
-
-def _build_entity_cost_metadata(entity_id: str, name: str) -> StatisticMetaData:
-    return StatisticMetaData(
-        has_mean=False,
-        mean_type=StatisticMeanType.NONE,
-        has_sum=True,
-        name=name,
-        source=RECORDER_DOMAIN,
-        statistic_id=entity_id,
-        unit_class=None,
-        unit_of_measurement="USD",
-    )
-
-
-def _build_entity_return_metadata(entity_id: str, name: str) -> StatisticMetaData:
-    return _build_entity_consumption_metadata(entity_id, name)
-
-
-def _build_entity_compensation_metadata(entity_id: str, name: str) -> StatisticMetaData:
-    return _build_entity_cost_metadata(entity_id, name)
-
-
-def _build_entity_temperature_metadata(entity_id: str, name: str) -> StatisticMetaData:
-    return StatisticMetaData(
-        has_mean=True,
-        mean_type=StatisticMeanType.ARITHMETIC,
-        has_sum=False,
-        name=name,
-        source=RECORDER_DOMAIN,
-        statistic_id=entity_id,
-        unit_class="temperature",
-        unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
-    )
-
-
-def _async_mirror_entity_statistics(
-    hass: HomeAssistant,
-    *,
-    account_key: str,
-    unique_suffix: str,
-    entity_metadata: StatisticMetaData,
-    stats: list[dict],
-) -> None:
-    """Copy the same hourly rows onto the sensor's recorder statistic_id.
-
-    Only mirror rows HA Core has already compiled. ``compile_statistics``
-    finalizes hour H ~5-10 min after it closes (the 5-min slot at H+55), and a
-    mirror row written before that plain-INSERTs collides on
-    ``UNIQUE(statistics.metadata_id, statistics.start_ts)``, which HA logs as
-    "Blocked attempt to insert duplicated statistic rows". Exclude the current
-    hour and the last two closed hours; the row is picked up on the next cycle
-    once it ages past the cutoff. The newest compiled slot at any poll time is
-    the last-closed hour, so the cutoff leaves >=~1h of margin for recorder
-    backlog.
-    """
-    if not stats:
-        return
-    cutoff = dt_util.utcnow().replace(minute=0, second=0, microsecond=0) - timedelta(hours=2)
-    stats = [s for s in stats if _as_utc_datetime(s["start"]) < cutoff]
-    if not stats:
-        _LOGGER.info(
-            "Skip entity stats mirror for %s_%s — newest rows not yet finalized by compile_statistics",
-            account_key[:8],
-            unique_suffix,
-        )
-        return
-    entity_id = async_resolve_sensor_entity_id(hass, account_key, unique_suffix)
-    if entity_id is None:
-        _LOGGER.debug(
-            "Skip entity stats mirror for %s_%s — sensor not registered yet",
-            account_key[:8],
-            unique_suffix,
-        )
-        return
-    # Ensure statistic_id matches the live entity_id (may differ from suggestion).
-    metadata = {**entity_metadata, "statistic_id": entity_id}
-    ha_async_import_statistics(hass, metadata, stats)
-    _LOGGER.debug("Mirrored %s rows onto entity statistic %s", len(stats), entity_id)
 
 
 def _stat_row(
@@ -819,6 +695,10 @@ async def _async_get_stats_map(
     return mapped
 
 
+_ANCHOR_FLOOR = datetime(2019, 1, 1, tzinfo=UTC)
+_ANCHOR_LOOKBACKS: tuple[timedelta | None, ...] = (timedelta(days=1), timedelta(days=40), None)
+
+
 async def _async_anchor_sum(
     hass: HomeAssistant,
     statistic_id: str,
@@ -835,25 +715,50 @@ async def _async_anchor_sum(
     if last_start < changed_from:
         return last_sum
 
-    # Otherwise load [epoch_floor, changed_from) and take the latest predecessor.
-    lookback_start = datetime(2019, 1, 1, tzinfo=UTC)
-    existing = await _async_get_stats_map(hass, statistic_id, lookback_start, changed_from)
-    predecessors = [s for s in existing if s < changed_from]
-    if not predecessors:
-        return 0.0
-    last_pred = max(predecessors)
-    return float(existing[last_pred]["sum"])
+    # Otherwise look back in growing windows ending at changed_from, so a poll
+    # does not read all stored history. 40 days covers a MONTHLY total on the
+    # 1st followed by an empty month; the last window is the whole history.
+    for lookback in _ANCHOR_LOOKBACKS:
+        lookback_start = _ANCHOR_FLOOR if lookback is None else max(_ANCHOR_FLOOR, changed_from - lookback)
+        existing = await _async_get_stats_map(hass, statistic_id, lookback_start, changed_from)
+        predecessors = [s for s in existing if s < changed_from]
+        if predecessors:
+            return float(existing[max(predecessors)]["sum"])
+        if lookback_start == _ANCHOR_FLOOR:
+            break
+    return 0.0
 
 
-async def async_wait_recorder_queue(hass: HomeAssistant) -> None:
-    """Block until queued recorder tasks (including statistics imports) finish.
+# How long to wait for the recorder to reach a marker queued behind our writes.
+RECORDER_COMMIT_TIMEOUT = 60.0
+
+
+async def async_wait_recorder_queue(hass: HomeAssistant, *, timeout: float = RECORDER_COMMIT_TIMEOUT) -> bool:
+    """Wait until every recorder task queued so far, statistics imports included, has run and committed.
+
+    Queues a ``SynchronizeTask`` marker and awaits it. The recorder's own
+    ``async_block_till_done`` returns at once when its queue is empty, also
+    while its thread is still running the import it just took off the queue
+    (fork issue 106). The marker always queues, and the recorder runs tasks one
+    at a time in order, so it resolves only after that import has committed.
+
+    Returns False when the marker did not run within ``timeout`` (a stuck or
+    stopped recorder), so a caller holding ``import_lock`` cannot wait forever.
 
     Only wait on the recorder instance — never ``hass.async_block_till_done()``.
     That helper waits for every tracked HA task and deadlocks when a scheduled
     poll holds ``import_lock`` while a long-lived backfill task is also tracked
     and waiting on the same lock.
     """
-    await get_instance(hass).async_block_till_done()
+    future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    get_instance(hass).queue_task(SynchronizeTask(future))
+    try:
+        async with asyncio.timeout(timeout):
+            await future
+    except TimeoutError:
+        _LOGGER.warning("Recorder did not reach the queued statistics writes within %.0f s", timeout)
+        return False
+    return True
 
 
 async def async_verify_statistic_states(
@@ -863,11 +768,15 @@ async def async_verify_statistic_states(
     *,
     start: datetime,
     end: datetime,
+    expected_sums: Mapping[datetime, float] | None = None,
 ) -> None:
     """Re-read hour rows and require exact state matches for expected starts.
 
     Distinguishes a missing row (write never landed) from a present row with a
     stale ``state`` (dropped/partial update or infrastructure fault).
+    ``expected_sums`` also checks ``sum`` (relative tolerance 1e-9): Home
+    Assistant swallows a failed row update, and a rewrite that only moves the
+    sum leaves the old state in place.
     """
     if not expected_states:
         return
@@ -888,6 +797,16 @@ async def async_verify_statistic_states(
         if abs(actual - expected) > 1e-9:
             raise RuntimeError(
                 f"Recorder state stale {statistic_id} @ {key.isoformat()}: expected={expected} actual={actual}"
+            )
+    for row_start, expected_sum in (expected_sums or {}).items():
+        key = row_start.astimezone(UTC)
+        row = mapped.get(key)
+        if row is None:
+            raise RuntimeError(f"Recorder row absent {statistic_id} @ {key.isoformat()} (expected sum={expected_sum})")
+        actual_sum = float(row.get("sum") or 0.0)
+        if abs(actual_sum - expected_sum) > 1e-9 * max(1.0, abs(expected_sum)):
+            raise RuntimeError(
+                f"Recorder sum stale {statistic_id} @ {key.isoformat()}: expected={expected_sum} actual={actual_sum}"
             )
 
 
@@ -944,17 +863,20 @@ async def async_ack_external_statistics(
     start: datetime,
     end: datetime,
 ) -> None:
-    """Wait for the recorder queue, verify states, and re-issue the write on mismatch.
+    """Wait until the recorder has committed the write, verify states and sums, and re-issue it on mismatch.
 
     Re-reading alone cannot converge when ``import_statistics`` dropped the job
     (HA swallows SQLAlchemyError inside ``_update_statistics`` and still returns
     success). Each failed verify re-queues ``async_add_external_statistics``.
+    When the recorder did not reach the write in time, the write is still
+    queued, not dropped: the ack fails without queuing another copy.
     """
     if not expected_states:
         return
+    expected_sums = {row["start"].astimezone(UTC): float(row["sum"]) for row in stats if row.get("sum") is not None}
     last_error: Exception | None = None
     for attempt in range(STATISTICS_ACK_WRITE_ATTEMPTS):
-        await async_wait_recorder_queue(hass)
+        committed = await async_wait_recorder_queue(hass)
         try:
             await async_verify_statistic_states(
                 hass,
@@ -962,13 +884,16 @@ async def async_ack_external_statistics(
                 expected_states,
                 start=start,
                 end=end,
+                expected_sums=expected_sums,
             )
             return
         except RuntimeError as exc:
             last_error = exc
+            if not committed:
+                last_error = RuntimeError(f"{exc}; the recorder did not reach the write in time")
+                break
             if attempt + 1 < STATISTICS_ACK_WRITE_ATTEMPTS:
                 async_add_external_statistics(hass, metadata, stats)
-                await asyncio.sleep(0.05)
     assert last_error is not None
     await _async_log_ack_failure_diagnostics(hass, statistic_id, expected_states, last_error)
     raise last_error
@@ -978,25 +903,25 @@ def _expected_from_stats(stats: list[dict]) -> dict[datetime, float]:
     return {row["start"].astimezone(UTC): float(row["state"]) for row in stats}
 
 
-async def async_repair_suffix_sums(
+async def _async_repair_cumulative_suffix(
     hass: HomeAssistant,
     account_key: str,
     dirty_from: datetime,
     *,
-    account_id: str | None = None,
+    account_id: str | None,
+    statistic_suffix: str,
+    metadata_builder: Callable[[str, str | None], StatisticMetaData],
 ) -> None:
-    """Rebuild cumulative sums from dirty_from using stored states only."""
-    consumption_id = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_CONSUMPTION)
-    cost_id = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_COST)
-    last = await _async_get_last_stats(hass, consumption_id)
+    """Rebuild one cumulative series' sums from ``dirty_from`` using stored states."""
+    statistic_id = _get_statistic_id(account_key, statistic_suffix)
+    last = await _async_get_last_stats(hass, statistic_id)
     if last is None or last[1] is None:
         return
-    suffix_end = last[1]
-    existing = await _async_get_stats_map(hass, consumption_id, dirty_from, suffix_end + timedelta(hours=1))
+    end = last[1] + timedelta(hours=1)
+    existing = await _async_get_stats_map(hass, statistic_id, dirty_from, end)
     if not existing:
         return
-    anchor = await _async_anchor_sum(hass, consumption_id, dirty_from)
-    running = anchor
+    running = await _async_anchor_sum(hass, statistic_id, dirty_from)
     stats: list[dict] = []
     expected: dict[datetime, float] = {}
     for start in sorted(existing):
@@ -1006,68 +931,52 @@ async def async_repair_suffix_sums(
         running += state
         stats.append(_stat_row(start, state, running))
         expected[start] = state
-    if stats:
-        cons_meta = _build_consumption_metadata(account_key, account_id)
-        async_add_external_statistics(hass, cons_meta, stats)
-        await async_ack_external_statistics(
-            hass,
-            statistic_id=consumption_id,
-            metadata=cons_meta,
-            stats=stats,
-            expected_states=expected,
-            start=dirty_from,
-            end=suffix_end + timedelta(hours=1),
-        )
-        _async_mirror_entity_statistics(
-            hass,
-            account_key=account_key,
-            unique_suffix=ENTITY_UNIQUE_ENERGY,
-            entity_metadata=_build_entity_consumption_metadata(
-                "sensor._",
-                _entity_statistic_name(),
-            ),
-            stats=stats,
-        )
+    if not stats:
+        return
+    meta = metadata_builder(account_key, account_id)
+    async_add_external_statistics(hass, meta, stats)
+    await async_ack_external_statistics(
+        hass,
+        statistic_id=statistic_id,
+        metadata=meta,
+        stats=stats,
+        expected_states=expected,
+        start=dirty_from,
+        end=end,
+    )
 
-    cost_last = await _async_get_last_stats(hass, cost_id)
-    if cost_last is None or cost_last[1] is None:
-        return
-    cost_existing = await _async_get_stats_map(hass, cost_id, dirty_from, cost_last[1] + timedelta(hours=1))
-    if not cost_existing:
-        return
-    cost_anchor = await _async_anchor_sum(hass, cost_id, dirty_from)
-    cost_running = cost_anchor
-    cost_stats: list[dict] = []
-    cost_expected: dict[datetime, float] = {}
-    for start in sorted(cost_existing):
-        if start < dirty_from:
-            continue
-        state = float(cost_existing[start]["state"])
-        cost_running += state
-        cost_stats.append(_stat_row(start, state, cost_running))
-        cost_expected[start] = state
-    if cost_stats:
-        cost_meta = _build_cost_metadata(account_key, account_id)
-        async_add_external_statistics(hass, cost_meta, cost_stats)
-        _async_mirror_entity_statistics(
-            hass,
-            account_key=account_key,
-            unique_suffix=ENTITY_UNIQUE_COST,
-            entity_metadata=_build_entity_cost_metadata(
-                "sensor._",
-                _entity_statistic_name(cost=True),
-            ),
-            stats=cost_stats,
-        )
-        await async_ack_external_statistics(
-            hass,
-            statistic_id=cost_id,
-            metadata=cost_meta,
-            stats=cost_stats,
-            expected_states=cost_expected,
-            start=dirty_from,
-            end=cost_last[1] + timedelta(hours=1),
-        )
+
+async def async_repair_suffix_sums(
+    hass: HomeAssistant,
+    account_key: str,
+    dirty_from: datetime,
+    *,
+    account_id: str | None = None,
+) -> None:
+    """Rebuild cumulative sums from dirty_from using stored states only.
+
+    Every series with a sum is repaired on its own (an empty or failed series
+    does not skip the others). The first ack failure is raised after all of them ran, so the marker stays.
+    """
+    first_error: RuntimeError | None = None
+    for suffix, builder in (
+        (STATISTIC_ID_SUFFIX_CONSUMPTION, _build_consumption_metadata),
+        (STATISTIC_ID_SUFFIX_RETURN, _build_return_metadata),
+        (STATISTIC_ID_SUFFIX_COST, _build_cost_metadata),
+        (STATISTIC_ID_SUFFIX_COMPENSATION, _build_compensation_metadata),
+    ):
+        try:
+            await _async_repair_cumulative_suffix(
+                hass,
+                account_key,
+                dirty_from,
+                account_id=account_id,
+                statistic_suffix=suffix,
+                metadata_builder=builder,
+            )
+        except RuntimeError as exc:
+            if first_error is None:
+                first_error = exc
 
     # Temperature is mean-only; rewrite dirty window from stored states (no sum rebuild).
     temp_id = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_TEMPERATURE)
@@ -1082,16 +991,6 @@ async def async_repair_suffix_sums(
         if temp_stats:
             temp_meta = _build_temperature_metadata(account_key, account_id)
             async_add_external_statistics(hass, temp_meta, temp_stats)
-            _async_mirror_entity_statistics(
-                hass,
-                account_key=account_key,
-                unique_suffix=ENTITY_UNIQUE_TEMPERATURE,
-                entity_metadata=_build_entity_temperature_metadata(
-                    "sensor._",
-                    _entity_statistic_name(temperature=True),
-                ),
-                stats=temp_stats,
-            )
             await async_ack_external_statistics(
                 hass,
                 statistic_id=temp_id,
@@ -1101,6 +1000,8 @@ async def async_repair_suffix_sums(
                 start=dirty_from,
                 end=temp_last[1] + timedelta(hours=1),
             )
+    if first_error is not None:
+        raise first_error
 
 
 def _hour_slots(day: date) -> list[datetime]:
@@ -1400,7 +1301,7 @@ async def async_migrate_coarse_provenance(
     store: ImportStoreData,
     *,
     include_cost: bool = True,
-    entry_id: str | None = None,
+    save_store: SaveStore | None = None,
 ) -> bool:
     """One-time build of the coarse-total record from stored rows.
 
@@ -1460,8 +1361,8 @@ async def async_migrate_coarse_provenance(
         len(cost_totals),
     )
     store.coarse_provenance_migration_done = True
-    if entry_id:
-        await async_save_import_state(hass, entry_id, store, critical=False)
+    if save_store is not None:
+        await save_store(critical=False)
     return True
 
 
@@ -1486,17 +1387,14 @@ async def _async_upsert_cumulative_overlay(
     account_key: str,
     account_id: str | None,
     statistic_suffix: str,
-    entity_unique_suffix: str,
     overlay: dict[datetime, float],
     metadata_builder,
-    entity_metadata_builder,
-    display_name: str,
     coarse_starts: Mapping[datetime, str] | None,
     coarse_record: dict[str, str] | None,
     hard_ack: bool,
     gap_starts: Collection[datetime] = frozenset(),
 ) -> _UpsertResult:
-    """Merge ``overlay`` into a cumulative external (+ mirrored) series.
+    """Merge ``overlay`` into a cumulative external series.
 
     ``coarse_starts`` (None for series that never carry totals) switches on
     coarse/fine reconciliation against ``coarse_record``, the Store record map
@@ -1569,13 +1467,6 @@ async def _async_upsert_cumulative_overlay(
 
     meta = metadata_builder(account_key, account_id)
     async_add_external_statistics(hass, meta, stats)
-    _async_mirror_entity_statistics(
-        hass,
-        account_key=account_key,
-        unique_suffix=entity_unique_suffix,
-        entity_metadata=entity_metadata_builder("sensor._", display_name),
-        stats=stats,
-    )
     try:
         await async_ack_external_statistics(
             hass,
@@ -1644,11 +1535,8 @@ async def async_import_with_baseline(
                 account_key=account_key,
                 account_id=account_id,
                 statistic_suffix=STATISTIC_ID_SUFFIX_CONSUMPTION,
-                entity_unique_suffix=ENTITY_UNIQUE_ENERGY,
                 overlay=overlays.consumption,
                 metadata_builder=_build_consumption_metadata,
-                entity_metadata_builder=_build_entity_consumption_metadata,
-                display_name=_entity_statistic_name(),
                 coarse_starts=overlays.coarse_consumption,
                 coarse_record=coarse_record.coarse_kwh_dates if coarse_record is not None else None,
                 hard_ack=True,
@@ -1663,11 +1551,8 @@ async def async_import_with_baseline(
                     account_key=account_key,
                     account_id=account_id,
                     statistic_suffix=STATISTIC_ID_SUFFIX_RETURN,
-                    entity_unique_suffix=ENTITY_UNIQUE_RETURN,
                     overlay=overlays.returns,
                     metadata_builder=_build_return_metadata,
-                    entity_metadata_builder=_build_entity_return_metadata,
-                    display_name=_entity_statistic_name(return_energy=True),
                     coarse_starts=None,
                     coarse_record=None,
                     hard_ack=False,
@@ -1686,11 +1571,8 @@ async def async_import_with_baseline(
                 account_key=account_key,
                 account_id=account_id,
                 statistic_suffix=STATISTIC_ID_SUFFIX_COST,
-                entity_unique_suffix=ENTITY_UNIQUE_COST,
                 overlay=overlays.costs,
                 metadata_builder=_build_cost_metadata,
-                entity_metadata_builder=_build_entity_cost_metadata,
-                display_name=_entity_statistic_name(cost=True),
                 coarse_starts=overlays.coarse_costs,
                 coarse_record=coarse_record.coarse_cost_dates if coarse_record is not None else None,
                 hard_ack=False,
@@ -1712,11 +1594,8 @@ async def async_import_with_baseline(
                     account_key=account_key,
                     account_id=account_id,
                     statistic_suffix=STATISTIC_ID_SUFFIX_COMPENSATION,
-                    entity_unique_suffix=ENTITY_UNIQUE_COMPENSATION,
                     overlay=overlays.comps,
                     metadata_builder=_build_compensation_metadata,
-                    entity_metadata_builder=_build_entity_compensation_metadata,
-                    display_name=_entity_statistic_name(compensation=True),
                     coarse_starts=None,
                     coarse_record=None,
                     hard_ack=False,
@@ -1755,48 +1634,21 @@ async def _async_import_temperature_overlay(
 ) -> set[str]:
     """Upsert PGE outdoor temperature (°F). Mean-only; no cumulative sum.
 
+    Only the incoming rows are written: no later row depends on them, so the
+    stored rows after them are neither read nor rewritten.
+
     Returns Pacific local dates whose ack failed (empty on success / no data).
     """
-    temp_intervals = [iv for iv in intervals if iv.temperature is not None]
-    if not temp_intervals:
+    overlay = {iv.start.astimezone(UTC): float(iv.temperature) for iv in intervals if iv.temperature is not None}
+    if not overlay:
         return set()
 
     temp_id = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_TEMPERATURE)
-    changed_from = min(iv.start for iv in temp_intervals).astimezone(UTC)
-    changed_to = max(iv.start for iv in temp_intervals).astimezone(UTC)
-    last = await _async_get_last_stats(hass, temp_id)
-    suffix_end = changed_to
-    if last and last[1] is not None and last[1] > suffix_end:
-        suffix_end = last[1]
-
-    existing = await _async_get_stats_map(
-        hass,
-        temp_id,
-        changed_from,
-        suffix_end + timedelta(hours=1),
-    )
-    overlay = {iv.start.astimezone(UTC): float(iv.temperature) for iv in temp_intervals if iv.temperature is not None}
-    starts = sorted(set(existing) | set(overlay))
-    stats: list[dict] = []
-    for start in starts:
-        if start < changed_from:
-            continue
-        value = overlay[start] if start in overlay else float(existing[start]["state"])
-        stats.append(_mean_stat_row(start, value))
-    if not stats:
-        return set()
+    changed_from = min(overlay)
+    changed_to = max(overlay)
+    stats = [_mean_stat_row(start, overlay[start]) for start in sorted(overlay)]
     temp_meta = _build_temperature_metadata(account_key, account_id)
     async_add_external_statistics(hass, temp_meta, stats)
-    _async_mirror_entity_statistics(
-        hass,
-        account_key=account_key,
-        unique_suffix=ENTITY_UNIQUE_TEMPERATURE,
-        entity_metadata=_build_entity_temperature_metadata(
-            "sensor._",
-            _entity_statistic_name(temperature=True),
-        ),
-        stats=stats,
-    )
     try:
         await async_ack_external_statistics(
             hass,
@@ -1805,7 +1657,7 @@ async def _async_import_temperature_overlay(
             stats=stats,
             expected_states=_expected_from_stats(stats),
             start=changed_from,
-            end=suffix_end + timedelta(hours=1),
+            end=changed_to + timedelta(hours=1),
         )
     except RuntimeError as exc:
         failed = set(_local_dates_from_starts(list(overlay)))
@@ -1848,7 +1700,7 @@ async def async_migrate_signed_usage_split(
     store: ImportStoreData,
     *,
     account_id: str | None = None,
-    entry_id: str | None = None,
+    save_store: SaveStore | None = None,
 ) -> bool:
     """One-time split of negative fine-grained consumption/cost into return/compensation.
 
@@ -1887,8 +1739,8 @@ async def async_migrate_signed_usage_split(
 
     if not cons_overlay and not cost_overlay:
         store.signed_usage_split_migration_done = True
-        if entry_id:
-            await async_save_import_state(hass, entry_id, store, critical=False)
+        if save_store is not None:
+            await save_store(critical=False)
         return True
 
     try:
@@ -1898,11 +1750,8 @@ async def async_migrate_signed_usage_split(
                 account_key=account_key,
                 account_id=account_id,
                 statistic_suffix=STATISTIC_ID_SUFFIX_CONSUMPTION,
-                entity_unique_suffix=ENTITY_UNIQUE_ENERGY,
                 overlay=cons_overlay,
                 metadata_builder=_build_consumption_metadata,
-                entity_metadata_builder=_build_entity_consumption_metadata,
-                display_name=_entity_statistic_name(),
                 coarse_starts=None,
                 coarse_record=None,
                 hard_ack=True,
@@ -1913,11 +1762,8 @@ async def async_migrate_signed_usage_split(
                 account_key=account_key,
                 account_id=account_id,
                 statistic_suffix=STATISTIC_ID_SUFFIX_RETURN,
-                entity_unique_suffix=ENTITY_UNIQUE_RETURN,
                 overlay=return_overlay,
                 metadata_builder=_build_return_metadata,
-                entity_metadata_builder=_build_entity_return_metadata,
-                display_name=_entity_statistic_name(return_energy=True),
                 coarse_starts=None,
                 coarse_record=None,
                 hard_ack=False,
@@ -1931,11 +1777,8 @@ async def async_migrate_signed_usage_split(
                 account_key=account_key,
                 account_id=account_id,
                 statistic_suffix=STATISTIC_ID_SUFFIX_COST,
-                entity_unique_suffix=ENTITY_UNIQUE_COST,
                 overlay=cost_overlay,
                 metadata_builder=_build_cost_metadata,
-                entity_metadata_builder=_build_entity_cost_metadata,
-                display_name=_entity_statistic_name(cost=True),
                 coarse_starts=None,
                 coarse_record=None,
                 hard_ack=False,
@@ -1949,11 +1792,8 @@ async def async_migrate_signed_usage_split(
                 account_key=account_key,
                 account_id=account_id,
                 statistic_suffix=STATISTIC_ID_SUFFIX_COMPENSATION,
-                entity_unique_suffix=ENTITY_UNIQUE_COMPENSATION,
                 overlay=comp_overlay,
                 metadata_builder=_build_compensation_metadata,
-                entity_metadata_builder=_build_entity_compensation_metadata,
-                display_name=_entity_statistic_name(compensation=True),
                 coarse_starts=None,
                 coarse_record=None,
                 hard_ack=False,
@@ -1966,8 +1806,8 @@ async def async_migrate_signed_usage_split(
         return False
 
     store.signed_usage_split_migration_done = True
-    if entry_id:
-        await async_save_import_state(hass, entry_id, store, critical=False)
+    if save_store is not None:
+        await save_store(critical=False)
     _LOGGER.info(
         "Signed-usage migration complete for %s (%s consumption, %s cost rows)",
         account_key[:8],
@@ -2012,7 +1852,7 @@ def setup_statistics_sensors(
     temp_entity = async_resolve_sensor_entity_id(hass, account_key, ENTITY_UNIQUE_TEMPERATURE)
     _LOGGER.debug(
         "Statistic IDs: consumption=%s, return=%s, cost=%s, compensation=%s, temperature=%s; "
-        "entity mirrors: energy=%s, return=%s, cost=%s, compensation=%s, temperature=%s",
+        "sensor entities: energy=%s, return=%s, cost=%s, compensation=%s, temperature=%s",
         consumption_id,
         return_id,
         cost_id,

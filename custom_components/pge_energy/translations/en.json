@@ -28,7 +28,7 @@
       "invalid_auth": "Invalid authentication credentials",
       "mfa_unsupported": "This PGE account requires MFA, which is not supported",
       "captcha_unsupported": "PGE login requires CAPTCHA/device challenge, which is not supported",
-      "discovery_incomplete": "Email/password login is not ready yet — MFA/CAPTCHA accounts are unsupported; retry with a non-MFA PGE login",
+      "rate_limited": "Too many sign-in attempts. Wait a few minutes and try again.",
       "no_accounts": "No PGE accounts were discovered for this login",
       "account_not_found": "That account number was not found for this login. Check the number, or add a separate entry with different credentials.",
       "unknown": "Unexpected error"
@@ -122,10 +122,10 @@
           "bill_pdf_retention": "Which downloaded PDF files to keep on disk. Latest keeps the newest downloaded file until a newer one is downloaded.",
           "bill_pdf_rolling_count": "When retention is Rolling count, keep this many newest statement PDF files.",
           "backfill_concurrency": "Parallel day fetches for the hourly tier (1–4).",
-          "tod_rate_off_peak": "Leave blank to use the on-device catalog (or a saved override) for each Pacific hour.",
-          "tod_rate_mid_peak": "Leave blank to use the on-device catalog (or a saved override) for each Pacific hour.",
-          "tod_rate_on_peak": "Leave blank to use the on-device catalog (or a saved override) for each Pacific hour.",
-          "tod_rate_basic_service": "Whole-range Basic comparison rate (Schedule 7 base + Schedule 125). Leave blank to use the on-device catalog effective for each hour.",
+          "tod_rate_off_peak": "Leave blank to use the PGE rate shipped with this version for the date. A value here replaces only this period on the sensors. The panel estimate uses your rates only when all four rates are set.",
+          "tod_rate_mid_peak": "Leave blank to use the PGE rate shipped with this version for the date. A value here replaces only this period on the sensors. The panel estimate uses your rates only when all four rates are set.",
+          "tod_rate_on_peak": "Leave blank to use the PGE rate shipped with this version for the date. A value here replaces only this period on the sensors. The panel estimate uses your rates only when all four rates are set.",
+          "tod_rate_basic_service": "Flat Basic comparison rate (Schedule 7 base + Schedule 125). Leave blank to use the PGE rate shipped with this version for the date. The panel estimate uses your rates only when all four rates are set.",
           "api_host": "Optional https origin for the PGE API. Leave blank to use automatic host failover. The PGE_API_HOST environment variable wins when it is set."
         }
       },
@@ -143,10 +143,11 @@
       }
     },
     "error": {
+      "cannot_connect": "Failed to connect to PGE API",
       "invalid_auth": "Invalid authentication credentials",
       "mfa_unsupported": "This PGE account requires MFA, which is not supported",
       "captcha_unsupported": "PGE login requires CAPTCHA/device challenge, which is not supported",
-      "discovery_incomplete": "Email/password login is not ready yet",
+      "rate_limited": "Too many sign-in attempts. Wait a few minutes and try again.",
       "history_start_required": "History start date is required when mode is From start date",
       "invalid_history_start": "History start date must be YYYY-MM-DD",
       "api_host_invalid": "API host must be an https origin on the PGE API domain with no path, query, or credentials",

@@ -4,7 +4,6 @@ import logging
 from typing import Any
 
 from homeassistant.components.diagnostics import async_redact_data
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_TOKEN
 from homeassistant.const import __version__ as ha_version
 from homeassistant.core import HomeAssistant
@@ -23,7 +22,6 @@ from .const import (
     CONF_SYNC_LOCAL_TIME,
     DEFAULT_CAPTURE_GRAPHQL_DIAGNOSTICS,
     DEFAULT_SYNC_LOCAL_TIME,
-    DOMAIN,
     ENTITY_UNIQUE_COST,
     ENTITY_UNIQUE_ENERGY,
     ENTITY_UNIQUE_TEMPERATURE,
@@ -32,6 +30,7 @@ from .const import (
     STATISTIC_ID_SUFFIX_TEMPERATURE,
     VERSION,
 )
+from .coordinator import PGEConfigEntry
 from .options import get_entry_option
 from .statistics import _get_statistic_id, async_resolve_sensor_entity_id
 
@@ -62,9 +61,9 @@ TO_REDACT = {
 
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: PGEConfigEntry,
 ) -> dict[str, Any]:
-    coordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     freshness = coordinator.freshness
 
     resolver = resolver_from_client(getattr(coordinator, "client", None))

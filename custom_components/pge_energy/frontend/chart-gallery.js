@@ -13,8 +13,8 @@ import {
   createSankey,
   createThemeRiver,
   createWaterfall,
-} from "./charts.js?v=0.13.0";
-import { todColors } from "./theme.js?v=0.13.0";
+} from "./charts.js?v=0.14.0";
+import { todColors } from "./theme.js?v=0.14.0";
 import {
   estimatePlanCostSeries,
   fetchStatisticSeries,
@@ -25,7 +25,7 @@ import {
   TOD_PERIOD_LABELS,
   todPeriodForPacific,
   isTodOffPeakDay,
-} from "./data.js?v=0.13.0";
+} from "./data.js?v=0.14.0";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const HOURS = Array.from({ length: 24 }, (_, hour) => String(hour).padStart(2, "0"));
@@ -184,7 +184,6 @@ export async function runGalleryFactory(panel, record, host) {
 export const FACTORY_RENDERERS = [
   "_renderHero",
   "_renderLoadShapeGallery",
-  "_renderWeatherScatter",
   "_renderInsights",
   "_renderLedgerCharts",
   "_renderTodGallery",
@@ -275,28 +274,13 @@ export function suspendChartDialog(panel, { keepOpen = false } = {}) {
   panel._dialogChart?.destroy?.();
   panel._dialogChart = null;
   if (keepOpen && dialog?.open && panel._dialogChartId) {
-    panel._pendingDialogReopen = { id: panel._dialogChartId, opener: panel._dialogOpener };
     host?.classList.add("chart-skeleton");
     return;
   }
-  panel._pendingDialogReopen = null;
   panel._dialogChartId = null;
   if (dialog?.open) dialog.close();
   if (panel._dialogOpener?.isConnected) panel._dialogOpener.focus();
   panel._dialogOpener = null;
-}
-
-export async function resumeChartDialog(panel) {
-  const pending = panel._pendingDialogReopen;
-  panel._pendingDialogReopen = null;
-  const { dialog, host } = dialogParts(panel);
-  if (!pending || !dialog?.open) return;
-  host?.classList.remove("chart-skeleton");
-  if (galleryRecordCurrent(panel, panel._chartFactories?.get(pending.id))) {
-    await openChartDialog(panel, pending.id, pending.opener, { reuseOpen: true });
-  } else if (host) {
-    host.textContent = REFRESH_EMPTY;
-  }
 }
 
 export async function openChartDialog(panel, id, opener, { reuseOpen = false } = {}) {
@@ -308,7 +292,6 @@ export async function openChartDialog(panel, id, opener, { reuseOpen = false } =
   const focusKey = reuseOpen && focusInExplainer ? active.getAttribute?.("popovertarget") || null : null;
   const restoreFocus = reuseOpen && (!active || focusInExplainer);
   suspendChartDialog(panel, { keepOpen: reuseOpen });
-  panel._pendingDialogReopen = null;
   panel._dialogChartId = id;
   host.classList.remove("chart-skeleton");
   const figure = record.sourceHost.closest?.("figure");

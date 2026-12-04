@@ -96,8 +96,8 @@ from .exceptions import (
     PGEAuthenticationError,
     PGECaptchaUnsupportedError,
     PGEConnectionError,
-    PGEDiscoveryIncompleteError,
     PGEMfaUnsupportedError,
+    PGERateLimitError,
 )
 from .models import UsageResolution
 from .options import (
@@ -301,10 +301,14 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "mfa_unsupported"
             except PGECaptchaUnsupportedError:
                 errors["base"] = "captcha_unsupported"
-            except PGEDiscoveryIncompleteError:
-                errors["base"] = "discovery_incomplete"
             except PGEAuthenticationError:
                 errors["base"] = "invalid_auth"
+            except PGEConnectionError:
+                # PGE or Cognito did not answer usefully: not the password (fork issue 102).
+                errors["base"] = "cannot_connect"
+            except PGERateLimitError:
+                # A throttle or a password-attempt lockout: wait, do not retype (fork issue 113).
+                errors["base"] = "rate_limited"
             except Exception:
                 _LOGGER.exception("Unexpected exception during credential setup")
                 errors["base"] = "unknown"
@@ -326,6 +330,8 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         errors["base"] = "invalid_auth"
                     except (PGEConnectionError, ValueError):
                         errors["base"] = "cannot_connect"
+                    except PGERateLimitError:
+                        errors["base"] = "rate_limited"
                     except Exception:
                         _LOGGER.exception("Unexpected exception validating selected account")
                         errors["base"] = "unknown"
@@ -356,10 +362,14 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "mfa_unsupported"
             except PGECaptchaUnsupportedError:
                 errors["base"] = "captcha_unsupported"
-            except PGEDiscoveryIncompleteError:
-                errors["base"] = "discovery_incomplete"
             except PGEAuthenticationError:
                 errors["base"] = "invalid_auth"
+            except PGEConnectionError:
+                # PGE or Cognito did not answer usefully: not the password (fork issue 102).
+                errors["base"] = "cannot_connect"
+            except PGERateLimitError:
+                # A throttle or a password-attempt lockout: wait, do not retype (fork issue 113).
+                errors["base"] = "rate_limited"
             except Exception:
                 _LOGGER.exception("Unexpected exception during credential reauth")
                 errors["base"] = "unknown"
@@ -490,7 +500,7 @@ def _clean_tod_rate(raw: Any) -> float | None:
 
 
 def _optional_tod_rate_selector() -> OptionalNumberSelector:
-    """TOD rate override number box; blank keeps portal/default rates."""
+    """TOD rate override number box; blank keeps the bundled catalog rate."""
     return OptionalNumberSelector(
         NumberSelectorConfig(
             min=0.01,
@@ -512,10 +522,20 @@ def _optional_tod_rate_schema_item(entry: config_entries.ConfigEntry, key: str) 
 
 
 def _api_host_field(entry: config_entries.ConfigEntry) -> dict[Any, Any]:
-    """Optional API origin. Omit the default when unset so a blank box stays blank."""
+    """Optional API origin. Omit the default when unset so a blank box stays blank.
+
+    A stored value that ``parse_host_override`` rejects (a foreign host kept
+    from before fork issue 8, or a malformed one) is not prefilled: setup
+    already ignores it, and prefilling it would make saving fail until the
+    user cleared the box.
+    """
     current = get_entry_option(entry, CONF_API_HOST, None)
     selector = TextSelector(TextSelectorConfig(type=TextSelectorType.URL))
-    if isinstance(current, str) and current.strip():
+    try:
+        valid = parse_host_override(current) if isinstance(current, str) else None
+    except HostOverrideError:
+        valid = None
+    if valid:
         return {vol.Optional(CONF_API_HOST, default=current.strip()): selector}
     return {vol.Optional(CONF_API_HOST): selector}
 
@@ -668,9 +688,9 @@ def _options_schema(entry: config_entries.ConfigEntry) -> vol.Schema:
                     mode=NumberSelectorMode.BOX,
                 )
             ),
-            # Optional Time of Day manual rate overrides. Blank = on-device
-            # catalog (never a hidden 10¢ Basic default). Omit default=None so
-            # HA still renders empty number boxes.
+            # Optional Time of Day manual rate overrides. Blank = the bundled
+            # rate catalog shipped with the release (never a hidden 10¢ Basic
+            # default). Omit default=None so HA still renders empty number boxes.
             **dict(
                 [
                     _optional_tod_rate_schema_item(entry, CONF_TOD_RATE_OFF_PEAK),
@@ -765,8 +785,12 @@ class PGEOptionsFlow(config_entries.OptionsFlow):
         # Imported here only to break package↔config_flow import cycles at module load.
         import custom_components.pge_energy as pge_pkg
 
+        from .coordinator import loaded_coordinator
+
         entry = self.config_entry
-        coordinator = self.hass.data.get(DOMAIN, {}).get(entry.entry_id)
+        # The options flow can open for an entry that is not loaded: only a
+        # loaded entry's coordinator is live.
+        coordinator = loaded_coordinator(self.hass, entry.entry_id)
         path = None
         if coordinator is not None:
             path = pge_pkg.async_device_progress_path(self.hass, entry.entry_id, coordinator.account_key)
@@ -911,10 +935,14 @@ class PGEOptionsFlow(config_entries.OptionsFlow):
                 errors["base"] = "mfa_unsupported"
             except PGECaptchaUnsupportedError:
                 errors["base"] = "captcha_unsupported"
-            except PGEDiscoveryIncompleteError:
-                errors["base"] = "discovery_incomplete"
             except PGEAuthenticationError:
                 errors["base"] = "invalid_auth"
+            except PGEConnectionError:
+                # PGE or Cognito did not answer usefully: not the password (fork issue 102).
+                errors["base"] = "cannot_connect"
+            except PGERateLimitError:
+                # A throttle or a password-attempt lockout: wait, do not retype (fork issue 113).
+                errors["base"] = "rate_limited"
             except Exception:
                 _LOGGER.exception("Unexpected exception during options credential update")
                 errors["base"] = "unknown"

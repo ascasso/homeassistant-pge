@@ -18,12 +18,16 @@ import aiohttp
 from .api_host import (
     MAX_AUTH_ATTEMPTS,
     ApiHostResolver,
+    FailureClass,
+    classify_http,
     get_resolver,
     graphql_url,
     host_detail,
+    is_redirect,
+    redirect_failure,
     token_exchange_url,
 )
-from .billing_api import account_detail_list_params
+from .billing_api import _parse_retry_after, account_detail_list_params
 from .const import (
     COGNITO_RATE_LIMIT_DEFAULT_SECONDS,
     COGNITO_RATE_LIMIT_LOCKOUT_SECONDS,
@@ -31,6 +35,8 @@ from .const import (
     PGE_PORTAL_REFERER,
 )
 from .exceptions import (
+    RATE_LIMIT_COGNITO,
+    RATE_LIMIT_PGE_API,
     PGEAuthenticationError,
     PGECaptchaUnsupportedError,
     PGEConnectionError,
@@ -50,9 +56,9 @@ COGNITO_AUTH_FLOW = "USER_PASSWORD_AUTH"
 COGNITO_REFRESH_FLOW = "REFRESH_TOKEN_AUTH"
 
 # Cap password InitiateAuth calls to avoid account lockout on credential rejects.
-# Connection-level errors (ClientConnectorError, timeouts) retry separately with
-# exponential backoff — they never reach Cognito's auth path, so they do not
-# count against password-attempt limits.
+# Only a connection that could not be opened (DNS, refused, TLS, connect
+# timeout) is retried, with exponential backoff: the password never left, so
+# it cannot count against Cognito's password-attempt limit (fork issue 130).
 MAX_LOGIN_ATTEMPTS = 2
 _MAX_CONNECTION_RETRIES = 5
 
@@ -156,7 +162,37 @@ def _parse_expires_at(raw: Any) -> datetime | None:
         return None
 
 
-def _classify_cognito_error(payload: dict[str, Any], *, auth_flow: str) -> None:
+class _CognitoServerError(PGEConnectionError):
+    """Cognito answered with a server failure (HTTP 5xx or ``InternalErrorException``).
+
+    An outage, not a refusal: the password was not judged, and the refresh
+    credential would meet the same outage (fork issue 102). Not retried,
+    because the request reached Cognito.
+    """
+
+
+class _NotSentError(PGEConnectionError):
+    """The connection to the host could not be opened, so nothing was sent.
+
+    DNS failure, connection refused, TLS handshake failure or a connect
+    timeout. The only failure the Cognito password step retries: a timeout or
+    a dropped connection after the request went out may have reached Cognito,
+    and an answer of any status is an answer (fork issue 130).
+    """
+
+
+class _CognitoForbiddenError(PGEConnectionError):
+    """Cognito, or a firewall in front of it, answered HTTP 403 (fork issue 125).
+
+    Read by status, whatever the body: an AWS WAF block (Cognito's
+    ``ForbiddenException`` or a text page), not a judgment on the password. So
+    it opens no reauth and is no password reject. Not retried in the same
+    login, and the refresh credential is not tried either: both would go to
+    the same firewall.
+    """
+
+
+def _classify_cognito_error(payload: dict[str, Any], *, auth_flow: str, status: int | None = None) -> None:
     """Map observed Cognito error/challenge payloads to typed exceptions.
 
     ``auth_flow`` matters because Cognito reuses the same error types for both
@@ -187,12 +223,16 @@ def _classify_cognito_error(payload: dict[str, Any], *, auth_flow: str) -> None:
         raise PGERateLimitError(
             "PGE identity provider locked password attempts",
             retry_after=COGNITO_RATE_LIMIT_LOCKOUT_SECONDS,
+            service=RATE_LIMIT_COGNITO,
         )
     if "toomanyrequests" in combined or "limitexceeded" in combined:
         raise PGERateLimitError(
             "PGE identity provider rate-limited the login",
             retry_after=COGNITO_RATE_LIMIT_DEFAULT_SECONDS,
+            service=RATE_LIMIT_COGNITO,
         )
+    if (status is not None and status >= 500) or "internalerror" in err_type.lower():
+        raise _CognitoServerError(host_detail(f"PGE Cognito login failed (HTTP {status})", COGNITO_URL))
     if "usernotfound" in combined:
         raise rejected("PGE login rejected (incorrect username or password)")
     if "notauthorized" in combined:
@@ -207,21 +247,58 @@ def _classify_cognito_error(payload: dict[str, Any], *, auth_flow: str) -> None:
         raise PGEAuthenticationError("PGE login not authorized")
 
 
+# Answers whose meaning does not depend on the body. A 429 from either
+# service and a Cognito 403 are read by status before these (fork issues 113
+# and 125); Apigee adds 403.
+_BODY_OPTIONAL = frozenset({401})
+_APIGEE_BODY_OPTIONAL = frozenset({401, 403})
+
+
 async def _post_json(
     session: aiohttp.ClientSession,
     url: str,
     *,
     headers: dict[str, str],
     body: dict[str, Any] | None,
+    apigee: bool = False,
 ) -> tuple[int, dict[str, Any]]:
+    """POST and return the status and the JSON object.
+
+    A non-JSON answer is a connection error, except a 401, and for an Apigee
+    call (``apigee=True``) also a 403: those are returned with an empty
+    payload when the body is not JSON. Whatever the body, a 429 raises
+    ``PGERateLimitError`` here, so no caller fails over on it or retries it,
+    a Cognito 403 (``apigee=False``) raises ``_CognitoForbiddenError``, and a
+    Cognito answer of 500 or more raises ``_CognitoServerError`` (fork issue
+    130). A connection that could not be opened raises ``_NotSentError``.
+    """
+    body_optional = _APIGEE_BODY_OPTIONAL if apigee else _BODY_OPTIONAL
     try:
-        request_kwargs: dict[str, Any] = {"headers": headers}
+        # Never follow a redirect: aiohttp would resend the body and the
+        # ``idp_access_token`` header to whatever host ``Location`` names.
+        request_kwargs: dict[str, Any] = {"headers": headers, "allow_redirects": False}
         if body is not None:
             request_kwargs["json"] = body
         async with session.post(url, **request_kwargs) as resp:
-            if resp.status == 401:
+            if is_redirect(resp.status):
+                raise redirect_failure(resp, url)
+            if resp.status == 429:
+                delay = _parse_retry_after(resp.headers.get("Retry-After"))
+                service = RATE_LIMIT_PGE_API if apigee else RATE_LIMIT_COGNITO
+                label = service if apigee else f"PGE {service}"
+                raise PGERateLimitError(
+                    host_detail(f"{label} rate-limited the login (HTTP 429, retry after {delay:.0f}s)", url),
+                    retry_after=delay,
+                    service=service,
+                )
+            if resp.status == 403 and not apigee:
+                raise _CognitoForbiddenError(host_detail("PGE Cognito refused the login (HTTP 403)", url))
+            if resp.status >= 500 and not apigee:
+                # An outage, whatever the body (a JSON InternalErrorException or
+                # a text page from a proxy). Apigee callers fail over on a 5xx.
+                raise _CognitoServerError(host_detail(f"PGE Cognito login failed (HTTP {resp.status})", url))
+            if resp.status in body_optional:
                 # Return the body so Cognito can still map MFA, CAPTCHA, and lockout.
-                # Token exchange decides whether this 401 is auth or a guessed-host miss.
                 try:
                     payload = await resp.json(content_type=None)
                 except Exception:  # noqa: BLE001
@@ -237,6 +314,9 @@ async def _post_json(
             if not isinstance(payload, dict):
                 raise PGEConnectionError(f"Unexpected auth JSON type ({type(payload).__name__})")
             return resp.status, payload
+    except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError) as exc:
+        # Before TimeoutError: a connect timeout is one of its subclasses.
+        raise _NotSentError(host_detail(f"PGE auth connection error ({type(exc).__name__})", url)) from exc
     except TimeoutError as exc:
         raise PGEConnectionError(host_detail("PGE auth request timed out", url)) from exc
     except aiohttp.ClientError as exc:
@@ -263,7 +343,7 @@ async def _cognito_initiate_auth(
     if "AuthenticationResult" in payload:
         return payload["AuthenticationResult"]
     if status >= 400 or "__type" in payload or "ChallengeName" in payload:
-        _classify_cognito_error(payload, auth_flow=auth_flow)
+        _classify_cognito_error(payload, auth_flow=auth_flow, status=status)
         challenge = payload.get("ChallengeName")
         if challenge == "NEW_PASSWORD_REQUIRED":
             if auth_flow == COGNITO_AUTH_FLOW:
@@ -273,42 +353,89 @@ async def _cognito_initiate_auth(
     raise PGEAuthenticationError("PGE Cognito login returned no AuthenticationResult")
 
 
+class _StayOnHostError(PGEConnectionError):
+    """A PGE host answered, but with a refusal or an application error.
+
+    Not a host failure: another host would give the same answer, so the
+    caller neither marks the host failed nor fails over.
+    """
+
+
 async def _apigee_exchange_id_token(
     session: aiohttp.ClientSession,
     id_token: str,
     resolver: ApiHostResolver | None = None,
+    *,
+    exclude: set[str] | None = None,
+    last_error: PGEConnectionError | None = None,
 ) -> tuple[str, datetime | None]:
+    """Exchange the Cognito ID token for an Apigee bearer.
+
+    ``exclude`` and ``last_error`` carry hosts that already failed in this
+    login, and that failure, from an earlier round (account discovery).
+    """
     resolver = resolver or get_resolver()
-    exclude: set[str] = set()
-    last_error: PGEConnectionError | None = None
+    exclude = set() if exclude is None else exclude
     for _attempt in range(MAX_AUTH_ATTEMPTS):
-        origin = await resolver.acquire(session, exclude=exclude)
+        try:
+            origin = await resolver.acquire(session, exclude=exclude)
+        except PGEConnectionError as exc:
+            # No host left. The failure a host gave is more use than an empty sweep.
+            if last_error is not None:
+                raise last_error from exc
+            raise
+        url = token_exchange_url(origin)
         try:
             status, payload = await _post_json(
                 session,
-                token_exchange_url(origin),
+                url,
                 headers={"idp_access_token": id_token},
                 body=None,
+                apigee=True,
             )
         except PGEConnectionError as exc:
             exclude.add(origin)
             resolver.mark_failure(origin, status=None)
             last_error = exc
             continue
-        if status == 401 and not resolver.is_trusted_origin(origin):
-            exclude.add(origin)
-            resolver.mark_failure(origin, status=401)
-            last_error = PGEConnectionError(host_detail("PGE auth rejected (HTTP 401)", token_exchange_url(origin)))
-            continue
         classify_challenge(payload)
-        if status == 401:
-            raise PGEAuthenticationError(host_detail("PGE auth rejected (HTTP 401)", token_exchange_url(origin)))
+        # _post_json returns a JSON body here, except on a 401 or a 403.
+        kind = classify_http(status, content_type="application/json")
+        if kind is FailureClass.AUTH:
+            raise PGEAuthenticationError(host_detail("PGE auth rejected (HTTP 401)", url))
+        if kind is FailureClass.FORBIDDEN:
+            # A WAF or gateway refusal, not a refused credential and not a dead
+            # host: stay on this host and never open reauth (fork issue 113).
+            raise _StayOnHostError(host_detail("PGE Apigee token exchange refused (HTTP 403)", url))
+        if status >= 500:
+            # A JSON 5xx is the host failing, the same as a non-JSON one.
+            exclude.add(origin)
+            resolver.mark_failure(origin, status=status)
+            last_error = PGEConnectionError(host_detail(f"PGE Apigee token exchange failed (HTTP {status})", url))
+            continue
+        if kind is FailureClass.APPLICATION:
+            raise _StayOnHostError(host_detail(f"PGE Apigee token exchange failed (HTTP {status})", url))
         token = payload.get("access_token")
-        if status >= 400 or not isinstance(token, str) or not token:
+        if kind is not FailureClass.OK or not isinstance(token, str) or not token:
             raise PGEAuthenticationError(f"PGE Apigee token exchange failed (HTTP {status})")
         resolver.mark_success(origin, reason="token exchange succeeded")
         return token, _parse_expires_at(payload.get("expires_at"))
     raise last_error or PGEAuthenticationError("PGE Apigee token exchange failed")
+
+
+def _discovery_status_error(status: int, what: str, url: str) -> PGEAuthenticationError | PGEConnectionError:
+    """Error for a discovery answer of HTTP 400 or more (a 429 never gets here).
+
+    Only a 401 says the bearer was refused. Any other status is PGE failing,
+    so it is a connection error and never starts a reauth (fork issue 102).
+    A 5xx is a host failure; a 403 or a JSON 4xx is an answer from a live
+    host and keeps the login on it (fork issue 113).
+    """
+    if classify_http(status, content_type="application/json") is FailureClass.AUTH:
+        return PGEAuthenticationError(f"{what} failed (HTTP {status})")
+    if status >= 500:
+        return PGEConnectionError(host_detail(f"{what} failed (HTTP {status})", url))
+    return _StayOnHostError(host_detail(f"{what} failed (HTTP {status})", url))
 
 
 def _account_number_last4(value: str) -> str:
@@ -444,10 +571,11 @@ async def _enumerate_accounts_via_detail_list(
         "variables": {"params": account_detail_list_params()},
     }
     request_headers = {**headers, "Authorization": f"Bearer {access_token}"}
-    status, payload = await _post_json(session, graphql_url(origin), headers=request_headers, body=body)
+    url = graphql_url(origin)
+    status, payload = await _post_json(session, url, headers=request_headers, body=body, apigee=True)
     classify_challenge(payload)
     if status >= 400:
-        raise PGEAuthenticationError(f"PGE account detail list failed (HTTP {status})")
+        raise _discovery_status_error(status, "PGE account detail list", url)
     if payload.get("errors"):
         raise PGEAuthenticationError("PGE account detail list GraphQL errors")
     detail = (payload.get("data") or {}).get("getAccountDetailList")
@@ -474,10 +602,14 @@ async def _discover_accounts(
         "query": _GET_ACCOUNT_INFO,
         "variables": {"params": None},
     }
-    status, payload = await _post_json(session, graphql_url(origin), headers=headers, body=body)
+    url = graphql_url(origin)
+    status, payload = await _post_json(session, url, headers=headers, body=body, apigee=True)
     classify_challenge(payload)
     if status >= 400:
-        raise PGEAuthenticationError(f"PGE account discovery failed (HTTP {status})")
+        # Never sent to another host here: the bearer came from ``origin``, and
+        # a 401 from another host could read as a refused credential. A host
+        # failure is retried by ``_exchange_and_discover`` with a new bearer.
+        raise _discovery_status_error(status, "PGE account discovery", url)
     if payload.get("errors"):
         raise PGEAuthenticationError("PGE account discovery GraphQL errors")
     info = (payload.get("data") or {}).get("getAccountInfo")
@@ -520,6 +652,40 @@ async def _discover_accounts(
     return person_id, merged
 
 
+async def _exchange_and_discover(
+    session: aiohttp.ClientSession,
+    id_token: str,
+    resolver: ApiHostResolver,
+) -> tuple[str, datetime | None, str | None, list[str]]:
+    """Token exchange, then account discovery on the host that issued the bearer.
+
+    A host failure in discovery (no answer, a redirect, a 5xx, a non-JSON
+    body) marks that host failed and repeats the exchange on the next host,
+    so the bearer is only ever sent to the host that issued it (fork issue
+    113). A 401, 403, 429, or a JSON 4xx stays on the host and propagates.
+    """
+    exclude: set[str] = set()
+    last_error: PGEConnectionError | None = None
+    for _attempt in range(MAX_AUTH_ATTEMPTS):
+        access_token, expires_at = await _apigee_exchange_id_token(
+            session, id_token, resolver, exclude=exclude, last_error=last_error
+        )
+        origin = resolver.sticky
+        try:
+            person_id, account_ids = await _discover_accounts(session, access_token, origin)
+        except _StayOnHostError:
+            raise
+        except PGEConnectionError as exc:
+            if origin is None:
+                raise
+            exclude.add(origin)
+            resolver.mark_failure(origin, status=None)
+            last_error = exc
+            continue
+        return access_token, expires_at, person_id, account_ids
+    raise last_error or PGEConnectionError("PGE account discovery failed")
+
+
 async def _cognito_password_auth(
     session: aiohttp.ClientSession,
     *,
@@ -531,6 +697,14 @@ async def _cognito_password_auth(
     Kept apart from the token exchange so the caller can tell a refusal by
     Cognito (the refresh credential may still work) from a failure after
     Cognito accepted the password (a refresh would fail the same way).
+
+    Only a connection that could not be opened (``_NotSentError``) is tried
+    again: the password never left. Everything else propagates at once: an
+    answer of any status (a refusal, a challenge, a throttle or lockout, a
+    403, a 5xx, a redirect, a body that is not JSON), and a timeout or a
+    dropped connection after the request went out, which may have reached
+    Cognito. Each extra password attempt can count toward Cognito's lockout
+    of the owner's account (fork issue 130).
     """
     last_connection_error: Exception | None = None
     for attempt in range(1, _MAX_CONNECTION_RETRIES + 1):
@@ -543,12 +717,7 @@ async def _cognito_password_auth(
                     "PASSWORD": password,
                 },
             )
-        except (PGEMfaUnsupportedError, PGECaptchaUnsupportedError, PGERateLimitError, PGEAuthenticationError):
-            # Never retry a challenge, a throttle or lockout, or a refusal:
-            # each extra attempt counts toward Cognito's password lockout.
-            # The caller logs a refusal once, so it is not logged here.
-            raise
-        except PGEConnectionError as exc:
+        except _NotSentError as exc:
             last_connection_error = exc
             delay = min(2 ** (attempt - 1), 30)
             if attempt >= _MAX_CONNECTION_RETRIES:
@@ -582,8 +751,7 @@ async def _complete_password_login(
         raise PGEAuthenticationError("PGE Cognito response missing IdToken")
 
     resolver = host_resolver or get_resolver()
-    access_token, expires_at = await _apigee_exchange_id_token(session, id_token, resolver)
-    person_id, account_ids = await _discover_accounts(session, access_token, resolver.sticky)
+    access_token, expires_at, person_id, account_ids = await _exchange_and_discover(session, id_token, resolver)
     return PortalAuthResult(
         access_token=access_token,
         encrypted_person_id=person_id,
@@ -610,8 +778,7 @@ async def _refresh_with_cognito_token(
     # RefreshToken is often omitted on REFRESH_TOKEN_AUTH; keep the prior credential.
     new_refresh = auth_result.get("RefreshToken")
     resolver = host_resolver or get_resolver()
-    access_token, expires_at = await _apigee_exchange_id_token(session, id_token, resolver)
-    person_id, account_ids = await _discover_accounts(session, access_token, resolver.sticky)
+    access_token, expires_at, person_id, account_ids = await _exchange_and_discover(session, id_token, resolver)
     return PortalAuthResult(
         access_token=access_token,
         encrypted_person_id=person_id,
@@ -640,6 +807,9 @@ async def async_login_or_refresh(
       caller stops sending that password.
     - MFA/CAPTCHA (fail closed) and throttle or lockout (must not be amplified):
       propagate without a second Cognito call.
+    - A Cognito outage (HTTP 5xx, ``InternalErrorException``, a non-JSON
+      answer) or an HTTP 403 is a ``PGEConnectionError`` and propagates
+      without a refresh; an HTTP 429 is a throttle (fork issue 125).
     - Any other refusal by the Cognito password step (a locked or disabled
       account, an unclassified Cognito error): log one warning and use the
       refresh credential, which such a refusal does not necessarily block. The

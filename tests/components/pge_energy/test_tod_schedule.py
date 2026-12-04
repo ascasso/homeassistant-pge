@@ -12,7 +12,6 @@ from custom_components.pge_energy.tod_schedule import (
     is_off_peak_day,
     next_transition,
     period_at,
-    rate_for_period,
 )
 
 _PACIFIC = ZoneInfo("America/Los_Angeles")
@@ -138,13 +137,3 @@ class TestNextTransition:
         period, transition = next_transition(start)
         assert period is TodPeriod.MID_PEAK
         assert transition == _pacific(datetime(2026, 5, 26, 7, 0))
-
-
-class TestRates:
-    def test_e_tou_rate_defaults(self):
-        assert rate_for_period(TodPeriod.OFF_PEAK) == 0.0893
-        assert rate_for_period(TodPeriod.MID_PEAK) == 0.1670
-        assert rate_for_period(TodPeriod.ON_PEAK) == 0.4313
-
-    def test_unknown_period_zero(self):
-        assert rate_for_period(TodPeriod.HIGH_PEAK) == 0.0

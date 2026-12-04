@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from dataclasses import replace
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
 from homeassistant.core import HomeAssistant
@@ -28,7 +29,8 @@ from .const import (
 )
 from .coordinator import PGECoordinator
 from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
-from .exceptions import PGEAuthenticationError, PGERateLimitError
+from .exceptions import PGEAuthenticationError, PGELoginConnectionError, PGERateLimitError
+from .import_transaction import async_import_locked
 from .models import UsageInterval, UsageResolution
 from .options import (
     compute_hourly_date_range,
@@ -36,8 +38,8 @@ from .options import (
     get_entry_option,
     iter_month_windows,
 )
-from .statistics import async_import_with_baseline, stage_coarse_totals
-from .store import ImportStoreData, async_save_import_state, import_state_backoff_remaining
+from .statistics import async_import_with_baseline
+from .store import ImportStoreData
 from .time_util import PGE_TZ, iter_local_days, local_day_bounds, today_local
 from .usage_direction import explicit_gap_intervals, importable_energy_intervals
 
@@ -45,12 +47,27 @@ _LOGGER = logging.getLogger(__name__)
 
 BACKFILL_DELAY_BETWEEN_CHUNKS = 0.5
 
+# Fetched days collected before one import transaction (fork issue 52). Each
+# transaction rewrites every stored row from its oldest hour on, so a newest-
+# first walk that imported each fetch batch rewrote the stored tail once per
+# batch. A crash or cancel loses at most this many fetched days; they stay
+# incomplete and are fetched again.
+HOURLY_CHUNK_DAYS = 30
+# Daily tier: month windows fetched per import transaction.
+DAILY_CHUNK_MONTHS = 12
+
 # Errors that end the whole backfill job. Every later day or tier would hit
 # the same rejection and ask for another login (or another Cognito attempt),
 # so continuing turns one failure into hundreds of logins. Includes MFA,
 # CAPTCHA and token-rejected subclasses, and GraphQL HTTP 429 as well as the
-# Cognito throttle.
-BACKFILL_STOP_ERRORS: tuple[type[Exception], ...] = (PGEAuthenticationError, PGERateLimitError)
+# Cognito throttle. A login that fails with a connection error (Cognito 403 or
+# 5xx, Apigee 403, no host left) stops too (fork issue 130); a connection
+# error of one day's own request does not.
+BACKFILL_STOP_ERRORS: tuple[type[Exception], ...] = (
+    PGEAuthenticationError,
+    PGERateLimitError,
+    PGELoginConnectionError,
+)
 
 
 def _include_cost(coordinator: PGECoordinator) -> bool:
@@ -176,45 +193,14 @@ def _mark_failed(store: ImportStoreData, iso: str) -> None:
         store.failed_local_dates.append(iso)
 
 
-_CHECKPOINT_SAVE_ATTEMPTS = 2
+async def _async_save_checkpoint(coordinator: PGECoordinator) -> None:
+    """Progress and tier saves: enqueued through the debounced writer.
 
-
-async def _async_save_checkpoint(
-    hass: HomeAssistant,
-    entry_id: str,
-    store: ImportStoreData,
-    *,
-    durable: bool = False,
-) -> bool:
-    """Save backfill checkpoints with an explicit durability mode.
-
-    ``durable=True`` (pre-import ``dirty_from`` markers): inline write retried
-    once so a crash mid-import can still find its recovery marker. Returns
-    False when the marker could not be landed; callers must then keep the
-    batch's days incomplete instead of touching recorder data.
-
-    ``durable=False`` (post-import / progress / tier saves): enqueue through the
-    debounced writer — losing one only narrows crash-recovery coverage until the
-    next batch's durable checkpoint absorbs it (recorder overwrite semantics).
+    Losing one in a crash only means its days are fetched and imported again
+    (recorder overwrite semantics).
     """
-    if not durable:
-        with contextlib.suppress(TimeoutError):
-            await async_save_import_state(hass, entry_id, store, critical=False)
-        return True
-    for _attempt in range(_CHECKPOINT_SAVE_ATTEMPTS):
-        try:
-            result = await async_save_import_state(hass, entry_id, store)
-        except TimeoutError:
-            # A known-stalled write already parked this payload or queued one
-            # follower. A second attempt would only reopen the same window.
-            if import_state_backoff_remaining(entry_id) > 0:
-                return False
-            continue
-        # A discarded-as-stale save returns False: the store was replaced by a
-        # reset/reload and retrying with the same obsolete object cannot
-        # succeed, so the caller defers the batch.
-        return result is not False
-    return False
+    with contextlib.suppress(TimeoutError):
+        await coordinator.async_save_store(critical=False)
 
 
 async def _async_note_completed(
@@ -250,9 +236,10 @@ async def _async_note_failed(coordinator: PGECoordinator, iso: str, error: str) 
 BATCH_OK = "ok"
 BATCH_FAILED = "failed"
 BATCH_DEFERRED = "deferred"
-# Import raised with the recovery marker retained on disk: callers must STOP
-# scheduling further imports so later batches cannot overwrite the earliest
-# repair boundary (the next batch would otherwise replace dirty_from).
+# Import raised: callers must STOP scheduling further imports. A coarse batch
+# retains the recovery marker on disk, and the next batch would otherwise
+# replace that earliest repair boundary; after an hourly batch the recorder
+# write failed and the later tiers would hit the same failure.
 BATCH_FATAL = "fatal"
 
 
@@ -261,132 +248,127 @@ async def _async_import_batch(
     entry_id: str,
     coordinator: PGECoordinator,
     intervals: list[UsageInterval],
+    *,
+    complete_days: Iterable[str] = (),
+    skip_completed_days: Iterable[str] = (),
 ) -> str:
     if not intervals:
         return BATCH_OK
-    store = coordinator.import_store
-    fatal_exc: BaseException | None = None
-    async with coordinator.import_lock:
-        # A hard-released orphaned run carries a revoked generation (its task
-        # context captured the old run generation). Defer before touching
-        # checkpoint or recorder state so a successor job owns the store.
-        stale_check = getattr(coordinator, "_is_stale_backfill_generation", None)
-        if callable(stale_check) and stale_check():
-            _LOGGER.warning(
-                "Backfill batch stale after hard release; deferring %s interval(s)",
-                len(intervals),
-            )
-            return BATCH_DEFERRED
-        # Rebind to the CURRENT store: a hard-released/orphaned run can wait
-        # here while a checkpoint reset or reload replaces and rebinds it.
-        # Adopting the live object keeps the durable marker on the store the
-        # rest of the integration reads — otherwise this critical save would
-        # be discarded as stale yet report success, and the import would run
-        # without crash recovery.
-        store = coordinator.import_store
-        # A prior importer whose recorder import raised left its recovery
-        # marker retained (memory + disk). Overwriting dirty_from here would
-        # destroy the earliest repair boundary — defer until repair clears it.
-        if store.dirty_from is not None:
-            _LOGGER.warning(
-                "Backfill batch deferred: recovery marker %s awaiting repair",
-                store.dirty_from,
-            )
-            return BATCH_DEFERRED
-        # Without the record of parked DAILY/MONTHLY totals (its migration
-        # read failed), partial hours would be added on top of a stored
-        # total. Retry the migration; defer before staging or marking.
-        if not store.coarse_provenance_migration_done and not await coordinator.async_coarse_record_ready_locked():
-            _LOGGER.warning(
-                "Backfill batch deferred: coarse-total record not built yet (recorder read failed); "
-                "leaving %s interval(s) for retry",
-                len(intervals),
-            )
-            return BATCH_DEFERRED
-        # Crash-recovery transaction under import_lock: set the recovery
-        # marker, land it durably, run the recorder import, then clear it.
-        # Correction polling / failed-range retries share this lock and the
-        # dirty_from field, so holding it end-to-end stops another importer
-        # from overwriting or erasing this batch's marker mid-import (a crash
-        # would then have no valid repair boundary). The durable gate still
-        # defers the whole batch when slow storage will not land the marker.
-        include_cost = _include_cost(coordinator)
-        # Write-ahead: the days this batch parks a DAILY/MONTHLY total on go
-        # into the Store record in the same durable save as the marker, so a
-        # crash mid-import cannot leave a total the record does not name.
-        staged = stage_coarse_totals(store, intervals, include_cost=include_cost)
-        store.dirty_from = min(iv.start for iv in intervals).isoformat()
-        if not await _async_save_checkpoint(hass, entry_id, store, durable=True):
-            _LOGGER.warning(
-                "Pre-import checkpoint timed out after %s attempt(s); deferring %s interval(s)",
-                _CHECKPOINT_SAVE_ATTEMPTS,
-                len(intervals),
-            )
-            # Marker never reached disk — clear the in-memory value so a later
-            # debounced progress save cannot persist a phantom dirty_from and
-            # trigger a spurious boot repair. The staged record entries go
-            # with it: nothing was imported.
-            store.dirty_from = None
-            staged.undo(store)
-            return BATCH_DEFERRED
-        try:
-            import_result = await async_import_with_baseline(
-                hass,
-                coordinator.account_key,
-                intervals,
-                include_cost=include_cost,
-                account_id=coordinator.account_id,
-                coarse_record=store,
-            )
-        except Exception as exc:
-            # Keep the marker (memory + disk): a partial recorder write may
-            # exist. The staged record entries stay too. An entry for a day
-            # that did not get its total is dropped at the next import of that
-            # day, unless the stored day happens to have a total's shape (one
-            # non-zero midnight row). Then it is dropped once an import carries
-            # that midnight value plus another hour with energy, or a complete
-            # hourly day, and until then incoming partial hours of that day
-            # are deferred. Handle outside the lock — runtime repair takes
-            # import_lock itself, and any waiter that grabs the lock first now
-            # hits the gate above and defers instead of replacing this
-            # boundary.
-            fatal_exc = exc
-        else:
-            # A MONTHLY total kept out of a month that already holds energy
-            # left the stored rows of its day unchanged. They may be a parked
-            # DAILY total, so the entry the write-ahead replaced comes back.
-            # A series whose write was not confirmed reports nothing here and
-            # keeps its write-ahead entries.
-            staged.restore(
-                store,
-                kwh_days=import_result.coarse_kwh.kept,
-                cost_days=import_result.coarse_cost.kept,
-            )
-            # Soft cost/temperature ack failures still clear dirty_from; mark days for retry.
-            for iso in import_result.cost_failed_days:
-                _mark_failed(store, iso)
-                if iso in store.completed_local_dates:
-                    store.completed_local_dates.remove(iso)
-            store.dirty_from = None
-            store.last_imported_start = min(iv.start for iv in intervals).isoformat()
-            store.last_imported_end = max(iv.end for iv in intervals).isoformat()
-            # Clear-save enqueued while still holding the lock so no other importer
-            # can interleave before the cleared state is queued for disk.
-            await _async_save_checkpoint(hass, entry_id, store)
-    if fatal_exc is not None:
-        _LOGGER.warning("Backfill import failed: %s", fatal_exc)
-        # Best-effort immediate repair of the dirty suffix so later batches are
-        # not blocked on the retained marker; if repair itself fails the marker
-        # persists and the gate above defers later batches until boot or a
-        # correction poll heals it.
-        await coordinator.async_repair_dirty_if_needed()
+    attempt = await async_import_locked(
+        hass,
+        entry_id,
+        coordinator,
+        intervals,
+        include_cost=_include_cost(coordinator),
+        import_statistics=async_import_with_baseline,
+        complete_days=complete_days,
+        skip_completed_days=skip_completed_days,
+    )
+    if attempt.error is not None:
+        _LOGGER.warning("Backfill import failed: %s", attempt.error)
         return BATCH_FATAL
+    if attempt.result is None:
+        _LOGGER.warning(
+            "Backfill batch deferred (%s); leaving %s interval(s) for retry", attempt.outcome, len(intervals)
+        )
+        return BATCH_DEFERRED
     try:
         await coordinator.async_refresh_lifetime_totals()
     except Exception as exc:
         _LOGGER.warning("Backfill import failed: %s", exc)
         return BATCH_FAILED
-    return BATCH_OK if not import_result.cost_failed_days else BATCH_FAILED
+    return BATCH_OK if not attempt.result.cost_failed_days else BATCH_FAILED
+
+
+@dataclass
+class _Chunk:
+    """Fetched days of one tier awaiting one import transaction.
+
+    ``complete`` days already count toward ``sync_progress.done``, so the bar
+    and the stall watchdog move while the chunk collects; ``unwind`` takes them
+    back when the chunk is dropped unimported (cancel, stall abort, timeout).
+    They stay listed while the chunk's import runs, so a cancel that lands
+    while it waits for ``import_lock`` (or a coarse chunk's marker save) still
+    takes them back.
+    """
+
+    resolution: UsageResolution
+    intervals: list[UsageInterval] = field(default_factory=list)
+    days: list[str] = field(default_factory=list)
+    complete: list[str] = field(default_factory=list)
+    windows: int = 0
+
+    def add(self, intervals: list[UsageInterval], days: Iterable[str], complete: Iterable[str]) -> None:
+        # Tiers never share a chunk: a coarse total and hourly rows of the same
+        # days must not meet in one reconciliation.
+        if any(iv.resolution is not self.resolution for iv in intervals):
+            raise ValueError(f"{self.resolution} backfill chunk received rows of another resolution")
+        self.intervals.extend(intervals)
+        self.days.extend(days)
+        self.complete.extend(complete)
+        self.windows += 1
+
+    def unwind(self, coordinator: PGECoordinator) -> None:
+        # A day an import completed (this chunk's, or another importer's
+        # meanwhile) keeps its count.
+        completed = set(coordinator.import_store.completed_local_dates)
+        pending = [iso for iso in self.complete if iso not in completed]
+        if pending:
+            _note_progress(coordinator, -len(pending))
+        self.complete.clear()
+
+
+def _note_progress(coordinator: PGECoordinator, delta: int, *, phase: str | None = None) -> None:
+    """Move ``done`` by ``delta`` fetched days (also the stall-watchdog heartbeat)."""
+    progress = coordinator.sync_progress
+    done = max(0, progress.done + delta)
+    phase = phase or progress.phase
+    coordinator.update_sync_progress(done=done, phase=phase, message=f"{phase.capitalize()} {done}/{progress.total}")
+
+
+async def _async_flush_chunk(
+    hass: HomeAssistant,
+    entry_id: str,
+    coordinator: PGECoordinator,
+    chunk: _Chunk,
+) -> str:
+    """Import a chunk as one transaction and settle its days; empties the chunk."""
+    if not chunk.intervals:
+        chunk.unwind(coordinator)
+        return BATCH_OK
+    intervals, days, complete = chunk.intervals, chunk.days, list(chunk.complete)
+    chunk.intervals, chunk.days, chunk.windows = [], [], 0
+    # ``chunk.complete`` stays filled until the import settles: a cancel while
+    # the import waits reaches the tier's unwind with these days still listed.
+    # Held for minutes: a poll or retry may complete one of these days with
+    # newer data meanwhile; the transaction drops it under import_lock. Its
+    # fetch already counted once in progress, and it stays counted.
+    result = await _async_import_batch(
+        hass, entry_id, coordinator, intervals, complete_days=complete, skip_completed_days=days
+    )
+    chunk.complete.clear()
+    # The transaction settled the days of an import that ran: cost ack
+    # failures are failed, the rest complete.
+    store = coordinator.import_store
+    if result == BATCH_OK:
+        _mark_completed(store, complete)
+    unsettled = [iso for iso in complete if iso not in store.completed_local_dates]
+    if unsettled:
+        _note_progress(coordinator, -len(unsettled))
+    if result == BATCH_DEFERRED:
+        # Nothing was imported: incomplete, not failed, and fetched again.
+        _LOGGER.warning(
+            "%s statistics deferred (reason logged above); leaving %s day(s) incomplete for retry",
+            chunk.resolution.value.capitalize(),
+            len(days),
+        )
+    elif result != BATCH_OK:
+        for iso in days:
+            if iso not in store.completed_local_dates:
+                await _async_note_failed(coordinator, iso, f"{chunk.resolution.value.capitalize()} import failed")
+    await coordinator.async_persist_sync_progress()
+    await _async_save_checkpoint(coordinator)
+    return result
 
 
 async def async_fetch_hourly_day(
@@ -395,8 +377,9 @@ async def async_fetch_hourly_day(
 ) -> tuple[date, list[UsageInterval]]:
     """Fetch one local day at HOURLY resolution (empty list on transport failure).
 
-    Authentication and rate-limit errors propagate (``BACKFILL_STOP_ERRORS``):
-    callers stop instead of moving on to the next day.
+    Authentication, rate-limit and login errors propagate
+    (``BACKFILL_STOP_ERRORS``): callers stop instead of moving on to the next
+    day.
     """
     day_start, day_end = local_day_bounds(day)
     request_end = day_end - timedelta(milliseconds=1)
@@ -440,86 +423,79 @@ async def _async_backfill_hourly(
             return day_out, intervals
 
     coordinator.update_sync_progress(phase=SYNC_PHASE_HOURLY)
-    for idx in range(0, len(pending), concurrency):
-        batch = pending[idx : idx + concurrency]
-        # return_exceptions: wait for every fetch of the batch to finish before
-        # stopping, so no fetch keeps running (and renewing) after the job ended.
-        outcomes = await asyncio.gather(*[_bounded(d) for d in batch], return_exceptions=True)
-        stop_exc = next((o for o in outcomes if isinstance(o, BACKFILL_STOP_ERRORS)), None)
-        if stop_exc is not None:
-            # The batch is not imported; its days stay incomplete for the next job.
-            raise stop_exc
-        other_exc = next((o for o in outcomes if isinstance(o, BaseException)), None)
-        if other_exc is not None:
-            raise other_exc
-        fetched = [o for o in outcomes if not isinstance(o, BaseException)]
-        results = {day: intervals for day, intervals in fetched}
+    chunk = _Chunk(UsageResolution.HOURLY)
+    try:
+        for idx in range(0, len(pending), concurrency):
+            batch = pending[idx : idx + concurrency]
+            # return_exceptions: wait for every fetch of the batch to finish before
+            # stopping, so no fetch keeps running (and renewing) after the job ended.
+            outcomes = await asyncio.gather(*[_bounded(d) for d in batch], return_exceptions=True)
+            stop_exc = next((o for o in outcomes if isinstance(o, BACKFILL_STOP_ERRORS)), None)
+            if stop_exc is not None:
+                # The collected days import without the network; this batch's
+                # days stay incomplete for the next job.
+                await _async_flush_chunk(hass, entry_id, coordinator, chunk)
+                raise stop_exc
+            other_exc = next((o for o in outcomes if isinstance(o, BaseException)), None)
+            if other_exc is not None:
+                raise other_exc
+            fetched = [o for o in outcomes if not isinstance(o, BaseException)]
+            results = {day: intervals for day, intervals in fetched}
 
-        batch_intervals: list[UsageInterval] = []
-        days_to_complete: list[str] = []
-        for day in sorted(batch):
-            intervals = results.get(day)
-            iso = day.isoformat()
-            if intervals is None:
-                await _async_note_failed(coordinator, iso, f"Hourly fetch failed for {iso}")
-                continue
+            collected = 0
+            for day in sorted(batch):
+                intervals = results.get(day)
+                iso = day.isoformat()
+                if intervals is None:
+                    await _async_note_failed(coordinator, iso, f"Hourly fetch failed for {iso}")
+                    continue
 
-            clipped = clip_hourly_to_local_day(day, intervals)
-            ok_complete, reason = validate_hourly_day(day, clipped, clip_boundary=False)
-            if is_invalid_closed_day(ok_complete, reason):
-                _LOGGER.warning(
-                    "Hourly backfill day %s invalid (%s) — will try daily/monthly",
-                    iso,
-                    reason,
-                )
-                await _async_note_failed(coordinator, iso, f"{iso}:{reason}")
-                continue
+                clipped = clip_hourly_to_local_day(day, intervals)
+                ok_complete, reason = validate_hourly_day(day, clipped, clip_boundary=False)
+                if is_invalid_closed_day(ok_complete, reason):
+                    _LOGGER.warning(
+                        "Hourly backfill day %s invalid (%s) — will try daily/monthly",
+                        iso,
+                        reason,
+                    )
+                    await _async_note_failed(coordinator, iso, f"{iso}:{reason}")
+                    continue
 
-            gap_rows = explicit_gap_intervals(clipped)
-            if gap_rows:
-                _LOGGER.warning(
-                    "Hourly backfill day %s %s — %s explicit null interval(s); "
-                    "importing %s energy sample(s) and not retrying coarse tiers",
-                    iso,
-                    reason,
-                    len(gap_rows),
-                    len(importable_energy_intervals(clipped)),
-                )
-            # Keep unavailable rows so temperature overlay can still import °F;
-            # statistics skips null-kWh for energy/cost series.
-            if clipped:
-                batch_intervals.extend(clipped)
-            if ok_complete:
-                days_to_complete.append(iso)
+                gap_rows = explicit_gap_intervals(clipped)
+                if gap_rows:
+                    _LOGGER.warning(
+                        "Hourly backfill day %s %s — %s explicit null interval(s); "
+                        "importing %s energy sample(s) and not retrying coarse tiers",
+                        iso,
+                        reason,
+                        len(gap_rows),
+                        len(importable_energy_intervals(clipped)),
+                    )
+                # Keep unavailable rows so temperature overlay can still import °F;
+                # statistics skips null-kWh for energy/cost series.
+                if clipped:
+                    chunk.add(clipped, [iso], [iso] if ok_complete else [])
+                    collected += int(ok_complete)
 
-        if batch_intervals:
-            result = await _async_import_batch(hass, entry_id, coordinator, batch_intervals)
-            if result == BATCH_DEFERRED:
-                # The batch deferred and nothing was imported — do not
-                # classify these as failed. Leave them incomplete for retry.
-                _LOGGER.warning(
-                    "Hourly statistics deferred (reason logged above); leaving %s day(s) incomplete for retry",
-                    len(batch),
-                )
-                await _async_save_checkpoint(hass, entry_id, store)
-            elif result == BATCH_FATAL:
-                # Marker retained for boot repair: stop scheduling further
-                # imports so later batches cannot replace the boundary.
-                for day in sorted(batch):
-                    await _async_note_failed(coordinator, day.isoformat(), "Hourly import failed")
+            _note_progress(coordinator, collected, phase=SYNC_PHASE_HOURLY)
+            await coordinator.async_persist_sync_progress()
+            if (
+                len(chunk.days) >= HOURLY_CHUNK_DAYS
+                and await _async_flush_chunk(hass, entry_id, coordinator, chunk) == BATCH_FATAL
+            ):
+                # The recorder write failed: stop scheduling further imports.
                 _LOGGER.error("Hourly statistics stopping after fatal batch failure")
                 return True
-            elif result != BATCH_OK:
-                for day in sorted(batch):
-                    await _async_note_failed(coordinator, day.isoformat(), "Hourly import failed")
-                await _async_save_checkpoint(hass, entry_id, store)
-            else:
-                await _async_note_completed(coordinator, store, days_to_complete, phase=SYNC_PHASE_HOURLY)
-                await _async_save_checkpoint(hass, entry_id, store)
-        else:
-            await _async_save_checkpoint(hass, entry_id, store)
-
-        await asyncio.sleep(BACKFILL_DELAY_BETWEEN_CHUNKS)
+            await asyncio.sleep(BACKFILL_DELAY_BETWEEN_CHUNKS)
+        if await _async_flush_chunk(hass, entry_id, coordinator, chunk) == BATCH_FATAL:
+            _LOGGER.error("Hourly statistics stopping after fatal batch failure")
+            return True
+    except BaseException:
+        # Cancel, stall abort, tier timeout or hard release: a cancelled task
+        # must exit promptly and its generation may be revoked, so the
+        # collected days are not imported. They stay incomplete.
+        chunk.unwind(coordinator)
+        raise
     return False
 
 
@@ -551,63 +527,70 @@ async def _async_backfill_daily(
     """Run the daily tier; True when a fatal batch must stop all tiers."""
     store = coordinator.import_store
     coordinator.update_sync_progress(phase=SYNC_PHASE_DAILY)
-    for month_start, month_end in iter_month_windows(start, end):
-        completed = set(store.completed_local_dates)
-        month_incomplete = [
-            d for d in _iter_days(month_start, month_end) if d.isoformat() not in completed and d not in blocked_days
-        ]
-        if not month_incomplete:
-            continue
-        need_start, need_end = month_incomplete[0], month_incomplete[-1]
-        req_start, req_end = _daily_request_window(need_start, need_end)
-        try:
-            response = await coordinator.async_get_usage_with_auth_retry(
-                req_start,
-                req_end,
-                resolution=UsageResolution.DAILY,
-            )
-        except BACKFILL_STOP_ERRORS:
-            raise
-        except Exception as exc:
-            _LOGGER.warning("Daily backfill fetch failed for %s..%s: %s", need_start, need_end, exc)
-            for day in month_incomplete:
-                await _async_note_failed(coordinator, day.isoformat(), f"Daily fetch failed: {exc}")
-            await _async_save_checkpoint(hass, entry_id, store)
-            continue
-
-        needed = {d.isoformat() for d in month_incomplete}
-        normalized: list[UsageInterval] = []
-        covered: list[str] = []
-        for iv in response.intervals:
-            daily = _normalize_daily_interval(iv)
-            day_iso = daily.start.astimezone(PGE_TZ).date().isoformat()
-            if day_iso not in needed:
+    chunk = _Chunk(UsageResolution.DAILY)
+    try:
+        for month_start, month_end in iter_month_windows(start, end):
+            completed = set(store.completed_local_dates)
+            month_incomplete = [
+                d
+                for d in _iter_days(month_start, month_end)
+                if d.isoformat() not in completed and d not in blocked_days
+            ]
+            if not month_incomplete:
                 continue
-            normalized.append(daily)
-            covered.append(day_iso)
-
-        if normalized:
-            result = await _async_import_batch(hass, entry_id, coordinator, normalized)
-            if result == BATCH_DEFERRED:
-                # Same policy as hourly/monthly: deferred means unimported, not failed.
-                _LOGGER.warning(
-                    "Daily statistics deferred (reason logged above); leaving %s day(s) incomplete for retry",
-                    len(month_incomplete),
+            need_start, need_end = month_incomplete[0], month_incomplete[-1]
+            req_start, req_end = _daily_request_window(need_start, need_end)
+            try:
+                response = await coordinator.async_get_usage_with_auth_retry(
+                    req_start,
+                    req_end,
+                    resolution=UsageResolution.DAILY,
                 )
-            elif result == BATCH_FATAL:
+            except BACKFILL_STOP_ERRORS:
+                await _async_flush_chunk(hass, entry_id, coordinator, chunk)
+                raise
+            except Exception as exc:
+                _LOGGER.warning("Daily backfill fetch failed for %s..%s: %s", need_start, need_end, exc)
+                for day in month_incomplete:
+                    await _async_note_failed(coordinator, day.isoformat(), f"Daily fetch failed: {exc}")
+                await _async_save_checkpoint(coordinator)
+                continue
+
+            needed = {d.isoformat() for d in month_incomplete}
+            normalized: list[UsageInterval] = []
+            covered: list[str] = []
+            for iv in response.intervals:
+                daily = _normalize_daily_interval(iv)
+                day_iso = daily.start.astimezone(PGE_TZ).date().isoformat()
+                if day_iso not in needed:
+                    continue
+                normalized.append(daily)
+                covered.append(day_iso)
+
+            if normalized:
+                covered = sorted(set(covered))
+                chunk.add(normalized, sorted(needed), covered)
+                _note_progress(coordinator, len(covered), phase=SYNC_PHASE_DAILY)
+                await coordinator.async_persist_sync_progress()
+            else:
+                for day in month_incomplete:
+                    await _async_note_failed(coordinator, day.isoformat(), "Daily response empty")
+                await _async_save_checkpoint(coordinator)
+            if (
+                chunk.windows >= DAILY_CHUNK_MONTHS
+                and await _async_flush_chunk(hass, entry_id, coordinator, chunk) == BATCH_FATAL
+            ):
                 # Marker retained for boot repair; stop further daily imports.
                 _LOGGER.error("Daily statistics stopping after fatal batch failure")
                 return True
-            elif result == BATCH_OK:
-                await _async_note_completed(coordinator, store, covered, phase=SYNC_PHASE_DAILY)
-            else:
-                for day in month_incomplete:
-                    await _async_note_failed(coordinator, day.isoformat(), "Daily import failed")
-        else:
-            for day in month_incomplete:
-                await _async_note_failed(coordinator, day.isoformat(), "Daily response empty")
-        await _async_save_checkpoint(hass, entry_id, store)
-        await asyncio.sleep(BACKFILL_DELAY_BETWEEN_CHUNKS)
+            await asyncio.sleep(BACKFILL_DELAY_BETWEEN_CHUNKS)
+        if await _async_flush_chunk(hass, entry_id, coordinator, chunk) == BATCH_FATAL:
+            _LOGGER.error("Daily statistics stopping after fatal batch failure")
+            return True
+    except BaseException:
+        # Same as hourly: a cancelled tier does not import what it collected.
+        chunk.unwind(coordinator)
+        raise
     return False
 
 
@@ -657,13 +640,13 @@ async def _async_backfill_monthly(
         _LOGGER.warning("Monthly backfill fetch failed for %s..%s: %s", incomplete[0], fetch_end_day, exc)
         for day in incomplete:
             await _async_note_failed(coordinator, day.isoformat(), f"Monthly fetch failed: {exc}")
-        await _async_save_checkpoint(hass, entry_id, store)
+        await _async_save_checkpoint(coordinator)
         return False
 
     if not response.intervals:
         for day in incomplete:
             await _async_note_failed(coordinator, day.isoformat(), "Monthly response empty")
-        await _async_save_checkpoint(hass, entry_id, store)
+        await _async_save_checkpoint(coordinator)
         return False
 
     needed_days = set(incomplete)
@@ -717,7 +700,7 @@ async def _async_backfill_monthly(
                 "Monthly statistics deferred (reason logged above); leaving %s covered day(s) incomplete for retry",
                 len(set(covered_days)),
             )
-            await _async_save_checkpoint(hass, entry_id, store)
+            await _async_save_checkpoint(coordinator)
             return False
         if result == BATCH_FATAL:
             # Marker retained on disk for boot repair: stop the monthly tier so
@@ -741,7 +724,7 @@ async def _async_backfill_monthly(
         # The response had periods, just none covering these days (mid-service gap).
         for day in sorted(needed_days):
             await _async_note_failed(coordinator, day.isoformat(), "No monthly period covers this day")
-    await _async_save_checkpoint(hass, entry_id, store)
+    await _async_save_checkpoint(coordinator)
     return False
 
 
@@ -750,7 +733,7 @@ async def _async_stop_backfill(
     days: list[date],
     exc: Exception,
 ) -> None:
-    """End the job after an authentication or rate-limit error.
+    """End the job after an authentication, rate-limit or login error.
 
     Days not yet completed stay incomplete and are not marked failed: they
     did not fail on their own, and the next backfill (resume at setup, auto
@@ -759,7 +742,12 @@ async def _async_stop_backfill(
     """
     store = coordinator.import_store
     remaining = sum(1 for d in days if d.isoformat() not in store.completed_local_dates)
-    kind = "rate limited" if isinstance(exc, PGERateLimitError) else "authentication failed"
+    if isinstance(exc, PGERateLimitError):
+        kind = "rate limited"
+    elif isinstance(exc, PGELoginConnectionError):
+        kind = "login failed"
+    else:
+        kind = "authentication failed"
     reason = f"{kind} ({exc})"
     message = f"Backfill stopped: {reason}; {remaining} day(s) left for the next sync"
     _LOGGER.error("PGE %s", message)
@@ -810,15 +798,16 @@ async def async_backfill_range(
         await coordinator.async_persist_sync_progress()
         store.target_start = None
         store.target_end = None
-        await async_save_import_state(hass, entry_id, store)
+        await coordinator.async_save_store()
         return
 
     range_start, range_end = days[0], days[-1]
     hourly_days = _hourly_days(coordinator)
     hourly_range = compute_hourly_date_range(range_start, range_end, hourly_days)
 
-    # A fatal batch retains the recovery marker for repair; running later
-    # tiers would replace that earliest repair boundary with a newer batch.
+    # A fatal batch stops the later tiers: a coarse batch retains the recovery
+    # marker for repair, which a newer batch would replace; after a fatal
+    # hourly batch the recorder write failed.
     # Subsequent tiers are skipped while the marker is retained — this covers
     # fatal batches AND interrupted/cancelled transactions alike.
     fatal_stop = False
@@ -831,8 +820,7 @@ async def async_backfill_range(
         )
         try:
             # Timeout only fires if the tier is at a cancellable await; hard release
-            # covers non-cancellable hangs. A cancelled tier may leave dirty_from set
-            # for async_repair_dirty_if_needed on the next boot.
+            # covers non-cancellable hangs. The hourly tier sets no dirty_from.
             fatal_stop = bool(
                 await asyncio.wait_for(
                     _async_backfill_hourly(hass, entry_id, coordinator, hourly_range[0], hourly_range[1]),
@@ -915,13 +903,13 @@ async def async_backfill_range(
     in_job = {d.isoformat() for d in days}
     completed = set(store.completed_local_dates)
     store.failed_local_dates = [iso for iso in store.failed_local_dates if iso not in completed]
-    await async_save_import_state(hass, entry_id, store)
+    await coordinator.async_save_store()
 
     if not remaining:
         # Every in-job day is completed, so the filter above already cleared their failures.
         store.target_start = None
         store.target_end = None
-        await async_save_import_state(hass, entry_id, store)
+        await coordinator.async_save_store()
         coordinator.complete_sync_job(message="Backfill done")
         await coordinator.async_persist_sync_progress()
     else:

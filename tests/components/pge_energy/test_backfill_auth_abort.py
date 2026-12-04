@@ -19,7 +19,6 @@ from custom_components.pge_energy.backfill import (
     async_fetch_hourly_day,
 )
 from custom_components.pge_energy.const import (
-    DOMAIN,
     SYNC_STATUS_BACKFILLING,
     SYNC_STATUS_FAILED,
     TOKEN_FRESH_WINDOW_SECONDS,
@@ -36,6 +35,7 @@ from custom_components.pge_energy.models import UsageResolution, UsageResponse
 from custom_components.pge_energy.portal_auth import PortalAuthResult
 from custom_components.pge_energy.store import ImportStoreData
 from custom_components.pge_energy.time_util import PGE_TZ, local_day_bounds, today_local
+from tests.loaded_entries import add_loaded_entry
 
 LOGIN = "custom_components.pge_energy.portal_auth.async_login_or_refresh"
 
@@ -55,7 +55,7 @@ def _make_coordinator(*, concurrency: int = 4) -> PGECoordinator:
         side_effect=lambda coro, name="", eager_start=False: asyncio.create_task(coro)
     )
     hass.config_entries.async_update_entry = MagicMock()
-    hass.data = {DOMAIN: {}}
+    hass.data = {}
     entry = MagicMock()
     entry.entry_id = "entry1"
     entry.options = {"backfill_concurrency": concurrency}
@@ -79,7 +79,7 @@ def _make_coordinator(*, concurrency: int = 4) -> PGECoordinator:
     coord._import_store = ImportStoreData(account_key="keykeykeykeykeyk")
     coord.async_update_listeners = MagicMock()
     coord.async_request_refresh = AsyncMock()
-    hass.data[DOMAIN][entry.entry_id] = coord
+    add_loaded_entry(hass, coord)
     return coord
 
 
@@ -111,7 +111,6 @@ async def _run_year_backfill(coord: PGECoordinator, login: AsyncMock) -> None:
     with (
         patch(LOGIN, login),
         patch.object(backfill, "BACKFILL_DELAY_BETWEEN_CHUNKS", 0),
-        patch.object(backfill, "async_save_import_state", AsyncMock()),
         patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock()),
         patch.object(backfill, "_async_import_batch", AsyncMock(return_value=backfill.BATCH_OK)),
     ):
@@ -261,7 +260,6 @@ async def test_connection_error_for_one_day_does_not_stop_hourly_tier():
     with (
         patch(LOGIN, _login_mock()) as login,
         patch.object(backfill, "BACKFILL_DELAY_BETWEEN_CHUNKS", 0),
-        patch.object(backfill, "async_save_import_state", AsyncMock()),
         patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock()),
     ):
         fatal = await _async_backfill_hourly(coord.hass, coord.entry.entry_id, coord, start, end)
@@ -302,7 +300,6 @@ async def test_hourly_batch_waits_for_in_flight_fetches_before_stopping():
 
     with (
         patch.object(backfill, "async_fetch_hourly_day", fetch),
-        patch.object(backfill, "async_save_import_state", AsyncMock()),
         patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock()),
         pytest.raises(PGEAuthenticationError),
     ):
@@ -319,7 +316,7 @@ async def test_retry_failed_ranges_stops_at_first_auth_error(monkeypatch):
     coord.import_store.failed_local_dates = list(days)
     fetch = AsyncMock(side_effect=PGEAuthenticationError("401"))
     monkeypatch.setattr(pge_root, "async_fetch_hourly_day", fetch)
-    monkeypatch.setattr(pge_root, "async_save_import_state", AsyncMock())
+    monkeypatch.setattr("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock())
 
     await pge_root._async_retry_failed_ranges(MagicMock(), coord)
 

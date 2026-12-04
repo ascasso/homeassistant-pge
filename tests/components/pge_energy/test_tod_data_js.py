@@ -51,7 +51,9 @@ def test_tod_copy_has_no_billed_or_raw_enum():
     assert "Avg portal ¢/kWh" in source
     assert "PGE has no official comparison for this account" in source
     assert "Live rate:" in source
-    assert "Catalog:" in source
+    # Issue 50: no tariff updater, so no "Catalog: current/stale" status.
+    assert "Catalog:" not in source
+    assert 'catalog: "PGE rates (bundled)"' in source
 
 
 def test_panel_ships_tod_section_and_render():
@@ -60,7 +62,9 @@ def test_panel_ships_tod_section_and_render():
     assert 'id="panel-tod"' in source
     assert "await this._renderTod();" in source
     assert "async _renderTod()" in source
-    assert "async _renderTodBody(" in source
+    assert "async _renderTodBodyMain(" in source
+    # Issue 53: the uncalled near-copy is gone.
+    assert "async _renderTodBody(" not in source
     # Used by share bar / table / legend — must be imported (ReferenceError blanks /pge).
     import_end = source.find('from "./data.js')
     assert import_end > 0
@@ -85,7 +89,11 @@ def test_panel_ships_tod_section_and_render():
     assert "dual-source" in source
     assert "TOD estimate" in source
     assert "Basic estimate" in source
-    assert "tariff-status-block" in source
+    # Issue 50: the static "Rates used" list replaces the tariff status block.
+    assert "tariff-status-block" not in source
+    assert "tariff_status" not in source
+    assert "tod-rates-used" in source
+    assert "Rates used" in source
     assert 'data-persist="tod_compare"' in source
     assert "data-tod-range" in source
     assert 'aria-label="TOD estimate range"' in source

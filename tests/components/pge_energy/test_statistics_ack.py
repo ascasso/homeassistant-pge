@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.components.recorder.tasks import SynchronizeTask
+from homeassistant.core import HomeAssistant
 
 from custom_components.pge_energy.const import (
     COARSE_TIER_MONTHLY,
@@ -19,6 +22,7 @@ from custom_components.pge_energy.statistics import (
     async_ack_external_statistics,
     async_import_with_baseline,
     async_verify_statistic_states,
+    async_wait_recorder_queue,
 )
 from custom_components.pge_energy.time_util import PGE_TZ
 
@@ -67,6 +71,29 @@ async def test_verify_distinguishes_absent_from_stale():
             start=start,
             end=start + timedelta(hours=1),
         )
+
+
+@pytest.mark.asyncio
+async def test_verify_catches_a_stale_sum_under_a_right_state():
+    hass = MagicMock()
+    start = datetime(2025, 7, 1, 8, tzinfo=UTC)
+    with patch(
+        "custom_components.pge_energy.statistics._async_get_stats_map",
+        new=AsyncMock(return_value={start: {"state": 0.04, "sum": 1.0}}),
+    ):
+        # Without expected sums only the state is compared.
+        await async_verify_statistic_states(
+            hass, "pge_energy:key_cost", {start: 0.04}, start=start, end=start + timedelta(hours=1)
+        )
+        with pytest.raises(RuntimeError, match="sum stale"):
+            await async_verify_statistic_states(
+                hass,
+                "pge_energy:key_cost",
+                {start: 0.04},
+                start=start,
+                end=start + timedelta(hours=1),
+                expected_sums={start: 5.04},
+            )
 
 
 @pytest.mark.asyncio
@@ -138,6 +165,66 @@ async def test_ack_retries_the_write():
     assert add.call_count == 1
 
 
+@pytest.mark.asyncio
+async def test_wait_queues_a_marker_even_when_the_recorder_reports_nothing_pending():
+    """The recorder's queue is empty while its thread runs the import it took off it (fork issue 106)."""
+    hass = MagicMock(spec=HomeAssistant)
+    recorder = MagicMock()
+    recorder.async_get_commit_future.return_value = None  # what the old wait relied on
+    queued: list[SynchronizeTask] = []
+    recorder.queue_task.side_effect = queued.append
+    with patch("custom_components.pge_energy.statistics.get_instance", return_value=recorder):
+        wait = asyncio.ensure_future(async_wait_recorder_queue(hass))
+        await asyncio.sleep(0)
+        assert not wait.done()  # still waiting for the recorder to reach the marker
+        assert len(queued) == 1 and isinstance(queued[0], SynchronizeTask)
+        queued[0].future.set_result(None)
+        assert await wait is True
+
+
+@pytest.mark.asyncio
+async def test_wait_gives_up_on_a_stuck_recorder(caplog: pytest.LogCaptureFixture):
+    hass = MagicMock(spec=HomeAssistant)
+    recorder = MagicMock()  # queue_task never runs the marker
+    with patch("custom_components.pge_energy.statistics.get_instance", return_value=recorder):
+        assert await async_wait_recorder_queue(hass, timeout=0.01) is False
+    recorder.queue_task.assert_called_once()
+    assert "Recorder did not reach the queued statistics writes" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_ack_does_not_queue_a_second_copy_behind_a_stuck_recorder():
+    """A write the recorder has not reached is still queued, not dropped."""
+    hass = MagicMock(spec=HomeAssistant)
+    start = datetime(2025, 7, 1, 8, tzinfo=UTC)
+    stats = [{"start": start, "state": 1.0, "sum": 1.0}]
+    wait = AsyncMock(return_value=False)
+    with (
+        patch("custom_components.pge_energy.statistics.async_wait_recorder_queue", wait),
+        patch("custom_components.pge_energy.statistics.async_add_external_statistics") as add,
+        patch(
+            "custom_components.pge_energy.statistics._async_get_stats_map",
+            new=AsyncMock(return_value={}),
+        ),
+        patch(
+            "custom_components.pge_energy.statistics._async_log_ack_failure_diagnostics",
+            new=AsyncMock(),
+        ),
+        pytest.raises(RuntimeError, match="did not reach the write in time"),
+    ):
+        await async_ack_external_statistics(
+            hass,
+            statistic_id="pge_energy:key_consumption",
+            metadata=_meta(),
+            stats=stats,
+            expected_states={start: 1.0},
+            start=start,
+            end=start + timedelta(hours=1),
+        )
+    assert wait.await_count == 1
+    add.assert_not_called()
+
+
 def test_scrub_zero_starts_stay_in_expected_states_path():
     """A retired MONTHLY total is an explicit 0.0 in the overlay, so the ack checks it."""
     month_start = datetime(2025, 9, 1, 7, tzinfo=UTC)
@@ -184,18 +271,14 @@ def _interval(hour: int, kwh: float, amount: float, *, day: int = 1) -> UsageInt
 
 
 @pytest.mark.asyncio
-async def test_cost_ack_failure_is_nonfatal_and_mirrors():
+async def test_cost_ack_failure_is_nonfatal_and_both_series_are_written():
     intervals = [_interval(8, 1.0, 0.04)]
     cost_day = intervals[0].start.astimezone(PGE_TZ).date().isoformat()
-    mirror_calls: list[str] = []
 
     async def ack_side_effect(hass, *, statistic_id, metadata, stats, expected_states, start, end):
         if statistic_id.endswith("_cost"):
             raise RuntimeError("Recorder state stale … expected=0.04 actual=0.01")
         return None
-
-    def mirror(hass, *, account_key, unique_suffix, entity_metadata, stats):
-        mirror_calls.append(unique_suffix)
 
     with (
         patch(
@@ -210,14 +293,10 @@ async def test_cost_ack_failure_is_nonfatal_and_mirrors():
             "custom_components.pge_energy.statistics._async_anchor_sum",
             new=AsyncMock(return_value=0.0),
         ),
-        patch("custom_components.pge_energy.statistics.async_add_external_statistics"),
+        patch("custom_components.pge_energy.statistics.async_add_external_statistics") as add,
         patch(
             "custom_components.pge_energy.statistics.async_ack_external_statistics",
             new=AsyncMock(side_effect=ack_side_effect),
-        ),
-        patch(
-            "custom_components.pge_energy.statistics._async_mirror_entity_statistics",
-            side_effect=mirror,
         ),
         patch(
             "custom_components.pge_energy.statistics._async_import_temperature_overlay",
@@ -229,8 +308,9 @@ async def test_cost_ack_failure_is_nonfatal_and_mirrors():
     assert isinstance(result, ImportBaselineResult)
     assert result == 1
     assert cost_day in result.cost_failed_days
-    assert "cost" in mirror_calls
-    assert "energy" in mirror_calls
+    written = [c.args[1]["statistic_id"] for c in add.call_args_list]
+    # An hourly import writes an explicit zero return as well.
+    assert written == ["pge_energy:key_consumption", "pge_energy:key_return", "pge_energy:key_cost"]
 
 
 @pytest.mark.asyncio
@@ -260,7 +340,6 @@ async def test_consumption_ack_failure_still_propagates():
             "custom_components.pge_energy.statistics.async_ack_external_statistics",
             new=AsyncMock(side_effect=ack_side_effect),
         ),
-        patch("custom_components.pge_energy.statistics._async_mirror_entity_statistics"),
         patch(
             "custom_components.pge_energy.statistics._async_import_temperature_overlay",
             new=AsyncMock(return_value=set()),

@@ -22,16 +22,46 @@ class PGEAuthorizationError(PGEError):
     pass
 
 
-class PGERateLimitError(PGEError):
-    """GraphQL HTTP 429 or Cognito InitiateAuth throttle / password-attempt lockout."""
+# ``PGERateLimitError.service`` for a login rate limit: the service that sent it.
+RATE_LIMIT_COGNITO = "Cognito"
+RATE_LIMIT_PGE_API = "PGE API"
 
-    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+
+class PGERateLimitError(PGEError):
+    """PGE API HTTP 429 (GraphQL, token exchange, bill PDF) or Cognito throttle / password-attempt lockout.
+
+    ``service`` names the service of a login rate limit (``RATE_LIMIT_COGNITO``
+    or ``RATE_LIMIT_PGE_API``), so a log line does not guess it; ``None`` when
+    unknown, for example while a login cooldown is running.
+    """
+
+    def __init__(self, message: str, *, retry_after: float | None = None, service: str | None = None) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+        self.service = service
 
 
 class PGEConnectionError(PGEError):
     pass
+
+
+class PGELoginConnectionError(PGEConnectionError):
+    """A login failed with a connection error (fork issue 130).
+
+    Raised by ``PGEAuthManager`` for a Cognito 403 or 5xx, an Apigee 403, no
+    PGE host left, or a transport failure during a login. Not about the
+    request that needed the token: a caller that walks many requests (a
+    backfill, the bill PDF sync) stops instead of logging in again for the
+    next one.
+    """
+
+
+class PGERedirectError(PGEConnectionError):
+    """A PGE or Cognito host answered with a 3xx redirect.
+
+    Redirects are never followed, because a credential would go with them. It
+    is a host failure, and a retry on the same host gets the same answer.
+    """
 
 
 class PGEGraphQLError(PGEError):
@@ -41,14 +71,6 @@ class PGEGraphQLError(PGEError):
 
 
 class PGESchemaError(PGEError):
-    pass
-
-
-class PGENoDataError(PGEError):
-    pass
-
-
-class PGEAccountNotFoundError(PGEError):
     pass
 
 
@@ -69,7 +91,3 @@ class PGEPasswordRejectedError(PGEAuthenticationError):
     counts toward Cognito's lockout, so it must not be retried until the user
     enters new credentials.
     """
-
-
-class PGEDiscoveryIncompleteError(PGEError):
-    """Credential HTTP chain not yet discovered / fixture-backed."""

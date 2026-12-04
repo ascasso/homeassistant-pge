@@ -2,7 +2,7 @@
 
 Build under test: `0.13.3` frontend (`?v=0.13.3`), plus the uncommitted `custom_components/pge_energy/frontend/pge-panel.js` change on `dev`.
 Browser: Ego Lite, live HA at `http://127.0.0.1:8123`, light theme, logged in as the local dev owner.
-Method: each tab was opened at each window width from `.agents/rules/responsive-viewports.mdc`. The page was scrolled to the bottom to trigger lazy charts, then captured as a full-page screenshot. DOM measurements came from the panel shadow root and are used only to name selectors and sizes. Every finding below was first seen in a screenshot.
+Method: each tab was opened at each window width from the viewport table (then `.agents/rules/responsive-viewports.mdc`, now in AGENTS.md). The page was scrolled to the bottom to trigger lazy charts, then captured as a full-page screenshot. DOM measurements came from the panel shadow root and are used only to name selectors and sizes. Every finding below was first seen in a screenshot.
 
 Screenshots: `qa-screenshots/design-review-2026-10-18/` (gitignored). File names follow `<tab>-<window>.png`. Close-up crops are named `issue-*.png`.
 
@@ -272,7 +272,7 @@ nameGap: narrow ? 30 : 40,
 
 ## R. Rule conflict
 
-**R1. The viewport table in `.agents/rules/responsive-viewports.mdc` cannot pass while the container thresholds stay at 820 and 1,520 px.** The table sets column counts by *window* width (960 → 4, 1100 → 4, 1680 → 7). The CSS correctly measures `#kpis`, and the HA sidebar (256 px) plus padding takes about 290 px. Measured `#kpis` widths are 672 px at 960, 812 px at 1100, and about 1,390 px at 1680. All three fall into the lower bucket.
+**R1. The viewport table (then `.agents/rules/responsive-viewports.mdc`, now in AGENTS.md) cannot pass while the container thresholds stay at 820 and 1,520 px.** The table sets column counts by *window* width (960 → 4, 1100 → 4, 1680 → 7). The CSS correctly measures `#kpis`, and the HA sidebar (256 px) plus padding takes about 290 px. Measured `#kpis` widths are 672 px at 960, 812 px at 1100, and about 1,390 px at 1680. All three fall into the lower bucket.
 
 A card-width threshold alone cannot fix this. At window 780 the HA sidebar is hidden, so `#kpis` is 726 px, and it must show 2 columns. At 960 the sidebar is open, `#kpis` is 638 px, and it must show 4. The fix combines the window and the card:
 

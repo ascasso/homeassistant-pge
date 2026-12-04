@@ -1,42 +1,4 @@
 {
   "description": "Known findings of scripts/check_frontend_types.mjs (fork issue 49). Keyed by file, code and name, never by line. Delete an entry when its finding is fixed; the check fails if an entry no longer occurs, or if a finding is not listed. `count` defaults to 1.",
-  "findings": [
-    {
-      "file": "pge-panel.js",
-      "code": "TS2339",
-      "name": "_resumeChartDialog",
-      "note": "Issue 53: pge-panel.js calls a method that does not exist, so the optional call never happens and an expanded chart is not restored after a refresh. Fix: call resumeChartDialog(this)."
-    },
-    {
-      "file": "pge-panel.js",
-      "code": "TS2393",
-      "name": "_resizeChartsUnder",
-      "count": 2,
-      "note": "Issue 53: the method is defined twice in PgeEnergyPanel (lines 2112 and 4627 at a3e61fe); the second definition silently wins. Delete the first after checking what its callers expect."
-    },
-    {
-      "file": "pge-panel.js",
-      "code": "TS6133",
-      "name": "FACTORY_RENDERERS",
-      "note": "Not in issue 53: imported from chart-gallery.js and never used. Delete the import."
-    },
-    {
-      "file": "pge-panel.js",
-      "code": "TS6133",
-      "name": "aggregateEstimatedCostSeries",
-      "note": "Not in issue 53: imported from data.js and never used. Delete the import."
-    },
-    {
-      "file": "pge-panel.js",
-      "code": "TS6133",
-      "name": "formatSignedKwh",
-      "note": "Not in issue 53: imported from data.js and never used. Delete the import."
-    },
-    {
-      "file": "pge-panel.js",
-      "code": "TS6133",
-      "name": "resumeChartDialog",
-      "note": "Issue 53: imported from chart-gallery.js and never called. Goes away when the _resumeChartDialog call is fixed."
-    }
-  ]
+  "findings": []
 }
