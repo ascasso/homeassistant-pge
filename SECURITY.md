@@ -20,12 +20,30 @@
 
 | Data                                 | Location         | Notes                                                                      |
 | ------------------------------------ | ---------------- | -------------------------------------------------------------------------- |
-| Email / password or refresh secret   | HA config entry  | HA’s storage trust boundary                                                |
-| Short-lived access token             | Memory preferred | Persist only when renewal requires it                                      |
+| Email, password, refresh token       | HA config entry  | Not encrypted; see [Credentials at rest](#credentials-at-rest)             |
+| Short-lived access token             | HA config entry  | Written back after each renewal; not encrypted                             |
 | Immutable `account_key`              | HA config entry  | Not derived from renewable person IDs                                      |
 | Encrypted account / premise / SA ids | HA config entry  | Opaque portal identifiers for billing/programs; redact in diagnostics/logs |
 | Import/backfill state                | HA `Store`       | No secrets; includes billing ledger offset checkpoint                      |
 | Statistics                           | HA recorder      | Cumulative energy/cost + billing mean/sum series                           |
+
+## Credentials at rest
+
+The PGE email, password and refresh token are stored in the Home Assistant config entry, in the file `.storage/core.config_entries`. The file is not encrypted. Every Home Assistant integration keeps its config entry data this way. The short-lived access token is stored there too.
+
+The file is in the config folder, and every Home Assistant backup includes the config folder. Anyone who can read the config folder, or a backup of it, can log in to the PGE account.
+
+What to do:
+
+- Keep backups encrypted. Home Assistant encrypts backups by default, and a backup location can turn that off. Check the setting for each location, and keep the encryption key (the emergency kit) somewhere safe and apart from the backups. A backup downloaded from the Home Assistant backup page is decrypted on the fly, so keep that file private or download it encrypted. See [Backups](https://www.home-assistant.io/common-tasks/general/backups/).
+- Restrict who can read the config folder and the backup storage.
+- Use a PGE password that you use nowhere else.
+
+Diagnostics redact these fields (see below), so a diagnostics download does not carry them.
+
+## No MFA
+
+The integration cannot answer an MFA or CAPTCHA challenge, so the PGE account must have MFA switched off. The password alone then opens the PGE account. Use a long, unique password for it, and see [Credentials at rest](#credentials-at-rest) for how the password is kept.
 
 ## Diagnostics redaction
 
@@ -52,6 +70,7 @@ A bill PDF holds the customer name, service address, account number, usage, and 
 
 1. Change the PGE portal password (and revoke sessions if the portal offers that).
 2. Remove the integration from Home Assistant.
+3. Older Home Assistant backups still hold the old password and refresh token. Keep them private after the change: a password change alone may not end the session that refresh token belongs to.
 
 ## Options / reauth
 
