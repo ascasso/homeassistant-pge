@@ -207,18 +207,14 @@ def _interval(hour: int, kwh: float, amount: float, *, day: int = 1) -> UsageInt
 
 
 @pytest.mark.asyncio
-async def test_cost_ack_failure_is_nonfatal_and_mirrors():
+async def test_cost_ack_failure_is_nonfatal_and_both_series_are_written():
     intervals = [_interval(8, 1.0, 0.04)]
     cost_day = intervals[0].start.astimezone(PGE_TZ).date().isoformat()
-    mirror_calls: list[str] = []
 
     async def ack_side_effect(hass, *, statistic_id, metadata, stats, expected_states, start, end):
         if statistic_id.endswith("_cost"):
             raise RuntimeError("Recorder state stale … expected=0.04 actual=0.01")
         return None
-
-    def mirror(hass, *, account_key, unique_suffix, entity_metadata, stats):
-        mirror_calls.append(unique_suffix)
 
     with (
         patch(
@@ -233,14 +229,10 @@ async def test_cost_ack_failure_is_nonfatal_and_mirrors():
             "custom_components.pge_energy.statistics._async_anchor_sum",
             new=AsyncMock(return_value=0.0),
         ),
-        patch("custom_components.pge_energy.statistics.async_add_external_statistics"),
+        patch("custom_components.pge_energy.statistics.async_add_external_statistics") as add,
         patch(
             "custom_components.pge_energy.statistics.async_ack_external_statistics",
             new=AsyncMock(side_effect=ack_side_effect),
-        ),
-        patch(
-            "custom_components.pge_energy.statistics._async_mirror_entity_statistics",
-            side_effect=mirror,
         ),
         patch(
             "custom_components.pge_energy.statistics._async_import_temperature_overlay",
@@ -252,8 +244,9 @@ async def test_cost_ack_failure_is_nonfatal_and_mirrors():
     assert isinstance(result, ImportBaselineResult)
     assert result == 1
     assert cost_day in result.cost_failed_days
-    assert "cost" in mirror_calls
-    assert "energy" in mirror_calls
+    written = [c.args[1]["statistic_id"] for c in add.call_args_list]
+    # An hourly import writes an explicit zero return as well.
+    assert written == ["pge_energy:key_consumption", "pge_energy:key_return", "pge_energy:key_cost"]
 
 
 @pytest.mark.asyncio
@@ -283,7 +276,6 @@ async def test_consumption_ack_failure_still_propagates():
             "custom_components.pge_energy.statistics.async_ack_external_statistics",
             new=AsyncMock(side_effect=ack_side_effect),
         ),
-        patch("custom_components.pge_energy.statistics._async_mirror_entity_statistics"),
         patch(
             "custom_components.pge_energy.statistics._async_import_temperature_overlay",
             new=AsyncMock(return_value=set()),

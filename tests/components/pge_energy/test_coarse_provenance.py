@@ -295,7 +295,6 @@ def migration_env(monkeypatch):
     monkeypatch.setattr(stats_mod, "today_local", lambda: TODAY)
     monkeypatch.setattr(stats_mod, "async_save_import_state", _save)
     monkeypatch.setattr(stats_mod, "async_add_external_statistics", _no_write)
-    monkeypatch.setattr(stats_mod, "ha_async_import_statistics", _no_write)
     return SimpleNamespace(
         maps=maps,
         reads=reads,

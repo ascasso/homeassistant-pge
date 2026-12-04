@@ -27,8 +27,6 @@ from custom_components.pge_energy.billing_statistics import (
     async_import_programs_metrics,
 )
 from custom_components.pge_energy.const import (
-    ENTITY_UNIQUE_LIFETIME_BILLED,
-    ENTITY_UNIQUE_LIFETIME_PAYMENTS,
     STATISTIC_ID_SUFFIX_ACCOUNT_BALANCE,
     STATISTIC_ID_SUFFIX_AMOUNT_DUE,
     STATISTIC_ID_SUFFIX_BILL_AMOUNT,
@@ -64,12 +62,9 @@ class TestImportMeanPoint:
             )
             add.assert_not_called()
 
-    def test_writes_external_mean_never_mirrors(self):
+    def test_writes_external_mean(self):
         hass = MagicMock()
-        with (
-            patch("custom_components.pge_energy.billing_statistics.async_add_external_statistics") as add,
-            patch("custom_components.pge_energy.billing_statistics._async_mirror_entity_statistics") as mirror,
-        ):
+        with patch("custom_components.pge_energy.billing_statistics.async_add_external_statistics") as add:
             _import_mean_point(
                 hass,
                 "key",
@@ -85,7 +80,6 @@ class TestImportMeanPoint:
             _hass, meta, rows = add.call_args.args
             assert STATISTIC_ID_SUFFIX_ACCOUNT_BALANCE in meta["statistic_id"]
             assert rows[0]["mean"] == 300.13
-            mirror.assert_not_called()
 
 
 class TestAsyncImport:
@@ -103,12 +97,12 @@ class TestAsyncImport:
             assert mean.call_count >= 3
 
     @pytest.mark.asyncio
-    async def test_mean_imports_never_mirror(self):
-        """Mean billing series are external-only (no entity-statistics mirror).
+    async def test_mean_imports_are_external_only(self):
+        """Mean billing series are written on external ids only.
 
-        Mirroring a snapshot-stamped row onto a recorder-tracked sensor
-        pre-seeds the current-hour slot and HA Core's compile_statistics plain
-        INSERT then logs "Blocked attempt to insert duplicated statistic rows".
+        A snapshot-stamped row on a recorder-tracked sensor's own id pre-seeds
+        the current-hour slot and HA Core's compile_statistics plain INSERT
+        then logs "Blocked attempt to insert duplicated statistic rows".
         """
         hass = MagicMock()
         snapshot = AccountSnapshot(
@@ -117,10 +111,7 @@ class TestAsyncImport:
             last_payment_amount=5.0,
             bill=BillDetails(avg_temperature_f=70.0),
         )
-        with (
-            patch("custom_components.pge_energy.billing_statistics.async_add_external_statistics") as add,
-            patch("custom_components.pge_energy.billing_statistics._async_mirror_entity_statistics") as mirror,
-        ):
+        with patch("custom_components.pge_energy.billing_statistics.async_add_external_statistics") as add:
             await async_import_billing_snapshot(hass, "key", "123", snapshot, datetime(2026, 7, 13, tzinfo=UTC))
             await async_import_programs_metrics(
                 hass,
@@ -135,7 +126,7 @@ class TestAsyncImport:
             assert any(STATISTIC_ID_SUFFIX_LAST_PAYMENT_AMOUNT in s for s in written)
             assert any(STATISTIC_ID_SUFFIX_BILL_AVG_TEMPERATURE in s for s in written)
             assert any(STATISTIC_ID_SUFFIX_YTD_PROGRAM_SAVINGS in s for s in written)
-            mirror.assert_not_called()
+            assert all(s.startswith("pge_energy:") for s in written)
 
     @pytest.mark.asyncio
     async def test_import_ledger_events_splits_bill_and_payment(self):
@@ -159,15 +150,16 @@ class TestAsyncImport:
                 new=AsyncMock(return_value={}),
             ),
             patch("custom_components.pge_energy.billing_statistics.async_add_external_statistics") as add,
-            patch("custom_components.pge_energy.billing_statistics._async_mirror_entity_statistics"),
         ):
             await async_import_ledger_events(hass, "key", "123", events)
             written = [c.args[1]["statistic_id"] for c in add.call_args_list]
             assert any(STATISTIC_ID_SUFFIX_BILL_AMOUNT in s for s in written)
             assert any(STATISTIC_ID_SUFFIX_PAYMENT_AMOUNT in s for s in written)
+            assert all(s.startswith("pge_energy:") for s in written)
 
     @pytest.mark.asyncio
-    async def test_ledger_keeps_lifetime_entity_suffixes(self):
+    async def test_ledger_sum_series_take_no_entity_suffix(self):
+        """Lifetime billed and payments are written on external ids only (fork issue 52)."""
         hass = MagicMock()
         events = [
             LedgerEvent(
@@ -187,10 +179,13 @@ class TestAsyncImport:
             new=AsyncMock(),
         ) as sum_series:
             await async_import_ledger_events(hass, "key", "123", events)
-            by_suffix = {c.kwargs["suffix"]: c.kwargs["entity_suffix"] for c in sum_series.await_args_list}
-            assert by_suffix[STATISTIC_ID_SUFFIX_BILL_AMOUNT] == ENTITY_UNIQUE_LIFETIME_BILLED
-            assert by_suffix[STATISTIC_ID_SUFFIX_PAYMENT_AMOUNT] == ENTITY_UNIQUE_LIFETIME_PAYMENTS
-            assert by_suffix[STATISTIC_ID_SUFFIX_BILL_KWH] is None
+            kwargs = {c.kwargs["suffix"]: c.kwargs for c in sum_series.await_args_list}
+            assert set(kwargs) == {
+                STATISTIC_ID_SUFFIX_BILL_AMOUNT,
+                STATISTIC_ID_SUFFIX_BILL_KWH,
+                STATISTIC_ID_SUFFIX_PAYMENT_AMOUNT,
+            }
+            assert all("entity_suffix" not in kw for kw in kwargs.values())
 
 
 def _clear_on_recorder_thread() -> MagicMock:

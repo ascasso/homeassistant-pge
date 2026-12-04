@@ -4,8 +4,9 @@ An interrupted import can leave rows whose ``state`` is right and whose ``sum``
 is not: the rebase of the later rows did not land, or Home Assistant swallowed
 a failed row update. The repair after a ``dirty_from`` marker must rebuild all
 four cumulative series (consumption, return, cost, compensation) on the
-external ids and on their mirrors, and the post-import ack must compare sums,
-not only states.
+external ids, and the post-import ack must compare sums, not only states.
+Neither the import nor the repair writes on the sensors' own statistic ids:
+Home Assistant compiles those (fork issues 35 and 52).
 
 Run:
   .venv/bin/python -m pytest tests/recorder/test_repair_sums.py -p homeassistant -o addopts= -q
@@ -23,7 +24,6 @@ import pytest
 from homeassistant.components.recorder.models.statistics import StatisticMetaData
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
-    async_import_statistics,
     statistics_during_period,
 )
 from homeassistant.core import HomeAssistant
@@ -47,10 +47,6 @@ from custom_components.pge_energy.statistics import (
     _build_compensation_metadata,
     _build_consumption_metadata,
     _build_cost_metadata,
-    _build_entity_compensation_metadata,
-    _build_entity_consumption_metadata,
-    _build_entity_cost_metadata,
-    _build_entity_return_metadata,
     _build_return_metadata,
     _expected_from_stats,
     _get_statistic_id,
@@ -69,21 +65,11 @@ AMOUNT = [0.1, -0.05, 0.2, -0.15, 0.3, -0.03, 0.08, -0.2]
 DIRTY_HOUR = 2
 SUM_DRIFT = 100.0
 
-SERIES: tuple[tuple[str, str, Callable[..., StatisticMetaData], Callable[..., StatisticMetaData]], ...] = (
-    (
-        STATISTIC_ID_SUFFIX_CONSUMPTION,
-        ENTITY_UNIQUE_ENERGY,
-        _build_consumption_metadata,
-        _build_entity_consumption_metadata,
-    ),
-    (STATISTIC_ID_SUFFIX_RETURN, ENTITY_UNIQUE_RETURN, _build_return_metadata, _build_entity_return_metadata),
-    (STATISTIC_ID_SUFFIX_COST, ENTITY_UNIQUE_COST, _build_cost_metadata, _build_entity_cost_metadata),
-    (
-        STATISTIC_ID_SUFFIX_COMPENSATION,
-        ENTITY_UNIQUE_COMPENSATION,
-        _build_compensation_metadata,
-        _build_entity_compensation_metadata,
-    ),
+SERIES: tuple[tuple[str, str, Callable[..., StatisticMetaData]], ...] = (
+    (STATISTIC_ID_SUFFIX_CONSUMPTION, ENTITY_UNIQUE_ENERGY, _build_consumption_metadata),
+    (STATISTIC_ID_SUFFIX_RETURN, ENTITY_UNIQUE_RETURN, _build_return_metadata),
+    (STATISTIC_ID_SUFFIX_COST, ENTITY_UNIQUE_COST, _build_cost_metadata),
+    (STATISTIC_ID_SUFFIX_COMPENSATION, ENTITY_UNIQUE_COMPENSATION, _build_compensation_metadata),
 )
 
 
@@ -162,7 +148,7 @@ async def test_repair_rebuilds_return_and_compensation_sums(recorder_mock, hass)
 
     account_key = "repairexport0001"
     registry = er.async_get(hass)
-    for _, unique_suffix, _, _ in SERIES:
+    for _, unique_suffix, _ in SERIES:
         registry.async_get_or_create("sensor", DOMAIN, f"{account_key}_{unique_suffix}")
 
     intervals = [
@@ -171,12 +157,13 @@ async def test_repair_rebuilds_return_and_compensation_sums(recorder_mock, hass)
     assert await async_import_with_baseline(hass, account_key, intervals) == len(KWH)
 
     # The interrupted import: states landed from DIRTY_HOUR on, the rebased
-    # sums of those rows did not (external ids and mirrors alike). The marker
-    # was never cleared, so the next start repairs from DIRTY_HOUR.
+    # sums of those rows did not. The marker was never cleared, so the next
+    # start repairs from DIRTY_HOUR.
     dirty_from = DAY + timedelta(hours=DIRTY_HOUR)
     # Compensation has a row only for an export hour; the other series have one per hour.
     row_counts: dict[str, int] = {}
-    for suffix, unique_suffix, builder, entity_builder in SERIES:
+    entity_ids: list[str] = []
+    for suffix, unique_suffix, builder in SERIES:
         external_id = _get_statistic_id(account_key, suffix)
         expected = 4 if suffix == STATISTIC_ID_SUFFIX_COMPENSATION else len(KWH)
         rows = await _settled_rows(hass, external_id, expected=expected)
@@ -184,12 +171,8 @@ async def test_repair_rebuilds_return_and_compensation_sums(recorder_mock, hass)
         assert all(abs(error) < 1e-9 for error in _sum_errors(rows)), external_id
         drift = _drifted(rows, dirty_from)
         async_add_external_statistics(hass, builder(account_key, None), drift)
-        entity_id = await _entity_id(hass, account_key, unique_suffix)
-        entity_meta = {**entity_builder(entity_id, "test"), "statistic_id": entity_id}
-        async_import_statistics(hass, entity_meta, drift)
         row_counts[external_id] = expected
-        # The mirror holds the same rows as the external id.
-        row_counts[entity_id] = expected
+        entity_ids.append(await _entity_id(hass, account_key, unique_suffix))
 
     for statistic_id, expected in row_counts.items():
         await async_wait_recorder_queue(hass)
@@ -204,6 +187,10 @@ async def test_repair_rebuilds_return_and_compensation_sums(recorder_mock, hass)
         rows = await _rows(hass, statistic_id)
         assert len(rows) == expected, statistic_id
         assert _sum_errors(rows) == pytest.approx([0.0] * expected, abs=1e-9), statistic_id
+
+    # Neither the import nor the repair wrote on the sensors' own ids.
+    for entity_id in entity_ids:
+        assert await _rows(hass, entity_id) == [], entity_id
 
     # Export hours really reached the export series.
     return_rows = await _rows(hass, _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_RETURN))

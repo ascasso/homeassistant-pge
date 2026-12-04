@@ -312,7 +312,7 @@ The Energy dashboard needs the external statistic. The lifetime sensors are a se
 2. Pick **`PGE <account> grid consumption`**.
    - The statistic id is `pge_energy:<account_key>_consumption`. Copy it from the `external_statistic_id` attribute on `sensor.pge_<account_number>_energy` (More info).
    - The middle segment is an opaque `account_key` hash. The account number is in the label, so search for that number ([#10](https://github.com/spencerthayer/homeassistant-pge/issues/10)).
-3. Leave **Lifetime import** (`sensor.pge_<account_number>_energy`) out of Grid consumption. That sensor is the lifetime total. Backfill and repairs write the external series.
+3. Leave **Lifetime import** (`sensor.pge_<account_number>_energy`) out of Grid consumption. That sensor is the lifetime total. Backfill and repairs write only the external series.
 4. Solar / net-metered accounts: add **`PGE <account> return to grid`** (`pge_energy:<account_key>_return`) for **Return to grid**. Add **`PGE <account> energy cost`** and **`PGE <account> export compensation`** when those slots are wanted.
 
 Do **not** use for Grid consumption:
@@ -322,6 +322,8 @@ Do **not** use for Grid consumption:
 - `sensor.pge_*_current_day_energy` — Pacific day total that resets
 
 If the dashboard shows a huge negative kWh spike, the grid source is on the lifetime sensor. Switch it to **`PGE <account> grid consumption`**, and to **`PGE <account> return to grid`** when the account generates. Clear any stale orphaned `pge_energy:*` ids under Developer Tools → Statistics.
+
+**If you chart a `sensor.pge_*` long-term statistic** (for example a Statistics graph card on Lifetime import): from 0.14.0, Home Assistant alone compiles it from the sensor's state, so it moves when a sync lands, not per PGE hour. Up to 0.13 the integration also wrote PGE's hourly rows there, which could make Home Assistant drop statistics ([#35](https://github.com/ascasso/homeassistant-pge/issues/35)). Those older rows stay, and leave one jump in the sum around the last hour PGE had published before the upgrade. To remove it, open Developer Tools → Statistics, find the sensor, choose **Adjust sum** at that hour, and enter the jump with the opposite sign. For PGE's per-hour history, chart the `pge_energy:*` statistic instead.
 
 ### PGE panel `/pge`
 
@@ -691,8 +693,8 @@ Every usage series is available in **both** forms:
 
 | Sensor                                     | Description                                               |
 | ------------------------------------------ | --------------------------------------------------------- |
-| Lifetime import / Lifetime cost            | Lifetime cumulative kWh / USD (entity + mirrored history) |
-| Outdoor temperature                        | Latest °F; full history mirrored onto the entity          |
+| Lifetime import / Lifetime cost            | Lifetime cumulative kWh / USD; hourly history is on the `pge_energy:*` statistic |
+| Outdoor temperature                        | Latest °F; hourly history is on `pge_energy:<account_key>_temperature` |
 | Hourly energy / cost                       | Latest closed interval values                             |
 | Current day / Yesterday energy & cost      | Pacific-local day totals                                  |
 | Last successful update / Data age          | Sync freshness                                            |

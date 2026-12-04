@@ -217,7 +217,7 @@ The default-off `capture_graphql_diagnostics` switch remains available for follo
   - One-time migration (`coarse_provenance_migration_done`) builds the record from stored shapes before the first poll after upgrade, reads the recorder only, and removes from `completed_local_dates` the days the old size rule damaged (one midnight value, other hours zero) so a history sync downloads them again.
 - Daily import rows use local-midnight starts; monthly use calendar month starts for external sum statistics **only when the month has no finer history**.
 - Interval `temperature` (when present) is imported as external statistic `pge_energy:<account_key>_temperature` (mean °F, no cumulative sum) alongside `_consumption` / `_cost`.
-- The same hourly rows are mirrored onto recorder entity statistics for `sensor.pge_*_energy`, `sensor.pge_*_cost`, and `sensor.pge_*_outdoor_temperature` so entity pickers and Statistics graphs can use them.
+- Nothing is written on the `sensor.pge_*` statistic ids (since 0.14.0, fork issues 35 and 52): Home Assistant alone compiles them from the sensors' states. Rows that 0.13 and older wrote there stay; they leave one sum jump at the last hour they covered (README, Energy Dashboard).
 - User controls: Configure → Sync settings (`docs/HA_SETTINGS_HISTORY.md`).
 
 ## Account / billing / programs (structured)
@@ -326,7 +326,7 @@ This speculative GraphQL operation was never verified against a live portal and 
 
 ### Billing statistics suffixes
 
-External `pge_energy:<account_key>_*` series: `_account_balance`, `_amount_due`, `_last_payment_amount`, `_bill_avg_temperature`, `_ytd_program_savings` (mean); `_bill_amount`, `_bill_kwh`, `_payment_amount` (sum from ledger). Mean series are **external-only** — snapshot-stamped rows are never mirrored onto recorder entity statistics because HA Core's `compile_statistics` does a plain INSERT for the same hour and logs `UNIQUE constraint failed: statistics.metadata_id, statistics.start_ts` ("Blocked attempt to insert duplicated statistic rows") against a pre-seeded slot. The `_bill_amount` / `_payment_amount` sum series still mirror onto `sensor.pge_*_lifetime_billed` / `_lifetime_payments` entity stats. Every entity mirror (usage energy/cost/outdoor temperature + bill/payment sums) goes through `_async_mirror_entity_statistics`, which drops rows newer than `utcnow` floored − 2h so it can never race the recorder's compile INSERT; HA natively compiles those newest hours and the mirror re-curates them once they age past the cutoff.
+External `pge_energy:<account_key>_*` series: `_account_balance`, `_amount_due`, `_last_payment_amount`, `_bill_avg_temperature`, `_ytd_program_savings` (mean); `_bill_amount`, `_bill_kwh`, `_payment_amount` (sum from ledger). Mean series are **external-only** — snapshot-stamped rows are never mirrored onto recorder entity statistics because HA Core's `compile_statistics` does a plain INSERT for the same hour and logs `UNIQUE constraint failed: statistics.metadata_id, statistics.start_ts` ("Blocked attempt to insert duplicated statistic rows") against a pre-seeded slot. Since 0.14.0 the `_bill_amount` / `_payment_amount` sum series are external-only too: the old mirror onto `sensor.pge_*_lifetime_billed` / `_lifetime_payments` collided the same way after a downtime (fork issue 35).
 
 ### Bundled rate catalog (0.14+, fork issue 50)
 
