@@ -50,6 +50,7 @@ from .exceptions import (
     PGECaptchaUnsupportedError,
     PGEConnectionError,
     PGEGraphQLError,
+    PGELoginConnectionError,
     PGEMfaUnsupportedError,
     PGEPasswordRejectedError,
     PGERateLimitError,
@@ -1440,6 +1441,14 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             except PGERateLimitError as exc:
                 return await self._async_soft_fail_poll(
                     f"Rate limited: {exc}",
+                    tracking=tracking,
+                    hard_exc=exc,
+                )
+            except PGELoginConnectionError as exc:
+                # A renewal after a 401 failed to log in. Not this day's
+                # failure, and the next day would log in again (fork issue 130).
+                return await self._async_soft_fail_poll(
+                    str(exc),
                     tracking=tracking,
                     hard_exc=exc,
                 )

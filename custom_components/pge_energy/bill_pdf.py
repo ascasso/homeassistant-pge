@@ -60,6 +60,15 @@ _MIGRATION_LOCK = threading.Lock()
 _TEMP_FILENAME_RE = re.compile(r"^\.\d{4}-\d{2}-\d{2}_(?:detailed|simplified)\.pdf\.[A-Za-z0-9_]+$")
 
 
+class BillPdfHostsUnavailableError(PGEConnectionError):
+    """No PGE API host was left for a bill PDF request (fork issue 130).
+
+    Every host failed (a transport failure, a timeout, a server answer, a
+    redirect) or is cooling down. Not about the bill: the next bill would meet
+    the same outage, so the PDF sync stops.
+    """
+
+
 def bill_pdf_form_flags(form: BillPdfForm) -> tuple[bool, bool]:
     """Return REST body flags ``(isSummary, isNonDetailed)`` for ``form``."""
     return False, form == BillPdfForm.SIMPLIFIED
@@ -234,9 +243,10 @@ async def async_download_bill_pdf(
             last_error = PGEConnectionError(host_detail(f"Connection failed ({type(exc).__name__})", url))
             continue
 
-    raise last_error or PGEConnectionError(
+    failure = last_error or PGEConnectionError(
         host_detail("PGE API host unavailable", url or bill_pdf_url(hosts.endpoint_origin()))
     )
+    raise BillPdfHostsUnavailableError(str(failure)) from failure
 
 
 async def async_write_bill_pdf(

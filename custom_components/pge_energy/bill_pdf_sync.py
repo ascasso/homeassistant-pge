@@ -10,6 +10,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 from .bill_pdf import (
+    BillPdfHostsUnavailableError,
     async_bill_pdf_exists,
     async_download_bill_pdf,
     async_gc_bill_pdf_files,
@@ -41,7 +42,7 @@ from .const import (
     DEFAULT_INCLUDE_BILLING,
     SYNC_PHASE_DOWNLOADING_PDFS,
 )
-from .exceptions import PGEAuthenticationError, PGEAuthorizationError, PGERateLimitError
+from .exceptions import PGEAuthenticationError, PGEAuthorizationError, PGELoginConnectionError, PGERateLimitError
 from .options import get_entry_option
 from .store import ImportStoreData
 
@@ -144,16 +145,25 @@ async def async_sync_bill_pdfs(
         _set_phase(coordinator, SYNC_PHASE_DOWNLOADING_PDFS, f"PDFs {index}/{total} — downloading statement")
         try:
             pdf_bytes = await async_download_bill_pdf(hass, auth, bill_entry.encrypted_bill_id, configured_form)
-        except (PGEAuthenticationError, PGERateLimitError, PGEAuthorizationError) as exc:
+        except (
+            PGEAuthenticationError,
+            PGERateLimitError,
+            PGEAuthorizationError,
+            PGELoginConnectionError,
+            BillPdfHostsUnavailableError,
+        ) as exc:
             # Not this bill's fault: no retry wait for it, and no further
             # bill would get through this sync either. A 403 is a firewall or
             # gateway refusal: requests differ only in the encrypted bill id,
-            # so the next bill would meet it too (fork issue 125).
+            # so the next bill would meet it too (fork issue 125). A failed
+            # login or no host left is an outage (fork issue 130).
             _LOGGER.debug("Bill PDF downloads stopped for this sync: %s", exc.__class__.__name__)
             if isinstance(exc, PGERateLimitError):
                 last_failure = "rate_limited"
             elif isinstance(exc, PGEAuthorizationError):
                 last_failure = "forbidden"
+            elif isinstance(exc, (PGELoginConnectionError, BillPdfHostsUnavailableError)):
+                last_failure = "unavailable"
             else:
                 last_failure = "auth_failed"
             stats["failed"] += 1

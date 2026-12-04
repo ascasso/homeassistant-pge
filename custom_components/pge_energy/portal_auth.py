@@ -43,7 +43,6 @@ from .exceptions import (
     PGEMfaUnsupportedError,
     PGEPasswordRejectedError,
     PGERateLimitError,
-    PGERedirectError,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -57,9 +56,9 @@ COGNITO_AUTH_FLOW = "USER_PASSWORD_AUTH"
 COGNITO_REFRESH_FLOW = "REFRESH_TOKEN_AUTH"
 
 # Cap password InitiateAuth calls to avoid account lockout on credential rejects.
-# Connection-level errors (ClientConnectorError, timeouts) retry separately with
-# exponential backoff — they never reach Cognito's auth path, so they do not
-# count against password-attempt limits.
+# Only a connection that could not be opened (DNS, refused, TLS, connect
+# timeout) is retried, with exponential backoff: the password never left, so
+# it cannot count against Cognito's password-attempt limit (fork issue 130).
 MAX_LOGIN_ATTEMPTS = 2
 _MAX_CONNECTION_RETRIES = 5
 
@@ -172,6 +171,16 @@ class _CognitoServerError(PGEConnectionError):
     """
 
 
+class _NotSentError(PGEConnectionError):
+    """The connection to the host could not be opened, so nothing was sent.
+
+    DNS failure, connection refused, TLS handshake failure or a connect
+    timeout. The only failure the Cognito password step retries: a timeout or
+    a dropped connection after the request went out may have reached Cognito,
+    and an answer of any status is an answer (fork issue 130).
+    """
+
+
 class _CognitoForbiddenError(PGEConnectionError):
     """Cognito, or a firewall in front of it, answered HTTP 403 (fork issue 125).
 
@@ -259,7 +268,9 @@ async def _post_json(
     call (``apigee=True``) also a 403: those are returned with an empty
     payload when the body is not JSON. Whatever the body, a 429 raises
     ``PGERateLimitError`` here, so no caller fails over on it or retries it,
-    and a Cognito 403 (``apigee=False``) raises ``_CognitoForbiddenError``.
+    a Cognito 403 (``apigee=False``) raises ``_CognitoForbiddenError``, and a
+    Cognito answer of 500 or more raises ``_CognitoServerError`` (fork issue
+    130). A connection that could not be opened raises ``_NotSentError``.
     """
     body_optional = _APIGEE_BODY_OPTIONAL if apigee else _BODY_OPTIONAL
     try:
@@ -282,6 +293,10 @@ async def _post_json(
                 )
             if resp.status == 403 and not apigee:
                 raise _CognitoForbiddenError(host_detail("PGE Cognito refused the login (HTTP 403)", url))
+            if resp.status >= 500 and not apigee:
+                # An outage, whatever the body (a JSON InternalErrorException or
+                # a text page from a proxy). Apigee callers fail over on a 5xx.
+                raise _CognitoServerError(host_detail(f"PGE Cognito login failed (HTTP {resp.status})", url))
             if resp.status in body_optional:
                 # Return the body so Cognito can still map MFA, CAPTCHA, and lockout.
                 try:
@@ -299,6 +314,9 @@ async def _post_json(
             if not isinstance(payload, dict):
                 raise PGEConnectionError(f"Unexpected auth JSON type ({type(payload).__name__})")
             return resp.status, payload
+    except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError) as exc:
+        # Before TimeoutError: a connect timeout is one of its subclasses.
+        raise _NotSentError(host_detail(f"PGE auth connection error ({type(exc).__name__})", url)) from exc
     except TimeoutError as exc:
         raise PGEConnectionError(host_detail("PGE auth request timed out", url)) from exc
     except aiohttp.ClientError as exc:
@@ -679,6 +697,14 @@ async def _cognito_password_auth(
     Kept apart from the token exchange so the caller can tell a refusal by
     Cognito (the refresh credential may still work) from a failure after
     Cognito accepted the password (a refresh would fail the same way).
+
+    Only a connection that could not be opened (``_NotSentError``) is tried
+    again: the password never left. Everything else propagates at once: an
+    answer of any status (a refusal, a challenge, a throttle or lockout, a
+    403, a 5xx, a redirect, a body that is not JSON), and a timeout or a
+    dropped connection after the request went out, which may have reached
+    Cognito. Each extra password attempt can count toward Cognito's lockout
+    of the owner's account (fork issue 130).
     """
     last_connection_error: Exception | None = None
     for attempt in range(1, _MAX_CONNECTION_RETRIES + 1):
@@ -691,16 +717,7 @@ async def _cognito_password_auth(
                     "PASSWORD": password,
                 },
             )
-        except (PGEMfaUnsupportedError, PGECaptchaUnsupportedError, PGERateLimitError, PGEAuthenticationError):
-            # Never retry a challenge, a throttle or lockout, or a refusal:
-            # each extra attempt counts toward Cognito's password lockout.
-            # The caller logs a refusal once, so it is not logged here.
-            raise
-        except (PGERedirectError, _CognitoServerError, _CognitoForbiddenError):
-            # The same request gets the same redirect, and a Cognito server
-            # failure or 403 was an answer; retrying only resends the password.
-            raise
-        except PGEConnectionError as exc:
+        except _NotSentError as exc:
             last_connection_error = exc
             delay = min(2 ** (attempt - 1), 30)
             if attempt >= _MAX_CONNECTION_RETRIES:

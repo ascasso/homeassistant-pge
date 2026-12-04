@@ -29,7 +29,7 @@ from .const import (
 )
 from .coordinator import PGECoordinator
 from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
-from .exceptions import PGEAuthenticationError, PGERateLimitError
+from .exceptions import PGEAuthenticationError, PGELoginConnectionError, PGERateLimitError
 from .import_transaction import async_import_locked
 from .models import UsageInterval, UsageResolution
 from .options import (
@@ -60,8 +60,14 @@ DAILY_CHUNK_MONTHS = 12
 # the same rejection and ask for another login (or another Cognito attempt),
 # so continuing turns one failure into hundreds of logins. Includes MFA,
 # CAPTCHA and token-rejected subclasses, and GraphQL HTTP 429 as well as the
-# Cognito throttle.
-BACKFILL_STOP_ERRORS: tuple[type[Exception], ...] = (PGEAuthenticationError, PGERateLimitError)
+# Cognito throttle. A login that fails with a connection error (Cognito 403 or
+# 5xx, Apigee 403, no host left) stops too (fork issue 130); a connection
+# error of one day's own request does not.
+BACKFILL_STOP_ERRORS: tuple[type[Exception], ...] = (
+    PGEAuthenticationError,
+    PGERateLimitError,
+    PGELoginConnectionError,
+)
 
 
 def _include_cost(coordinator: PGECoordinator) -> bool:
@@ -371,8 +377,9 @@ async def async_fetch_hourly_day(
 ) -> tuple[date, list[UsageInterval]]:
     """Fetch one local day at HOURLY resolution (empty list on transport failure).
 
-    Authentication and rate-limit errors propagate (``BACKFILL_STOP_ERRORS``):
-    callers stop instead of moving on to the next day.
+    Authentication, rate-limit and login errors propagate
+    (``BACKFILL_STOP_ERRORS``): callers stop instead of moving on to the next
+    day.
     """
     day_start, day_end = local_day_bounds(day)
     request_end = day_end - timedelta(milliseconds=1)
@@ -726,7 +733,7 @@ async def _async_stop_backfill(
     days: list[date],
     exc: Exception,
 ) -> None:
-    """End the job after an authentication or rate-limit error.
+    """End the job after an authentication, rate-limit or login error.
 
     Days not yet completed stay incomplete and are not marked failed: they
     did not fail on their own, and the next backfill (resume at setup, auto
@@ -735,7 +742,12 @@ async def _async_stop_backfill(
     """
     store = coordinator.import_store
     remaining = sum(1 for d in days if d.isoformat() not in store.completed_local_dates)
-    kind = "rate limited" if isinstance(exc, PGERateLimitError) else "authentication failed"
+    if isinstance(exc, PGERateLimitError):
+        kind = "rate limited"
+    elif isinstance(exc, PGELoginConnectionError):
+        kind = "login failed"
+    else:
+        kind = "authentication failed"
     reason = f"{kind} ({exc})"
     message = f"Backfill stopped: {reason}; {remaining} day(s) left for the next sync"
     _LOGGER.error("PGE %s", message)

@@ -11,11 +11,13 @@ The tests run small local HTTP servers that stand in for the listed PGE hosts.
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
+import socket
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -27,7 +29,8 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from homeassistant.core import HomeAssistant
 
-from custom_components.pge_energy import bill_pdf, bill_pdf_sync, portal_auth
+import custom_components.pge_energy as pge_integration
+from custom_components.pge_energy import backfill, bill_pdf, bill_pdf_sync, portal_auth
 from custom_components.pge_energy.api import PGEApiClient
 from custom_components.pge_energy.api_host import PREFERRED_RECHECK_SECONDS, PROBE_IDP_TOKEN, ApiHostResolver
 from custom_components.pge_energy.auth import PGEAuthManager
@@ -41,15 +44,19 @@ from custom_components.pge_energy.const import (
     PGE_API_BILL_PDF_PATH,
     PGE_API_GRAPHQL_PATH,
     PGE_API_TOKEN_PATH,
+    SYNC_STATUS_FAILED,
 )
 from custom_components.pge_energy.exceptions import (
     RATE_LIMIT_COGNITO,
     PGEAuthenticationError,
     PGEConnectionError,
+    PGEGraphQLError,
+    PGELoginConnectionError,
     PGERateLimitError,
     PGERedirectError,
 )
-from custom_components.pge_energy.models import UsageResolution
+from custom_components.pge_energy.models import UsageResolution, UsageResponse
+from custom_components.pge_energy.time_util import PGE_TZ, local_day_bounds, today_local
 
 from .test_bill_pdf_sync import NEW, OLD
 from .test_bill_pdf_sync import _coordinator as _pdf_coordinator
@@ -57,6 +64,7 @@ from .test_bill_pdf_sync import _hass as _pdf_hass
 from .test_bill_pdf_sync import _index as _pdf_index
 from .test_bill_pdf_sync import _on_disk as _pdf_on_disk
 from .test_bill_pdf_sync import _retain as _pdf_retain
+from .test_coordinator import _full_day_intervals
 from .test_password_reject import (
     ACCOUNT_ID,
     EMAIL,
@@ -1053,3 +1061,329 @@ async def test_pge_api_429_at_login_names_the_pge_api(hosts: Any, caplog: pytest
     assert "after a PGE API rate limit" in caplog.text
     assert "Cognito" not in caplog.text
     assert EMAIL not in caplog.text
+
+
+# -- Fork issue 130: login retries during an outage --------------------------------
+
+
+def _cognito_text(status: int) -> Responder:
+    return lambda _request: web.Response(status=status, text="<html>upstream connect error</html>")
+
+
+_COGNITO_SERVER_ANSWERS = [
+    _cognito_text(500),
+    _cognito_text(502),
+    _cognito_text(503),
+    _json(503),
+]
+_COGNITO_SERVER_IDS = ["text-500", "text-502", "text-503", "json-503-no-type"]
+
+
+@pytest.mark.parametrize("respond", _COGNITO_SERVER_ANSWERS, ids=_COGNITO_SERVER_IDS)
+async def test_cognito_5xx_whatever_the_body_sends_the_password_once(
+    cognito_retrying: Any, caplog: pytest.LogCaptureFixture, respond: Responder
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    idp = await cognito_retrying(respond)
+    rejected = MagicMock()
+
+    with pytest.raises(portal_auth._CognitoServerError) as caught:
+        await portal_auth.async_login_or_refresh(
+            email=EMAIL, password="pw-SENTINEL", refresh_credential=REFRESH, on_password_rejected=rejected
+        )
+
+    assert "HTTP 5" in str(caught.value)
+    # One password request: no retry, and no refresh into the same outage.
+    assert idp.flows == ["USER_PASSWORD_AUTH"]
+    rejected.assert_not_called()
+    assert "pw-SENTINEL" not in caplog.text
+
+
+@pytest.mark.parametrize("respond", _COGNITO_SERVER_ANSWERS, ids=_COGNITO_SERVER_IDS)
+async def test_cognito_5xx_on_the_refresh_step_is_a_server_error(cognito_retrying: Any, respond: Responder) -> None:
+    idp = await cognito_retrying(respond)
+
+    with pytest.raises(portal_auth._CognitoServerError):
+        await portal_auth.async_login_or_refresh(email=EMAIL, password=None, refresh_credential=REFRESH)
+
+    assert idp.flows == ["REFRESH_TOKEN_AUTH"]
+
+
+def _drop_connection(request: web.Request) -> web.StreamResponse:
+    # The request arrived; the connection closes before any answer.
+    assert request.transport is not None
+    request.transport.close()
+    return web.Response(text="never sent")
+
+
+@pytest.mark.parametrize(
+    "respond",
+    [_cognito_text(200), _cognito_text(400), _drop_connection],
+    ids=["text-200", "text-400", "dropped-after-sending"],
+)
+async def test_cognito_answer_or_drop_after_sending_is_not_retried(cognito_retrying: Any, respond: Responder) -> None:
+    idp = await cognito_retrying(respond)
+
+    with pytest.raises(PGEConnectionError) as caught:
+        await portal_auth.async_login_or_refresh(email=EMAIL, password="pw-SENTINEL", refresh_credential=None)
+
+    assert not isinstance(caught.value, portal_auth._NotSentError)
+    # The password may have reached Cognito, so it is not sent again.
+    assert idp.flows == ["USER_PASSWORD_AUTH"]
+
+
+async def test_cognito_connection_refused_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A port nothing listens on: the connection is never opened, so the
+    # password never leaves, and the retry is safe.
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    sleep = AsyncMock()
+    monkeypatch.setattr(portal_auth, "COGNITO_URL", f"http://127.0.0.1:{port}/")
+    monkeypatch.setattr(portal_auth, "asyncio", SimpleNamespace(sleep=sleep))
+
+    with pytest.raises(portal_auth._NotSentError):
+        await portal_auth.async_login_or_refresh(email=EMAIL, password="pw-SENTINEL", refresh_credential=None)
+
+    assert sleep.await_count == portal_auth._MAX_CONNECTION_RETRIES - 1
+
+
+def _cognito_then(failure: Responder) -> Responder:
+    """Cognito accepts the first login, then answers every later one with ``failure``."""
+    answered = 0
+
+    def respond(request: web.Request) -> web.StreamResponse:
+        nonlocal answered
+        answered += 1
+        if answered == 1:
+            return web.json_response(
+                {"AuthenticationResult": {"IdToken": ID_TOKEN, "RefreshToken": "synthetic-refresh"}}
+            )
+        return failure(request)
+
+    return respond
+
+
+def _cognito_always_ok(_request: web.Request) -> web.StreamResponse:
+    return web.json_response({"AuthenticationResult": {"IdToken": ID_TOKEN, "RefreshToken": "synthetic-refresh"}})
+
+
+@pytest.fixture
+def hour_per_clock_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each look at the login budget's clock is an hour later, so no token counts as fresh."""
+    clock = itertools.count(start=0, step=3600)
+    monkeypatch.setattr("custom_components.pge_energy.auth._monotonic", lambda: float(next(clock)))
+
+
+_LOGIN_OUTAGES = [_status(403, as_json=False), _forbidden_exception, _cognito_text(503), _json(500)]
+_LOGIN_OUTAGE_IDS = ["403-text", "403-forbidden-exception", "503-text", "500-json"]
+
+
+def _five_days() -> list[date]:
+    end = today_local() - timedelta(days=1)
+    return [end - timedelta(days=offset) for offset in range(5)]
+
+
+async def _backfill_coordinator(hosts: Any, cognito_answer: Responder, cognito_retrying: Any) -> Any:
+    idp = await cognito_retrying(cognito_answer)
+    pge = await hosts(_login_host(_account_info))
+    mgr = _manager()
+    mgr.host_resolver = _resolver(pge.origin)
+    coord = _coordinator(mgr)
+    coord.entry.options = {"backfill_concurrency": 1}
+    return idp, mgr, coord
+
+
+async def _backfill(coord: Any, days: list[date]) -> None:
+    start, _ = local_day_bounds(min(days))
+    _, end = local_day_bounds(max(days))
+    with (
+        patch.object(backfill, "BACKFILL_DELAY_BETWEEN_CHUNKS", 0),
+        patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock(return_value=True)),
+        patch.object(backfill, "_async_import_batch", AsyncMock(return_value=backfill.BATCH_OK)),
+    ):
+        await backfill.async_backfill_range(
+            coord.hass, coord.entry.entry_id, coord, start, end - timedelta(milliseconds=1)
+        )
+
+
+def _hourly(day: date) -> UsageResponse:
+    return UsageResponse(
+        resolution=UsageResolution.HOURLY,
+        intervals=_full_day_intervals(day),
+        total_kwh=None,
+        total_cost=None,
+        is_tod=None,
+        acct_type=None,
+    )
+
+
+@pytest.mark.usefixtures("hour_per_clock_read")
+@pytest.mark.parametrize("failure", _LOGIN_OUTAGES, ids=_LOGIN_OUTAGE_IDS)
+async def test_backfill_stops_at_a_login_that_fails_with_a_connection_error(
+    hosts: Any, cognito_retrying: Any, failure: Responder
+) -> None:
+    idp, mgr, coord = await _backfill_coordinator(hosts, _cognito_then(failure), cognito_retrying)
+    days = _five_days()
+    requested: list[date] = []
+
+    async def usage(_resolution: UsageResolution, start: datetime, _end: datetime, _key: str) -> UsageResponse:
+        day = start.astimezone(PGE_TZ).date()
+        requested.append(day)
+        if len(requested) > 1:
+            # PGE stops accepting the token; the renewal meets the outage.
+            raise PGEAuthenticationError("Token expired or invalid")
+        return _hourly(day)
+
+    coord.client.get_usage = AsyncMock(side_effect=usage)
+    coord.client.get_monthly_usage_paged = AsyncMock(side_effect=AssertionError("the backfill must have stopped"))
+
+    await _backfill(coord, days)
+
+    # The job-start login, then one password into the outage: no login per day.
+    assert idp.flows == ["USER_PASSWORD_AUTH", "USER_PASSWORD_AUTH"]
+    assert requested == days[:2]
+    store = coord.import_store
+    # The day fetched before the stop was imported; the rest are incomplete, not failed.
+    assert store.completed_local_dates == [days[0].isoformat()]
+    assert store.failed_local_dates == []
+    progress = coord.sync_progress
+    assert progress.status == SYNC_STATUS_FAILED
+    assert progress.error is not None
+    assert progress.error.startswith("Backfill stopped: login failed")
+    assert "4 day(s) left" in progress.error
+    assert mgr.password_rejected is False
+    coord.hass.config_entries.flow.async_init.assert_not_called()
+
+
+@pytest.mark.usefixtures("hour_per_clock_read")
+@pytest.mark.parametrize(
+    "error",
+    [PGEGraphQLError("usage query failed"), PGEConnectionError("HTTP 502")],
+    ids=["graphql", "connection"],
+)
+async def test_backfill_error_of_one_days_request_fails_only_that_day(
+    hosts: Any, cognito_retrying: Any, error: Exception
+) -> None:
+    idp, _mgr, coord = await _backfill_coordinator(hosts, _cognito_always_ok, cognito_retrying)
+    days = _five_days()
+    bad = days[2]
+    requested: list[date] = []
+
+    async def usage(resolution: UsageResolution, start: datetime, _end: datetime, _key: str) -> UsageResponse:
+        day = start.astimezone(PGE_TZ).date()
+        if resolution is not UsageResolution.HOURLY:
+            raise error
+        requested.append(day)
+        if day == bad:
+            raise error
+        return _hourly(day)
+
+    coord.client.get_usage = AsyncMock(side_effect=usage)
+    coord.client.get_monthly_usage_paged = AsyncMock(side_effect=error)
+
+    await _backfill(coord, days)
+
+    # Every day was fetched: the bad day did not stop the job.
+    assert requested == days
+    store = coord.import_store
+    assert sorted(store.completed_local_dates) == sorted(d.isoformat() for d in days if d != bad)
+    assert store.failed_local_dates == [bad.isoformat()]
+    assert coord.sync_progress.error == "Incomplete days=1 failed=1"
+    # No login went to Cognito for the failed request itself.
+    assert all(flow == "USER_PASSWORD_AUTH" for flow in idp.flows)
+    assert len(idp.flows) <= 2  # the job start and the monthly tier's start
+
+
+@pytest.mark.usefixtures("hour_per_clock_read")
+async def test_retry_of_failed_days_stops_at_a_login_that_fails(hosts: Any, cognito_retrying: Any) -> None:
+    idp, _mgr, coord = await _backfill_coordinator(hosts, _cognito_text(503), cognito_retrying)
+    failed = [day.isoformat() for day in _five_days()]
+    coord.import_store.failed_local_dates = list(failed)
+    coord.client.get_usage = AsyncMock(side_effect=AssertionError("no token, no request"))
+
+    with patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock(return_value=True)):
+        await pge_integration._async_retry_failed_ranges(coord.hass, coord)
+
+    # The stored token is expired, so the first day logs in, meets the outage, and the retry stops.
+    assert idp.flows == ["USER_PASSWORD_AUTH"]
+    assert coord.import_store.failed_local_dates == failed
+
+
+@pytest.mark.usefixtures("hour_per_clock_read")
+async def test_poll_stops_at_a_renewal_that_fails_with_a_connection_error(hosts: Any, cognito_retrying: Any) -> None:
+    idp, mgr, coord = await _backfill_coordinator(hosts, _cognito_then(_cognito_text(503)), cognito_retrying)
+    prior = _retain(coord)
+    coord.client.get_usage = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
+
+    data = await _poll(coord)
+
+    # The poll-start login, then one renewal into the outage; not one per correction day.
+    assert idp.flows == ["USER_PASSWORD_AUTH", "USER_PASSWORD_AUTH"]
+    coord.client.get_usage.assert_awaited_once()
+    assert data["stale"] is True
+    assert data["intervals"] == prior
+    assert coord.import_store.failed_local_dates == []
+    assert "HTTP 503" in (coord._last_api_error or "")
+    assert "Authentication failed" not in (coord._last_api_error or "")
+    coord.hass.config_entries.flow.async_init.assert_not_called()
+    assert mgr.password_rejected is False
+
+
+def _no_host_left(kind: str) -> Responder:
+    return _cognito_text(503) if kind == "503" else _drop_connection
+
+
+@pytest.mark.parametrize("kind", ["503", "dropped", "login"])
+async def test_bill_pdf_outage_stops_the_sync_without_a_wait_per_bill(
+    hosts: Any, session: aiohttp.ClientSession, tmp_path: Any, kind: str
+) -> None:
+    only = await hosts(_no_host_left(kind))
+    hass = _pdf_hass(tmp_path)
+    coordinator = _pdf_coordinator(
+        {"include_billing": True, "download_bill_pdfs": True, "bill_pdf_retention": "all_imported"}
+    )
+    _pdf_index(coordinator, OLD)
+    await _pdf_retain(hass, coordinator, OLD)
+    # Two bills without a file, so a per-bill failure would show twice.
+    _pdf_index(coordinator, NEW, "2026-08-13")
+    auth = _auth(_resolver(only.origin))
+    if kind == "login":
+        auth.ensure_valid_token = AsyncMock(side_effect=PGELoginConnectionError("PGE Cognito login failed (HTTP 503)"))
+    coordinator.auth_manager = auth
+
+    with patch.object(bill_pdf.aiohttp_client, "async_get_clientsession", return_value=session):
+        stats = await bill_pdf_sync.async_sync_bill_pdfs(hass, coordinator)
+
+    # One attempt, then the sync stopped.
+    if kind == "login":
+        assert only.seen == []
+        auth.ensure_valid_token.assert_awaited_once()
+    else:
+        assert only.seen == [PGE_API_BILL_PDF_PATH]
+    assert stats["failed"] == 1
+    assert coordinator.import_store.bill_pdf_last_error == "unavailable"
+    # No retry wait was recorded, so the next sync tries every bill again.
+    assert all(not e.attempts_by_form for e in coordinator.import_store.bill_pdf_index.values())
+    assert _pdf_on_disk(tmp_path) == [f"{OLD}_detailed.pdf"]
+
+
+async def test_bill_pdf_answer_about_one_bill_still_waits_for_that_bill(
+    hosts: Any, session: aiohttp.ClientSession, tmp_path: Any
+) -> None:
+    # A JSON 501 is an answer from a live host about this request, not an outage.
+    sick = await hosts(_json(501))
+    hass = _pdf_hass(tmp_path)
+    coordinator = _pdf_coordinator(
+        {"include_billing": True, "download_bill_pdfs": True, "bill_pdf_retention": "all_imported"}
+    )
+    _pdf_index(coordinator, NEW, "2026-08-13")
+    coordinator.auth_manager = _auth(_resolver(sick.origin))
+
+    with patch.object(bill_pdf.aiohttp_client, "async_get_clientsession", return_value=session):
+        stats = await bill_pdf_sync.async_sync_bill_pdfs(hass, coordinator)
+
+    assert sick.seen == [PGE_API_BILL_PDF_PATH, PGE_API_BILL_PDF_PATH]
+    assert stats["failed"] == 2
+    assert coordinator.import_store.bill_pdf_last_error == "download_failed"
+    assert all(e.attempts_by_form for e in coordinator.import_store.bill_pdf_index.values())

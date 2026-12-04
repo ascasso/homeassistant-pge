@@ -45,6 +45,17 @@ class PGEConnectionError(PGEError):
     pass
 
 
+class PGELoginConnectionError(PGEConnectionError):
+    """A login failed with a connection error (fork issue 130).
+
+    Raised by ``PGEAuthManager`` for a Cognito 403 or 5xx, an Apigee 403, no
+    PGE host left, or a transport failure during a login. Not about the
+    request that needed the token: a caller that walks many requests (a
+    backfill, the bill PDF sync) stops instead of logging in again for the
+    next one.
+    """
+
+
 class PGERedirectError(PGEConnectionError):
     """A PGE or Cognito host answered with a 3xx redirect.
 
