@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.components.recorder.tasks import SynchronizeTask
+from homeassistant.core import HomeAssistant
 
 from custom_components.pge_energy.const import (
     COARSE_TIER_MONTHLY,
@@ -19,6 +22,7 @@ from custom_components.pge_energy.statistics import (
     async_ack_external_statistics,
     async_import_with_baseline,
     async_verify_statistic_states,
+    async_wait_recorder_queue,
 )
 from custom_components.pge_energy.time_util import PGE_TZ
 
@@ -159,6 +163,66 @@ async def test_ack_retries_the_write():
         )
     assert verify.await_count == 2
     assert add.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_wait_queues_a_marker_even_when_the_recorder_reports_nothing_pending():
+    """The recorder's queue is empty while its thread runs the import it took off it (fork issue 106)."""
+    hass = MagicMock(spec=HomeAssistant)
+    recorder = MagicMock()
+    recorder.async_get_commit_future.return_value = None  # what the old wait relied on
+    queued: list[SynchronizeTask] = []
+    recorder.queue_task.side_effect = queued.append
+    with patch("custom_components.pge_energy.statistics.get_instance", return_value=recorder):
+        wait = asyncio.ensure_future(async_wait_recorder_queue(hass))
+        await asyncio.sleep(0)
+        assert not wait.done()  # still waiting for the recorder to reach the marker
+        assert len(queued) == 1 and isinstance(queued[0], SynchronizeTask)
+        queued[0].future.set_result(None)
+        assert await wait is True
+
+
+@pytest.mark.asyncio
+async def test_wait_gives_up_on_a_stuck_recorder(caplog: pytest.LogCaptureFixture):
+    hass = MagicMock(spec=HomeAssistant)
+    recorder = MagicMock()  # queue_task never runs the marker
+    with patch("custom_components.pge_energy.statistics.get_instance", return_value=recorder):
+        assert await async_wait_recorder_queue(hass, timeout=0.01) is False
+    recorder.queue_task.assert_called_once()
+    assert "Recorder did not reach the queued statistics writes" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_ack_does_not_queue_a_second_copy_behind_a_stuck_recorder():
+    """A write the recorder has not reached is still queued, not dropped."""
+    hass = MagicMock(spec=HomeAssistant)
+    start = datetime(2025, 7, 1, 8, tzinfo=UTC)
+    stats = [{"start": start, "state": 1.0, "sum": 1.0}]
+    wait = AsyncMock(return_value=False)
+    with (
+        patch("custom_components.pge_energy.statistics.async_wait_recorder_queue", wait),
+        patch("custom_components.pge_energy.statistics.async_add_external_statistics") as add,
+        patch(
+            "custom_components.pge_energy.statistics._async_get_stats_map",
+            new=AsyncMock(return_value={}),
+        ),
+        patch(
+            "custom_components.pge_energy.statistics._async_log_ack_failure_diagnostics",
+            new=AsyncMock(),
+        ),
+        pytest.raises(RuntimeError, match="did not reach the write in time"),
+    ):
+        await async_ack_external_statistics(
+            hass,
+            statistic_id="pge_energy:key_consumption",
+            metadata=_meta(),
+            stats=stats,
+            expected_states={start: 1.0},
+            start=start,
+            end=start + timedelta(hours=1),
+        )
+    assert wait.await_count == 1
+    add.assert_not_called()
 
 
 def test_scrub_zero_starts_stay_in_expected_states_path():

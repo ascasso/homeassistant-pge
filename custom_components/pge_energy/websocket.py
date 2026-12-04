@@ -8,8 +8,9 @@ from typing import Any
 import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.components.http.auth import async_sign_path
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 
 from .bill_pdf_view import retained_bill_pdf_url
 from .const import (
@@ -128,6 +129,10 @@ from .tod_pricing import tod_overrides_from_entry
 from .tod_tariff import bundled_basic_rows, bundled_tod_rows, serialize_tariff_catalogs
 
 _LOGGER = logging.getLogger(__name__)
+
+# Dispatcher signals that let an open sync subscription follow an entry reload.
+SIGNAL_ENTRY_SETUP = f"{DOMAIN}_entry_setup"
+SIGNAL_ENTRY_UNLOADED = f"{DOMAIN}_entry_unloaded"
 
 _SENSOR_ROLES: dict[str, str] = {
     "energy": ENTITY_UNIQUE_ENERGY,
@@ -404,6 +409,22 @@ def websocket_accounts(
     connection.send_result(msg["id"], {"accounts": accounts})
 
 
+@callback
+def async_announce_entry_setup(hass: HomeAssistant, entry_id: str, coordinator: PGECoordinator) -> None:
+    """Tell open sync subscriptions that an entry was set up (or set up again).
+
+    Sent at the end of a successful ``async_setup_entry``, while the entry is
+    still in SETUP_IN_PROGRESS, so the coordinator travels with the signal.
+    """
+    async_dispatcher_send(hass, SIGNAL_ENTRY_SETUP, entry_id, coordinator)
+
+
+@callback
+def async_announce_entry_unloaded(hass: HomeAssistant, entry_id: str) -> None:
+    """Tell open sync subscriptions that an entry was unloaded."""
+    async_dispatcher_send(hass, SIGNAL_ENTRY_UNLOADED, entry_id)
+
+
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/sync/subscribe"})
 @websocket_api.require_admin
 @callback
@@ -412,26 +433,64 @@ def websocket_sync_subscribe(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Push sync progress for all entries; tears down on connection close."""
-    unsubs: list[Any] = []
+    """Push sync progress for all entries; follows reloads; tears down on close.
 
-    def _push_all() -> None:
-        payload = {
-            "entries": [
-                _sync_payload(entry_id, coordinator) for entry_id, coordinator in loaded_coordinators(hass).items()
-            ]
-        }
+    A reload replaces the entry's coordinator, so the subscription listens for
+    the setup and unload signals and moves its listener with the entry. A
+    retired coordinator keeps no listener from here.
+    """
+    # entry id -> (coordinator listened to, its remove-listener callback)
+    attached: dict[str, tuple[PGECoordinator, CALLBACK_TYPE]] = {}
+    closed = False
+
+    def _push(coordinators: dict[str, PGECoordinator]) -> None:
+        payload = {"entries": [_sync_payload(entry_id, coordinator) for entry_id, coordinator in coordinators.items()]}
         connection.send_message(websocket_api.event_message(msg["id"], payload))
 
+    def _push_all() -> None:
+        _push({entry_id: coordinator for entry_id, (coordinator, _unsub) in attached.items()})
+
+    def _detach(entry_id: str) -> None:
+        current = attached.pop(entry_id, None)
+        if current is not None:
+            current[1]()
+
+    def _attach(entry_id: str, coordinator: PGECoordinator) -> None:
+        current = attached.get(entry_id)
+        if current is not None and current[0] is coordinator:
+            return
+        _detach(entry_id)
+        attached[entry_id] = (coordinator, coordinator.async_add_listener(_push_all))
+
+    @callback
+    def _on_entry_setup(entry_id: str, coordinator: PGECoordinator) -> None:
+        if closed:
+            return
+        _attach(entry_id, coordinator)
+        # The entry is not LOADED yet, so send its snapshot directly. The panel
+        # merges snapshots by entry id.
+        _push({entry_id: coordinator})
+
+    @callback
+    def _on_entry_unloaded(entry_id: str) -> None:
+        if not closed:
+            _detach(entry_id)
+
     for entry_id, coordinator in loaded_coordinators(hass).items():
-        # Capture entry_id for the closure even though we push all entries.
-        _ = entry_id
-        unsubs.append(coordinator.async_add_listener(_push_all))
+        _attach(entry_id, coordinator)
+    setup_unsub = async_dispatcher_connect(hass, SIGNAL_ENTRY_SETUP, _on_entry_setup)
+    unloaded_unsub = async_dispatcher_connect(hass, SIGNAL_ENTRY_UNLOADED, _on_entry_unloaded)
 
     @callback
     def _unsubscribe() -> None:
-        for unsub in unsubs:
-            unsub()
+        nonlocal closed
+        if closed:
+            return
+        closed = True
+        setup_unsub()
+        unloaded_unsub()
+        for entry_id in list(attached):
+            _detach(entry_id)
 
     connection.subscriptions[msg["id"]] = _unsubscribe
     connection.send_result(msg["id"])

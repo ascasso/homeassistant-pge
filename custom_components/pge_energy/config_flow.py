@@ -97,6 +97,7 @@ from .exceptions import (
     PGECaptchaUnsupportedError,
     PGEConnectionError,
     PGEMfaUnsupportedError,
+    PGERateLimitError,
 )
 from .models import UsageResolution
 from .options import (
@@ -305,6 +306,9 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except PGEConnectionError:
                 # PGE or Cognito did not answer usefully: not the password (fork issue 102).
                 errors["base"] = "cannot_connect"
+            except PGERateLimitError:
+                # A throttle or a password-attempt lockout: wait, do not retype (fork issue 113).
+                errors["base"] = "rate_limited"
             except Exception:
                 _LOGGER.exception("Unexpected exception during credential setup")
                 errors["base"] = "unknown"
@@ -326,6 +330,8 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         errors["base"] = "invalid_auth"
                     except (PGEConnectionError, ValueError):
                         errors["base"] = "cannot_connect"
+                    except PGERateLimitError:
+                        errors["base"] = "rate_limited"
                     except Exception:
                         _LOGGER.exception("Unexpected exception validating selected account")
                         errors["base"] = "unknown"
@@ -361,6 +367,9 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except PGEConnectionError:
                 # PGE or Cognito did not answer usefully: not the password (fork issue 102).
                 errors["base"] = "cannot_connect"
+            except PGERateLimitError:
+                # A throttle or a password-attempt lockout: wait, do not retype (fork issue 113).
+                errors["base"] = "rate_limited"
             except Exception:
                 _LOGGER.exception("Unexpected exception during credential reauth")
                 errors["base"] = "unknown"
@@ -931,6 +940,9 @@ class PGEOptionsFlow(config_entries.OptionsFlow):
             except PGEConnectionError:
                 # PGE or Cognito did not answer usefully: not the password (fork issue 102).
                 errors["base"] = "cannot_connect"
+            except PGERateLimitError:
+                # A throttle or a password-attempt lockout: wait, do not retype (fork issue 113).
+                errors["base"] = "rate_limited"
             except Exception:
                 _LOGGER.exception("Unexpected exception during options credential update")
                 errors["base"] = "unknown"
