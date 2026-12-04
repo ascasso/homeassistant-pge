@@ -1065,9 +1065,9 @@ async def test_reset_save_lands_after_a_stalled_pre_reset_write(monkeypatch):
                 await coord.async_reset_checkpoint()
             assert disk == []
             release.set()
-            follow = store_mod._SAVE_STATES["entry1"].follow_task
-            assert follow is not None
-            await follow
+            state = store_mod._SAVE_STATES["entry1"]
+            while state.running is not None or state.queued is not None:
+                await asyncio.sleep(0)
     finally:
         store_mod._SAVE_STATES.pop("entry1", None)
         store_mod._STORES.pop("entry1", None)
