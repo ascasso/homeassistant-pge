@@ -50,8 +50,10 @@ from custom_components.pge_energy.const import (
     HistoryMode,
     PollingIntervalUnit,
 )
+from custom_components.pge_energy.coordinator import PGECoordinator
 from custom_components.pge_energy.exceptions import PGEAuthenticationError
 from custom_components.pge_energy.portal_auth import PortalAuthResult
+from tests.loaded_entries import add_loaded_entry
 
 
 class TestPGEConfigFlow:
@@ -768,7 +770,7 @@ class TestPGEOptionsFlow:
         entry.entry_id = "entry1"
         entry.options = {}
         entry.data = {CONF_ACCOUNT_ID: "1071234567"}
-        coordinator = MagicMock()
+        coordinator = MagicMock(spec=PGECoordinator)
         coordinator.sync_job_in_progress = True
         coordinator.account_key = "abc"
         coordinator.sync_progress.status = "backfilling"
@@ -776,7 +778,8 @@ class TestPGEOptionsFlow:
         flow.hass = MagicMock()
         flow.handler = "entry1"
         flow.hass.config_entries.async_get_known_entry = MagicMock(return_value=entry)
-        flow.hass.data = {"pge_energy": {"entry1": coordinator}}
+        flow.hass.data = {}
+        add_loaded_entry(flow.hass, coordinator, entry=entry)
 
         with patch(
             "custom_components.pge_energy.async_device_progress_path",
@@ -793,13 +796,14 @@ class TestPGEOptionsFlow:
         entry.entry_id = "entry1"
         entry.options = {}
         entry.data = {CONF_ACCOUNT_ID: "1071234567"}
-        coordinator = MagicMock()
+        coordinator = MagicMock(spec=PGECoordinator)
         coordinator.sync_job_in_progress = False
         coordinator.account_key = "abc"
         flow.hass = MagicMock()
         flow.handler = "entry1"
         flow.hass.config_entries.async_get_known_entry = MagicMock(return_value=entry)
-        flow.hass.data = {"pge_energy": {"entry1": coordinator}}
+        flow.hass.data = {}
+        add_loaded_entry(flow.hass, coordinator, entry=entry)
 
         with (
             patch(

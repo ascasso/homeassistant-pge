@@ -9,7 +9,6 @@ from homeassistant.core import HomeAssistant
 
 from custom_components.pge_energy.const import (
     CONF_CAPTURE_GRAPHQL_DIAGNOSTICS,
-    DOMAIN,
     VERSION,
 )
 from custom_components.pge_energy.diagnostics import async_get_config_entry_diagnostics
@@ -48,7 +47,8 @@ async def test_diagnostics_reports_safe_capture_status_and_current_version():
     # A spec'd mock has only the attributes a real instance has. A bare
     # MagicMock accepted `hass.version`, which does not exist (fork issue 61).
     hass = MagicMock(spec=HomeAssistant)
-    hass.data = {DOMAIN: {entry.entry_id: coordinator}}
+    entry.runtime_data = coordinator
+    hass.data = {}
 
     with patch(
         "custom_components.pge_energy.diagnostics.async_resolve_sensor_entity_id",

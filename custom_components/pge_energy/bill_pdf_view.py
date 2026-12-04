@@ -18,7 +18,7 @@ from homeassistant.core import HomeAssistant, callback
 
 from .bill_pdf import async_read_bill_pdf, bill_pdf_authenticated_url, bill_pdf_filename, bill_pdf_full_relpath
 from .const import BILL_PDF_URL_BASE, BILL_PDF_VIEW_SETUP_KEY, DOMAIN
-from .coordinator import PGECoordinator
+from .coordinator import PGECoordinator, loaded_coordinator
 
 if TYPE_CHECKING:
     from .bill_pdf_models import BillPdfFileRecord
@@ -38,13 +38,6 @@ def async_setup_bill_pdf_view(hass: HomeAssistant) -> None:
     hass.http.register_view(PGEBillPdfView())
     hass.data[BILL_PDF_VIEW_SETUP_KEY] = True
     _LOGGER.debug("Registered PGE Energy bill PDF view")
-
-
-@callback
-def loaded_coordinator(hass: HomeAssistant, entry_id: str) -> PGECoordinator | None:
-    """Return the coordinator of a loaded PGE config entry, if any."""
-    coordinator = hass.data.get(DOMAIN, {}).get(entry_id)
-    return coordinator if isinstance(coordinator, PGECoordinator) else None
 
 
 def retained_bill_pdf_record(coordinator: PGECoordinator, filename: str | None = None) -> BillPdfFileRecord | None:

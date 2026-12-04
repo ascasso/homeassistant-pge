@@ -6,7 +6,6 @@ import logging
 from typing import Any
 
 from homeassistant.components.binary_sensor import BinarySensorEntity
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -23,11 +22,10 @@ from .const import (
     BINARY_UNIQUE_PROGRAM_TIME_OF_DAY,
     CONF_INCLUDE_BILLING,
     DEFAULT_INCLUDE_BILLING,
-    DOMAIN,
     ENTITY_UNIQUE_PTR_EVENT_ACTIVE,
     ENTITY_UNIQUE_PTR_EVENT_DETECTED,
 )
-from .coordinator import PGECoordinator
+from .coordinator import PGEConfigEntry, PGECoordinator
 from .entity import PGEBaseEntity
 from .options import get_entry_option
 
@@ -36,10 +34,10 @@ _LOGGER = logging.getLogger(__name__)
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: PGEConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    coordinator: PGECoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     account_key = coordinator.account_key
     entities: list[BinarySensorEntity] = [
         PGEPtrEventActiveBinarySensor(coordinator, account_key),

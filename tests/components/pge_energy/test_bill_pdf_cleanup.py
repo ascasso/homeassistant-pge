@@ -218,7 +218,8 @@ async def test_no_sensor_is_created_under_a_bill_pdf_unique_id(download_bill_pdf
     coordinator.account_key = KEY
     coordinator.entry = entry
     hass = MagicMock(spec=HomeAssistant)
-    hass.data = {DOMAIN: {entry.entry_id: coordinator}}
+    entry.runtime_data = coordinator
+    hass.data = {}
     added: list = []
 
     await sensor_platform.async_setup_entry(hass, entry, added.extend)

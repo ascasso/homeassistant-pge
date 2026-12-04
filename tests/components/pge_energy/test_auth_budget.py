@@ -14,7 +14,6 @@ from custom_components.pge_energy import auth as auth_module
 from custom_components.pge_energy.api import PGEApiClient
 from custom_components.pge_energy.auth import PGEAuthManager, get_login_budget
 from custom_components.pge_energy.const import (
-    DOMAIN,
     LOGIN_BUDGET_DATA_KEY,
     TOKEN_FRESH_WINDOW_SECONDS,
     TOKEN_RENEWAL_COOLDOWN_SECONDS,
@@ -296,15 +295,13 @@ async def test_concurrent_rejections_share_one_login(clock):
 async def test_budget_survives_a_new_manager_for_the_same_email(clock):
     """A reload builds a new manager; the count and the pause must carry over."""
     hass = MagicMock()
-    hass.data = {DOMAIN: {}}
+    hass.data = {}
     before = _manager("old", expires_at=_future(), hass=hass)
     with patch(LOGIN, _login_mock()) as login:
         token = "old"
         for _ in range(TOKEN_RENEWAL_MAX_UNACCEPTED):
             token = await before.force_renew(rejected_token=token)
             clock.advance(TOKEN_FRESH_WINDOW_SECONDS + 1)
-        # Unload of the last entry drops hass.data[DOMAIN] only.
-        hass.data.pop(DOMAIN)
         after = _manager(token, expires_at=_future(), hass=hass, email="USER@example.com ")
         with pytest.raises(PGETokenRejectedError):
             await after.force_renew(rejected_token=token)
@@ -315,7 +312,7 @@ async def test_budget_survives_a_new_manager_for_the_same_email(clock):
 @pytest.mark.asyncio
 async def test_unknown_expiry_token_keeps_its_age_across_reload(clock):
     hass = MagicMock()
-    hass.data = {DOMAIN: {}}
+    hass.data = {}
     before = _manager("old", hass=hass)
     with patch(LOGIN, _login_mock(expires_in=None)) as login:
         token = await before.ensure_valid_token()
