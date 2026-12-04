@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
@@ -28,8 +29,8 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
 from .const import (
-    DAILY_LUMP_MIN_COST,
-    DAILY_LUMP_MIN_KWH,
+    COARSE_TIER_DAILY,
+    COARSE_TIER_MONTHLY,
     DEFAULT_HISTORY_FLOOR,
     DOMAIN,
     ENTITY_NAME_LIFETIME_COMPENSATION,
@@ -43,6 +44,7 @@ from .const import (
     ENTITY_UNIQUE_RETURN,
     ENTITY_UNIQUE_TEMPERATURE,
     ENTRY_STATISTIC_SUFFIXES,
+    LEGACY_BILL_PDF_STATISTIC_SUFFIXES,
     MONTHLY_LUMP_MIN_COST,
     MONTHLY_LUMP_MIN_KWH,
     STATISTIC_ID_SUFFIX_COMPENSATION,
@@ -55,10 +57,102 @@ from .const import (
 from .models import UsageInterval, UsageResolution
 from .options import pge_display_name
 from .store import ImportStoreData, async_save_import_state
-from .time_util import PGE_TZ, local_day_bounds
+from .time_util import PGE_TZ, local_day_bounds, today_local
 from .usage_direction import split_signed_usage
 
 _LOGGER = logging.getLogger(__name__)
+
+# Incoming rows say what they are; only these resolutions are coarse totals.
+_COARSE_TIER_BY_RESOLUTION: dict[UsageResolution, str] = {
+    UsageResolution.DAILY: COARSE_TIER_DAILY,
+    UsageResolution.MONTHLY: COARSE_TIER_MONTHLY,
+}
+
+
+@dataclass(frozen=True)
+class CoarseReconcile:
+    """What coarse/fine reconciliation did to one series, by Pacific date (ISO).
+
+    ``recorded`` holds (date, tier) for each non-zero total this import wrote.
+    ``retired``: a recorded total left the day (a complete hourly day replaced
+    it, a MONTHLY total retired, or a zero total overwrote it). ``rejected``:
+    an incoming total was dropped because finer rows already own the day.
+    ``stale``: the Store record listed the day, but the stored rows do not hold
+    a total there, or the stored midnight row is the incoming hour 0. Every
+    date in ``dropped`` leaves the Store record.
+
+    ``kept``: an incoming MONTHLY total was dropped because another day of its
+    calendar month already holds energy, and the stored rows of its day were
+    left as they are. Those rows may be a parked DAILY total, so the entry is
+    not dropped here: ``apply_to`` does nothing for it, and the caller puts the
+    entry back to what it was before the write-ahead
+    (``CoarseRecordStage.restore``).
+    """
+
+    recorded: tuple[tuple[str, str], ...] = ()
+    retired: tuple[str, ...] = ()
+    rejected: tuple[str, ...] = ()
+    stale: tuple[str, ...] = ()
+    kept: tuple[str, ...] = ()
+    adjusted: int = 0
+
+    @property
+    def dropped(self) -> tuple[str, ...]:
+        return tuple(sorted({*self.retired, *self.rejected, *self.stale}))
+
+    def apply_to(self, record: dict[str, str]) -> None:
+        """Bring one Store record map in line with what was just written."""
+        for day, tier in self.recorded:
+            record[day] = tier
+        for day in self.dropped:
+            record.pop(day, None)
+
+
+@dataclass(frozen=True)
+class CoarseRecordStage:
+    """Store record entries as they were before ``stage_coarse_totals``."""
+
+    prior_kwh: tuple[tuple[str, str | None], ...] = ()
+    prior_cost: tuple[tuple[str, str | None], ...] = ()
+
+    def undo(self, store: ImportStoreData) -> None:
+        """Take back a write-ahead whose import never ran."""
+        for record, prior in (
+            (store.coarse_kwh_dates, self.prior_kwh),
+            (store.coarse_cost_dates, self.prior_cost),
+        ):
+            for day, tier in prior:
+                if tier is None:
+                    record.pop(day, None)
+                else:
+                    record[day] = tier
+
+    def restore(
+        self,
+        store: ImportStoreData,
+        *,
+        kwh_days: Iterable[str] = (),
+        cost_days: Iterable[str] = (),
+    ) -> None:
+        """Put the entries of the given days back to what they were before the write-ahead.
+
+        For days whose incoming total was kept out (``CoarseReconcile.kept``):
+        the stored rows did not change, so the entry the write-ahead replaced
+        still describes them. A day with no entry before is removed. Days this
+        stage did not write ahead are left alone. kWh and cost are separate.
+        """
+        for record, prior, days in (
+            (store.coarse_kwh_dates, self.prior_kwh, kwh_days),
+            (store.coarse_cost_dates, self.prior_cost, cost_days),
+        ):
+            wanted = set(days)
+            for day, tier in prior:
+                if day not in wanted:
+                    continue
+                if tier is None:
+                    record.pop(day, None)
+                else:
+                    record[day] = tier
 
 
 @dataclass(frozen=True)
@@ -67,11 +161,15 @@ class ImportBaselineResult:
 
     Compares equal to ``imported`` (int) so existing call sites/tests that check
     ``== N`` keep working. ``cost_failed_days`` lists Pacific local dates whose
-    cost ack failed after consumption succeeded (non-fatal).
+    cost ack failed after consumption succeeded (non-fatal). ``coarse_kwh`` and
+    ``coarse_cost`` are the coarse/fine outcomes applied to the Store record
+    (empty for a series whose write was not confirmed).
     """
 
     imported: int
     cost_failed_days: tuple[str, ...] = field(default_factory=tuple)
+    coarse_kwh: CoarseReconcile = field(default_factory=CoarseReconcile)
+    coarse_cost: CoarseReconcile = field(default_factory=CoarseReconcile)
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, int):
@@ -89,8 +187,15 @@ def _get_statistic_id(account_key: str, suffix: str) -> str:
 
 
 def entry_statistic_ids(account_key: str) -> list[str]:
-    """Return every external statistic id owned by one config entry."""
-    return [_get_statistic_id(account_key, suffix) for suffix in ENTRY_STATISTIC_SUFFIXES]
+    """Return every external statistic id owned by one config entry.
+
+    Includes the bill PDF parser's statistics that 0.13 removed, so an entry
+    removed before its upgrade clean-up ran leaves none of them behind.
+    """
+    return [
+        _get_statistic_id(account_key, suffix)
+        for suffix in (*ENTRY_STATISTIC_SUFFIXES, *LEGACY_BILL_PDF_STATISTIC_SUFFIXES)
+    ]
 
 
 async def async_clear_entry_statistics(hass: HomeAssistant, account_key: str) -> bool:
@@ -101,7 +206,9 @@ async def async_clear_entry_statistics(hass: HomeAssistant, account_key: str) ->
     done = asyncio.Event()
 
     def _on_done() -> None:
-        done.set()
+        # The recorder calls this on its own thread; asyncio.Event is not
+        # thread-safe, so hand the set back to the event loop (issue 65).
+        hass.loop.call_soon_threadsafe(done.set)
 
     try:
         get_instance(hass).async_clear_statistics(statistic_ids, on_done=_on_done)
@@ -532,27 +639,93 @@ def _build_incremental_statistics(
     return stats
 
 
-def _directional_overlays(
-    intervals: list[UsageInterval],
-) -> tuple[dict[datetime, float], dict[datetime, float], dict[datetime, float], dict[datetime, float]]:
+@dataclass
+class _Overlays:
+    """Non-negative per-series states by UTC start, plus which starts are totals."""
+
+    consumption: dict[datetime, float] = field(default_factory=dict)
+    returns: dict[datetime, float] = field(default_factory=dict)
+    costs: dict[datetime, float] = field(default_factory=dict)
+    comps: dict[datetime, float] = field(default_factory=dict)
+    # Start -> tier for incoming DAILY/MONTHLY totals, taken from the row's
+    # own resolution. Return and compensation never carry totals.
+    coarse_consumption: dict[datetime, str] = field(default_factory=dict)
+    coarse_costs: dict[datetime, str] = field(default_factory=dict)
+    # UTC starts of HOURLY rows PGE returned with a null kWh (explicit gaps).
+    # They carry no consumption and no cost, but they still occupy their hour
+    # when deciding whether a day is complete.
+    gap_starts: set[datetime] = field(default_factory=set)
+
+
+def _directional_overlays(intervals: list[UsageInterval]) -> _Overlays:
     """Map UTC starts to non-negative consumption/return/cost/compensation states."""
-    consumption: dict[datetime, float] = {}
-    returns: dict[datetime, float] = {}
-    costs: dict[datetime, float] = {}
-    comps: dict[datetime, float] = {}
+    out = _Overlays()
     for iv in intervals:
-        if iv.kwh is None:
-            continue
         start = iv.start.astimezone(UTC)
+        if iv.kwh is None:
+            if iv.resolution == UsageResolution.HOURLY:
+                out.gap_starts.add(start)
+            continue
+        tier = _COARSE_TIER_BY_RESOLUTION.get(iv.resolution)
         split = split_signed_usage(iv.kwh, iv.amount, resolution=iv.resolution)
-        consumption[start] = float(split.consumption)
+        out.consumption[start] = float(split.consumption)
+        if tier is not None:
+            out.coarse_consumption[start] = tier
         if iv.resolution == UsageResolution.HOURLY:
-            returns[start] = float(split.return_kwh)
+            out.returns[start] = float(split.return_kwh)
             if split.compensation is not None:
-                comps[start] = float(split.compensation)
+                out.comps[start] = float(split.compensation)
         if split.cost is not None:
-            costs[start] = float(split.cost)
-    return consumption, returns, costs, comps
+            out.costs[start] = float(split.cost)
+            if tier is not None:
+                out.coarse_costs[start] = tier
+    return out
+
+
+def _planned_coarse_dates(
+    overlay: Mapping[datetime, float],
+    coarse_starts: Mapping[datetime, str],
+) -> dict[str, str]:
+    """Local date -> tier for the non-zero totals an import is about to write.
+
+    A zero total carries no energy, so the stored day can never show it as a
+    total; recording it would only produce a stale entry.
+    """
+    return {
+        start.astimezone(PGE_TZ).date().isoformat(): tier
+        for start, tier in coarse_starts.items()
+        if overlay.get(start, 0.0) > 0.0
+    }
+
+
+def stage_coarse_totals(
+    store: ImportStoreData,
+    intervals: list[UsageInterval],
+    *,
+    include_cost: bool,
+) -> CoarseRecordStage:
+    """Write-ahead: list the incoming DAILY/MONTHLY totals in the Store record.
+
+    Call before the durable pre-import save, so a crash during the import still
+    leaves the record naming every day that may now hold a total. An entry for
+    a day that did not get its total (the import failed) is dropped at the next
+    import of that day, unless the stored day happens to have a total's shape
+    (one non-zero midnight row, for example a lone hour 0 PGE published
+    first). Then it is dropped as soon as an import carries the midnight hour
+    with the stored value plus another hour with energy, or a complete hourly
+    day; until then incoming partial hours for that day are deferred to the
+    midnight row and written as 0. Returns what ``undo`` and ``restore`` need.
+    """
+    overlays = _directional_overlays(_dedupe_intervals(intervals))
+    kwh = _planned_coarse_dates(overlays.consumption, overlays.coarse_consumption)
+    cost = _planned_coarse_dates(overlays.costs, overlays.coarse_costs) if include_cost else {}
+    stage = CoarseRecordStage(
+        prior_kwh=tuple((day, store.coarse_kwh_dates.get(day)) for day in sorted(kwh)),
+        prior_cost=tuple((day, store.coarse_cost_dates.get(day)) for day in sorted(cost)),
+    )
+    store.coarse_kwh_dates.update(kwh)
+    store.coarse_cost_dates.update(cost)
+    return stage
 
 
 def _dedupe_intervals(intervals: list[UsageInterval]) -> list[UsageInterval]:
@@ -930,291 +1103,381 @@ async def async_repair_suffix_sums(
             )
 
 
-def _is_monthly_lump(start: datetime, state: float, lump_min: float) -> bool:
-    """Identify a MONTHLY row by where it sits, not how big it is.
+def _hour_slots(day: date) -> list[datetime]:
+    """UTC starts of every hour of a Pacific local day (23, 24 or 25 of them)."""
+    day_start, day_end = local_day_bounds(day)
+    hours = int((day_end - day_start).total_seconds() // 3600)
+    return [day_start + timedelta(hours=hour) for hour in range(hours)]
 
-    MONTHLY backfill always parks a billing period on calendar month-start, so a
-    coarse row on the 1st that is also monthly-sized is a period total. Any other
-    midnight row is a DAILY total and stays valid however large that day was.
+
+def _holds_parked_total(stored: Mapping[datetime, float], day_start: datetime) -> bool:
+    """True when the local-midnight row is the only non-zero row of the day.
+
+    That is the shape a parked total leaves. It is necessary but not enough on
+    its own: a day PGE is still publishing can have just its midnight hour, so
+    the Store record must list the day as well.
     """
-    return state >= lump_min and start.astimezone(PGE_TZ).day == 1
+    if stored.get(day_start, 0.0) <= 0.0:
+        return False
+    return all(state == 0.0 for start, state in stored.items() if start != day_start)
 
 
-def _is_daily_lump(start: datetime, state: float, day_start: datetime, daily_lump_min: float | None) -> bool:
-    """A DAILY row is the local-midnight total of one day, at any magnitude."""
-    return daily_lump_min is not None and start == day_start and state >= daily_lump_min
+def _is_complete_hourly_day(stored: Mapping[datetime, float], slots: list[datetime]) -> bool:
+    """Every hour of the day is stored and more than one of them carries energy.
+
+    One non-zero row among zeros is the shape of a total with deferred hours,
+    so it never counts as complete hourly detail.
+    """
+    if not all(slot in stored for slot in slots):
+        return False
+    return sum(1 for state in stored.values() if state != 0.0) >= 2
+
+
+def _same_hour_value(incoming: float, stored: float) -> bool:
+    """True when an incoming hourly value equals the stored one (float noise aside)."""
+    return math.isclose(incoming, stored, rel_tol=1e-9, abs_tol=1e-9)
 
 
 def _reconcile_coarse_fine_rows(
-    existing_map: dict[datetime, dict[str, Any]],
+    existing_map: Mapping[datetime, Mapping[str, Any]],
     overlay: dict[datetime, float],
     *,
-    lump_min: float,
-    daily_lump_min: float | None = None,
-) -> int:
+    coarse_starts: Mapping[datetime, str],
+    record: Mapping[str, str],
+    gap_starts: Collection[datetime] = frozenset(),
+) -> CoarseReconcile:
     """Keep a coarse total and finer rows from counting the same energy twice.
 
-    MONTHLY backfill parks a billing-period total on month-start; DAILY parks a
-    whole day on Pacific midnight. A MONTHLY-sized lump retires as soon as finer
-    rows share its day. A DAILY-sized lump is that day's complete total, so
-    whichever side it arrives from, it wins while the finer day is incomplete
-    and the finer rows defer to zero; a complete finer day replaces it instead.
+    DAILY backfill parks a whole local day on its midnight row and MONTHLY a
+    billing period on midnight of the 1st, in the same hourly series as real
+    hourly values. Incoming rows are told apart by their own resolution
+    (``coarse_starts``). A stored midnight row counts as a total only when the
+    Store ``record`` lists its date AND it is the only non-zero row of that day;
+    a recorded day without that shape is reported stale and treated as hourly.
+    Nothing is zeroed and no incoming hourly value is dropped on weaker
+    evidence, so a large real midnight hour is never mistaken for a total.
+
+    Per local day of the overlay:
+
+    - Incoming hourly rows covering every hour of the day always win and are
+      written unchanged; a recorded total there is retired. An hour PGE
+      returned with a null kWh (``gap_starts``) counts toward a complete day.
+      When the midnight hour itself is such a gap, the retired total's
+      midnight row is written as 0; this is the only place a null hour leads
+      to a write, and only on a recorded day with a total's shape.
+    - When the incoming midnight value equals the stored midnight row and
+      another incoming hour carries energy, the stored row is that hour's own
+      value, not a total (a total would be larger by the other hours): the
+      record entry is stale and the incoming rows are written unchanged.
+    - Otherwise partial hourly rows on a day holding a DAILY total defer to
+      it: the incoming midnight value is dropped and the other hours are
+      written as 0.
+    - Partial hourly rows on a day holding a MONTHLY total retire it.
+    - An incoming DAILY total over a complete stored hourly day is rejected.
+      Otherwise it is written and every other non-zero row of the day is set
+      to 0, because the total already contains that energy.
+    - An incoming MONTHLY total is rejected when finer rows already carry
+      energy on that day (a total written there could never be recognized
+      again, and its billing period starts later than the hours of the 1st).
+    - An incoming MONTHLY total is also dropped when a stored row on another
+      day of the same Pacific calendar month carries energy, because that
+      energy is part of the period total. The stored rows of its day are left
+      as they are and the date is reported in ``kept``.
+    - Otherwise a MONTHLY total is written without touching other rows.
+    - A zero total carries no energy: it is written without touching other
+      rows and is not recorded.
+
+    Mutates ``overlay`` and returns what changed, for the Store record.
     """
-    if not existing_map or not overlay:
-        return 0
-    overlay_hours_by_day: dict[date, int] = defaultdict(int)
-    for start, value in overlay.items():
+    if not overlay:
+        return CoarseReconcile()
+    overlay_days: dict[date, list[datetime]] = defaultdict(list)
+    for start in overlay:
+        overlay_days[start.astimezone(PGE_TZ).date()].append(start)
+    # Calendar months (as their 1st) that receive a MONTHLY total, and for
+    # each the local days whose stored rows carry energy. Built in the same
+    # single pass over ``existing_map``, which can hold a long series.
+    monthly_months = {
+        start.astimezone(PGE_TZ).date().replace(day=1)
+        for start, tier in coarse_starts.items()
+        if tier == COARSE_TIER_MONTHLY and start in overlay
+    }
+    energy_days: dict[date, set[date]] = defaultdict(set)
+    stored_days: dict[date, dict[datetime, float]] = defaultdict(dict)
+    for start, row in existing_map.items():
         day = start.astimezone(PGE_TZ).date()
-        # An incoming coarse row is not finer evidence for its own day.
-        if start == local_day_bounds(day)[0] and value >= (daily_lump_min or float("inf")):
+        in_overlay = day in overlay_days
+        month = day.replace(day=1)
+        watched = month in monthly_months
+        if not in_overlay and not watched:
             continue
-        overlay_hours_by_day[day] += 1
-    existing_days: dict[date, list[datetime]] = defaultdict(list)
-    for start in existing_map:
-        existing_days[start.astimezone(PGE_TZ).date()].append(start)
+        try:
+            state = float(row["state"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if in_overlay:
+            stored_days[day][start] = state
+        if watched and state != 0.0:
+            energy_days[month].add(day)
+
+    recorded: dict[str, str] = {}
+    retired: set[str] = set()
+    rejected: set[str] = set()
+    stale: set[str] = set()
+    kept: set[str] = set()
     adjusted = 0
 
-    for start, row in existing_map.items():
-        day = start.astimezone(PGE_TZ).date()
-        hours = overlay_hours_by_day.get(day, 0)
-        if hours <= 0:
-            continue
-        try:
-            state = float(row["state"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        day_start, day_end = local_day_bounds(day)
-        if _is_monthly_lump(start, state, lump_min):
-            if start not in overlay:
+    def _defer(starts: list[datetime] | set[datetime], keep: datetime, stored: Mapping[datetime, float]) -> None:
+        """Write 0 on every other row of the day that would still carry energy."""
+        nonlocal adjusted
+        for start in starts:
+            if start == keep:
+                continue
+            current = overlay[start] if start in overlay else stored.get(start, 0.0)
+            if current != 0.0:
                 overlay[start] = 0.0
-                adjusted += 1
-            continue
-        if not _is_daily_lump(start, state, day_start, daily_lump_min):
-            continue
-        if hours >= (day_end - day_start).total_seconds() / 3600:
-            if start not in overlay:
-                overlay[start] = 0.0
-                adjusted += 1
-            continue
-        day_overlay = [finer for finer in overlay if finer.astimezone(PGE_TZ).date() == day]
-        overlay.pop(start, None)
-        for finer in day_overlay:
-            if finer != start and overlay.get(finer) != 0.0:
-                overlay[finer] = 0.0
                 adjusted += 1
 
-    for start in list(overlay):
-        day = start.astimezone(PGE_TZ).date()
-        day_start, day_end = local_day_bounds(day)
-        state = overlay[start]
-        if not _is_daily_lump(start, state, day_start, daily_lump_min) or _is_monthly_lump(start, state, lump_min):
+    for day in sorted(overlay_days):
+        iso = day.isoformat()
+        slots = _hour_slots(day)
+        day_start = slots[0]
+        stored = stored_days.get(day, {})
+        coarse = sorted(start for start in overlay_days[day] if start in coarse_starts)
+        fine = sorted(start for start in overlay_days[day] if start not in coarse_starts)
+        fine_set = set(fine)
+        fine_complete = bool(fine) and all(slot in fine_set or slot in gap_starts for slot in slots)
+
+        if coarse and fine_complete:
+            # One batch carrying both: complete hourly detail beats any total.
+            for start in coarse:
+                overlay.pop(start, None)
+                adjusted += 1
+            rejected.add(iso)
+            coarse = []
+
+        if coarse:
+            wrote_total = False
+            kept_day = False
+            for start in coarse:
+                tier = coarse_starts[start]
+                finer_energy = any(state != 0.0 for row_start, state in stored.items() if row_start != start) or any(
+                    overlay[row_start] != 0.0 for row_start in fine if row_start != start
+                )
+                if (tier == COARSE_TIER_DAILY and _is_complete_hourly_day(stored, slots)) or (
+                    tier == COARSE_TIER_MONTHLY and finer_energy
+                ):
+                    overlay.pop(start)
+                    adjusted += 1
+                    rejected.add(iso)
+                    continue
+                if tier == COARSE_TIER_MONTHLY and any(
+                    other != day for other in energy_days.get(day.replace(day=1), ())
+                ):
+                    # Other days of the month already hold energy that the
+                    # period total contains. Leave the stored rows of this
+                    # day (possibly a parked DAILY total) exactly as they are.
+                    overlay.pop(start)
+                    adjusted += 1
+                    kept.add(iso)
+                    kept_day = True
+                    continue
+                wrote_total = True
+                if overlay[start] <= 0.0:
+                    if iso in record:
+                        retired.add(iso)
+                    continue
+                recorded[iso] = tier
+                if tier == COARSE_TIER_DAILY:
+                    _defer(set(stored) | set(fine), start, stored)
+            if wrote_total or kept_day:
+                continue
+
+        if not fine:
             continue
-        day_rows = existing_days.get(day) or []
-        if not day_rows:
+        listed = record.get(iso)
+        if listed is None:
             continue
-        expected_hours = int((day_end - day_start).total_seconds() // 3600)
-        # A stored lump on this day is not finer evidence, so exclude it.
-        fine_rows = [row_start for row_start in day_rows if float(existing_map[row_start]["state"]) < daily_lump_min]
-        if len(fine_rows) >= expected_hours:
-            overlay.pop(start, None)
+        if not _holds_parked_total(stored, day_start):
+            stale.add(iso)
+            continue
+        if fine_complete:
+            if day_start not in overlay:
+                # The midnight hour is an explicit gap. The stored midnight
+                # row is the total, and left beside the other hours it would
+                # count the day twice.
+                overlay[day_start] = 0.0
+                adjusted += 1
+            retired.add(iso)
+            continue
+        incoming_midnight = overlay.get(day_start)
+        if (
+            incoming_midnight is not None
+            and _same_hour_value(incoming_midnight, stored[day_start])
+            and any(overlay[start] != 0.0 for start in fine if start != day_start)
+        ):
+            # The stored midnight row is this hour's own value: a total would
+            # be larger by the energy of the other hours.
+            stale.add(iso)
+            continue
+        if listed == COARSE_TIER_MONTHLY:
+            # A billing-period total sitting on the 1st retires once finer
+            # rows share that day.
+            if day_start not in overlay:
+                overlay[day_start] = 0.0
+                adjusted += 1
+            retired.add(iso)
+            continue
+        if day_start in overlay:
+            overlay.pop(day_start)
             adjusted += 1
-            continue
-        for finer in day_rows:
-            if finer != start and overlay.get(finer) != 0.0:
-                overlay[finer] = 0.0
-                adjusted += 1
-    return adjusted
+        _defer(fine, day_start, stored)
+        # The stored total keeps the day, so its record entry must stay even
+        # when an incoming total for the same day was rejected above.
+        rejected.discard(iso)
+
+    return CoarseReconcile(
+        recorded=tuple(sorted(recorded.items())),
+        retired=tuple(sorted(retired)),
+        rejected=tuple(sorted(rejected)),
+        stale=tuple(sorted(stale)),
+        kept=tuple(sorted(kept)),
+        adjusted=adjusted,
+    )
 
 
-def _collision_zero_overlays(
-    existing_map: dict[datetime, dict[str, Any]],
+def _coarse_days_from_stored_shapes(
+    existing_map: Mapping[datetime, Mapping[str, Any]],
     *,
-    lump_min: float,
-    daily_lump_min: float | None = None,
-) -> dict[datetime, float]:
-    """Return start→0 overlays for stored coarse rows that collide with finer rows.
+    completed: set[str],
+    today: date,
+    monthly_min: float,
+) -> tuple[dict[str, str], set[str]]:
+    """Rebuild the Store record from stored rows. Returns (totals, re-download).
 
-    A MONTHLY-sized lump retires whenever finer rows share its day. A DAILY-sized
-    midnight lump is that day's total: it retires only once the stored day is
-    complete, otherwise the finer rows defer to zero so the two never add up.
+    Looks at closed days only. A day whose single non-zero row is its
+    local-midnight row holds a total when it also has zero rows beside it
+    (deferred or zeroed hours), or when it is the only row and the day is
+    completed; a lone midnight row on a day not completed can be a day PGE is
+    still publishing. Days with zero rows beside the total are also returned
+    for download again: this is the shape the old size rule left on a
+    complete hourly day whose midnight hour was 12 kWh or more. A MONTHLY
+    total is never downloaded again: the DAILY tier would replace a whole
+    billing period with one day.
     """
-    by_day: dict[date, list[tuple[datetime, float]]] = defaultdict(list)
+    by_day: dict[date, dict[datetime, float]] = defaultdict(dict)
     for start, row in existing_map.items():
         try:
-            state = float(row["state"])
+            by_day[start.astimezone(PGE_TZ).date()][start] = float(row["state"])
         except (KeyError, TypeError, ValueError):
             continue
-        by_day[start.astimezone(PGE_TZ).date()].append((start, state))
-
-    overlays: dict[datetime, float] = {}
+    totals: dict[str, str] = {}
+    redownload: set[str] = set()
     for day, rows in by_day.items():
-        if len(rows) < 2:
+        if day >= today:
             continue
-        day_start, day_end = local_day_bounds(day)
-        expected_hours = int((day_end - day_start).total_seconds() // 3600)
-        # Completeness counts finer rows only: the lump itself must never make
-        # its own day look complete, or the lump would retire and leave a gap.
-        fine_rows = [row for row in rows if daily_lump_min is None or row[1] < daily_lump_min]
-        complete = len(fine_rows) >= expected_hours
-        for start, state in rows:
-            if _is_monthly_lump(start, state, lump_min):
-                if fine_rows:
-                    overlays[start] = 0.0
-                continue
-            if not _is_daily_lump(start, state, day_start, daily_lump_min):
-                continue
-            if complete:
-                overlays[start] = 0.0
-                continue
-            for finer_start, finer_state in rows:
-                if finer_start != start and finer_state != 0.0:
-                    overlays[finer_start] = 0.0
-    return overlays
+        day_start, _ = local_day_bounds(day)
+        if not _holds_parked_total(rows, day_start):
+            continue
+        iso = day.isoformat()
+        has_zero_siblings = len(rows) > 1
+        if not has_zero_siblings and iso not in completed:
+            continue
+        next_day = day + timedelta(days=1)
+        # MONTHLY backfill parks a period on the 1st and writes nothing on the
+        # other days it covers, so an empty closed 2nd also marks a period
+        # total (a small account's month can stay under the size threshold).
+        monthly = day.day == 1 and (rows[day_start] >= monthly_min or (next_day < today and not by_day.get(next_day)))
+        totals[iso] = COARSE_TIER_MONTHLY if monthly else COARSE_TIER_DAILY
+        if has_zero_siblings and not monthly:
+            redownload.add(iso)
+    return totals, redownload
 
 
-async def async_repair_coarse_fine_collisions(
+async def async_migrate_coarse_provenance(
     hass: HomeAssistant,
     account_key: str,
+    store: ImportStoreData,
     *,
-    account_id: str | None = None,
     include_cost: bool = True,
-) -> int:
-    """Zero stored coarse/fine collision rows; rebuild sums.
+    entry_id: str | None = None,
+) -> bool:
+    """One-time build of the coarse-total record from stored rows.
 
-    Safe to run on every startup — no-op when the series is clean.
+    Replaces the old startup repair, which zeroed rows by size. Reads the
+    recorder and updates the Store only; it writes no statistics. Days that
+    look damaged by the old size rule leave ``completed_local_dates`` so the
+    normal history sync downloads them again (idempotent for real totals).
+    The cost record is built even with cost import off, so turning cost on
+    later finds its parked totals; only then do cost shapes reopen days.
+
+    Returns True when done (or already done). False means a read failed and
+    the migration runs again at the next import (each one retries it under
+    ``import_lock`` and is deferred until it succeeds) or start.
     """
-    consumption_id = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_CONSUMPTION)
-    last = await _async_get_last_stats(hass, consumption_id)
-    if last is None or last[1] is None:
-        return 0
+    if store.coarse_provenance_migration_done:
+        return True
 
     floor_start, _ = local_day_bounds(DEFAULT_HISTORY_FLOOR)
-    existing = await _async_get_stats_map(
-        hass,
-        consumption_id,
-        floor_start.astimezone(UTC),
-        last[1] + timedelta(hours=1),
+    consumption_id = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_CONSUMPTION)
+    cost_id = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_COST)
+    try:
+        kwh_map = await _async_get_stats_map(hass, consumption_id, floor_start.astimezone(UTC))
+        cost_map = await _async_get_stats_map(hass, cost_id, floor_start.astimezone(UTC))
+    except Exception as exc:  # noqa: BLE001 - soft-fail; retried by the next import
+        _LOGGER.warning("Coarse-total record migration read failed for %s: %s", account_key[:8], exc)
+        return False
+
+    today = today_local()
+    completed = set(store.completed_local_dates)
+    kwh_totals, kwh_redownload = _coarse_days_from_stored_shapes(
+        kwh_map, completed=completed, today=today, monthly_min=MONTHLY_LUMP_MIN_KWH
     )
-    if not existing:
-        return 0
-
-    kwh_overlays = _collision_zero_overlays(
-        existing,
-        lump_min=MONTHLY_LUMP_MIN_KWH,
-        daily_lump_min=DAILY_LUMP_MIN_KWH,
+    cost_totals, cost_redownload = _coarse_days_from_stored_shapes(
+        cost_map, completed=completed, today=today, monthly_min=MONTHLY_LUMP_MIN_COST
     )
-    cost_overlays: dict[datetime, float] = {}
-    if include_cost:
-        cost_id = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_COST)
-        cost_last = await _async_get_last_stats(hass, cost_id)
-        if cost_last is not None and cost_last[1] is not None:
-            cost_existing = await _async_get_stats_map(
-                hass,
-                cost_id,
-                floor_start.astimezone(UTC),
-                cost_last[1] + timedelta(hours=1),
-            )
-            cost_overlays = _collision_zero_overlays(
-                cost_existing,
-                lump_min=MONTHLY_LUMP_MIN_COST,
-                daily_lump_min=DAILY_LUMP_MIN_COST,
-            )
+    for day, tier in kwh_totals.items():
+        store.coarse_kwh_dates.setdefault(day, tier)
+    for day, tier in cost_totals.items():
+        store.coarse_cost_dates.setdefault(day, tier)
 
-    if not kwh_overlays and not cost_overlays:
-        return 0
-
-    cleared = len(kwh_overlays) + len(cost_overlays)
-    dirty_candidates = list(kwh_overlays) + list(cost_overlays)
-    dirty_from = min(dirty_candidates)
-
-    if kwh_overlays:
-        running = await _async_anchor_sum(hass, consumption_id, dirty_from)
-        stats: list[dict] = []
-        expected: dict[datetime, float] = {}
-        for start in sorted(existing):
-            if start < dirty_from:
-                continue
-            state = kwh_overlays[start] if start in kwh_overlays else float(existing[start]["state"])
-            running += state
-            stats.append(_stat_row(start, state, running))
-            expected[start] = state
-        if stats:
-            cons_meta = _build_consumption_metadata(account_key, account_id)
-            async_add_external_statistics(hass, cons_meta, stats)
-            await async_ack_external_statistics(
-                hass,
-                statistic_id=consumption_id,
-                metadata=cons_meta,
-                stats=stats,
-                expected_states=expected,
-                start=dirty_from,
-                end=last[1] + timedelta(hours=1),
-            )
-            _async_mirror_entity_statistics(
-                hass,
-                account_key=account_key,
-                unique_suffix=ENTITY_UNIQUE_ENERGY,
-                entity_metadata=_build_entity_consumption_metadata(
-                    "sensor._",
-                    _entity_statistic_name(),
-                ),
-                stats=stats,
-            )
-
-    if cost_overlays:
-        cost_id = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_COST)
-        cost_last = await _async_get_last_stats(hass, cost_id)
-        assert cost_last is not None and cost_last[1] is not None
-        cost_existing = await _async_get_stats_map(
-            hass,
-            cost_id,
-            floor_start.astimezone(UTC),
-            cost_last[1] + timedelta(hours=1),
+    redownload = kwh_redownload | (cost_redownload if include_cost else set())
+    if redownload:
+        store.completed_local_dates = [day for day in store.completed_local_dates if day not in redownload]
+        _LOGGER.warning(
+            "PGE history for %s: %s day(s) hold one midnight value with the other hours at zero "
+            "(hourly history zeroed by an older version, or a daily total with deferred hours); "
+            "marked incomplete so the next history sync downloads them again (%s .. %s)",
+            account_key[:8],
+            len(redownload),
+            min(redownload),
+            max(redownload),
         )
-        cost_running = await _async_anchor_sum(hass, cost_id, dirty_from)
-        cost_stats: list[dict] = []
-        cost_expected: dict[datetime, float] = {}
-        for start in sorted(cost_existing):
-            if start < dirty_from:
-                continue
-            state = cost_overlays[start] if start in cost_overlays else float(cost_existing[start]["state"])
-            cost_running += state
-            cost_stats.append(_stat_row(start, state, cost_running))
-            cost_expected[start] = state
-        if cost_stats:
-            cost_meta = _build_cost_metadata(account_key, account_id)
-            async_add_external_statistics(hass, cost_meta, cost_stats)
-            _async_mirror_entity_statistics(
-                hass,
-                account_key=account_key,
-                unique_suffix=ENTITY_UNIQUE_COST,
-                entity_metadata=_build_entity_cost_metadata(
-                    "sensor._",
-                    _entity_statistic_name(cost=True),
-                ),
-                stats=cost_stats,
-            )
-            await async_ack_external_statistics(
-                hass,
-                statistic_id=cost_id,
-                metadata=cost_meta,
-                stats=cost_stats,
-                expected_states=cost_expected,
-                start=dirty_from,
-                end=cost_last[1] + timedelta(hours=1),
-            )
-
-    _LOGGER.warning(
-        "Cleared %s coarse/fine collision row(s) from %s (rebuilt sums from %s)",
-        cleared,
+    _LOGGER.info(
+        "Coarse-total record built for %s: %s kWh and %s cost day total(s)",
         account_key[:8],
-        dirty_from.isoformat(),
+        len(kwh_totals),
+        len(cost_totals),
     )
-    return cleared
+    store.coarse_provenance_migration_done = True
+    if entry_id:
+        await async_save_import_state(hass, entry_id, store, critical=False)
+    return True
 
 
 def _local_dates_from_starts(starts: list[datetime] | set[datetime]) -> tuple[str, ...]:
     return tuple(sorted({start.astimezone(PGE_TZ).date().isoformat() for start in starts}))
+
+
+@dataclass(frozen=True)
+class _UpsertResult:
+    failed_days: tuple[str, ...] = ()
+    coarse: CoarseReconcile = field(default_factory=CoarseReconcile)
+
+
+def _apply_coarse(record: dict[str, str] | None, coarse: CoarseReconcile) -> None:
+    if record is not None:
+        coarse.apply_to(record)
 
 
 async def _async_upsert_cumulative_overlay(
@@ -1228,16 +1491,22 @@ async def _async_upsert_cumulative_overlay(
     metadata_builder,
     entity_metadata_builder,
     display_name: str,
-    lump_min: float | None,
-    daily_lump_min: float | None,
+    coarse_starts: Mapping[datetime, str] | None,
+    coarse_record: dict[str, str] | None,
     hard_ack: bool,
-) -> tuple[str, ...]:
+    gap_starts: Collection[datetime] = frozenset(),
+) -> _UpsertResult:
     """Merge ``overlay`` into a cumulative external (+ mirrored) series.
 
-    Returns local dates whose ack failed (empty when ``hard_ack`` raises).
+    ``coarse_starts`` (None for series that never carry totals) switches on
+    coarse/fine reconciliation against ``coarse_record``, the Store record map
+    for this series; ``gap_starts`` are the hours PGE returned with a null kWh.
+    The record is brought in line only once the write is confirmed, so it
+    keeps describing what the recorder holds. Returns local dates whose ack
+    failed (empty when ``hard_ack`` raises) and the applied coarse outcome.
     """
     if not overlay:
-        return ()
+        return _UpsertResult()
 
     statistic_id = _get_statistic_id(account_key, statistic_suffix)
     changed_from = min(overlay)
@@ -1252,26 +1521,37 @@ async def _async_upsert_cumulative_overlay(
     read_from = min(changed_from, day_start.astimezone(UTC))
     existing_map = await _async_get_stats_map(hass, statistic_id, read_from, suffix_end + timedelta(hours=1))
 
-    if lump_min is not None and daily_lump_min is not None:
-        adjusted = _reconcile_coarse_fine_rows(
+    coarse = CoarseReconcile()
+    if coarse_starts is not None:
+        coarse = _reconcile_coarse_fine_rows(
             existing_map,
             overlay,
-            lump_min=lump_min,
-            daily_lump_min=daily_lump_min,
+            coarse_starts=coarse_starts,
+            record=coarse_record if coarse_record is not None else {},
+            gap_starts=gap_starts,
         )
-        if adjusted:
+        series = statistic_suffix.lstrip("_")
+        if coarse.adjusted:
+            _LOGGER.info("Reconciled %s coarse/fine %s row(s) sharing a day", coarse.adjusted, series)
+        if coarse.retired or coarse.rejected or coarse.stale or coarse.kept:
             _LOGGER.info(
-                "Reconciled %s coarse/fine %s row(s) sharing a day",
-                adjusted,
-                statistic_suffix.lstrip("_"),
+                "Coarse %s totals: retired=%s rejected=%s stale record=%s kept out of a month with energy=%s",
+                series,
+                ",".join(coarse.retired) or "-",
+                ",".join(coarse.rejected) or "-",
+                ",".join(coarse.stale) or "-",
+                ",".join(coarse.kept) or "-",
             )
-            changed_from = min([changed_from, *overlay.keys()])
         if not overlay:
-            return ()
+            # Nothing to write (an incoming total was rejected): the outcome
+            # still holds, because no recorder row changes.
+            _apply_coarse(coarse_record, coarse)
+            return _UpsertResult(coarse=coarse)
+        changed_from = min([changed_from, *overlay.keys()])
 
     merged_starts = sorted(set(existing_map) | set(overlay))
     if not merged_starts:
-        return ()
+        return _UpsertResult()
 
     anchor = await _async_anchor_sum(hass, statistic_id, changed_from)
     running = anchor
@@ -1285,7 +1565,7 @@ async def _async_upsert_cumulative_overlay(
         stats.append(_stat_row(start, state, running))
 
     if not stats:
-        return ()
+        return _UpsertResult()
 
     meta = metadata_builder(account_key, account_id)
     async_add_external_statistics(hass, meta, stats)
@@ -1309,8 +1589,16 @@ async def _async_upsert_cumulative_overlay(
     except RuntimeError:
         if hard_ack:
             raise
-        return _local_dates_from_starts(list(overlay))
-    return ()
+        # Unknown what landed: keep the record as it was (with its write-ahead
+        # entries). The next import of these days checks them again: an entry
+        # whose total did not land is dropped then, except on a day whose
+        # stored rows have a total's shape (one non-zero midnight row); there
+        # it is dropped once an import carries that midnight value plus
+        # another hour with energy, or a complete hourly day, and until then
+        # incoming partial hours of the day are deferred.
+        return _UpsertResult(failed_days=_local_dates_from_starts(list(overlay)))
+    _apply_coarse(coarse_record, coarse)
+    return _UpsertResult(coarse=coarse)
 
 
 async def async_import_with_baseline(
@@ -1320,6 +1608,7 @@ async def async_import_with_baseline(
     include_cost: bool = True,
     *,
     account_id: str | None = None,
+    coarse_record: ImportStoreData | None = None,
 ) -> ImportBaselineResult:
     """Upsert intervals and rebuild the affected cumulative-sum suffix.
 
@@ -1327,48 +1616,63 @@ async def async_import_with_baseline(
     failures are soft: days are listed in ``cost_failed_days`` for retry, and the
     poll can clear ``dirty_from``. Coarse DAILY/MONTHLY rows never invent return
     or compensation — only HOURLY signed rows populate those series.
+
+    ``coarse_record`` is the import Store whose ``coarse_kwh_dates`` /
+    ``coarse_cost_dates`` tell which stored midnight rows hold a DAILY or
+    MONTHLY total. Each map is updated in place once its series write is
+    confirmed; the caller persists it with its post-import save. Without it no
+    stored row is treated as a total. Callers that import DAILY or MONTHLY
+    rows also call ``stage_coarse_totals`` before their durable pre-import save,
+    and after a successful import put back the entries of the days each
+    outcome lists in ``kept`` (``CoarseRecordStage.restore``).
     """
     if not intervals:
         return ImportBaselineResult(0)
 
     intervals = _dedupe_intervals(intervals)
     soft_failed: set[str] = set()
-    overlay_kwh, overlay_return, overlay_cost, overlay_comp = _directional_overlays(intervals)
+    overlays = _directional_overlays(intervals)
+    coarse_kwh = CoarseReconcile()
+    coarse_cost = CoarseReconcile()
 
     # Temperature is independent of cumulative kWh/cost sums — import even when
     # consumption/cost ack fails (dirty recorder / monthly vs daily collisions).
     try:
-        if overlay_kwh:
-            await _async_upsert_cumulative_overlay(
+        if overlays.consumption:
+            outcome = await _async_upsert_cumulative_overlay(
                 hass,
                 account_key=account_key,
                 account_id=account_id,
                 statistic_suffix=STATISTIC_ID_SUFFIX_CONSUMPTION,
                 entity_unique_suffix=ENTITY_UNIQUE_ENERGY,
-                overlay=overlay_kwh,
+                overlay=overlays.consumption,
                 metadata_builder=_build_consumption_metadata,
                 entity_metadata_builder=_build_entity_consumption_metadata,
                 display_name=_entity_statistic_name(),
-                lump_min=MONTHLY_LUMP_MIN_KWH,
-                daily_lump_min=DAILY_LUMP_MIN_KWH,
+                coarse_starts=overlays.coarse_consumption,
+                coarse_record=coarse_record.coarse_kwh_dates if coarse_record is not None else None,
                 hard_ack=True,
+                gap_starts=overlays.gap_starts,
             )
+            coarse_kwh = outcome.coarse
 
-        if overlay_return:
-            failed = await _async_upsert_cumulative_overlay(
-                hass,
-                account_key=account_key,
-                account_id=account_id,
-                statistic_suffix=STATISTIC_ID_SUFFIX_RETURN,
-                entity_unique_suffix=ENTITY_UNIQUE_RETURN,
-                overlay=overlay_return,
-                metadata_builder=_build_return_metadata,
-                entity_metadata_builder=_build_entity_return_metadata,
-                display_name=_entity_statistic_name(return_energy=True),
-                lump_min=None,
-                daily_lump_min=None,
-                hard_ack=False,
-            )
+        if overlays.returns:
+            failed = (
+                await _async_upsert_cumulative_overlay(
+                    hass,
+                    account_key=account_key,
+                    account_id=account_id,
+                    statistic_suffix=STATISTIC_ID_SUFFIX_RETURN,
+                    entity_unique_suffix=ENTITY_UNIQUE_RETURN,
+                    overlay=overlays.returns,
+                    metadata_builder=_build_return_metadata,
+                    entity_metadata_builder=_build_entity_return_metadata,
+                    display_name=_entity_statistic_name(return_energy=True),
+                    coarse_starts=None,
+                    coarse_record=None,
+                    hard_ack=False,
+                )
+            ).failed_days
             if failed:
                 soft_failed.update(failed)
                 _LOGGER.error(
@@ -1376,43 +1680,48 @@ async def async_import_with_baseline(
                     ", ".join(failed) or "(none)",
                 )
 
-        if include_cost and overlay_cost:
-            failed = await _async_upsert_cumulative_overlay(
+        if include_cost and overlays.costs:
+            outcome = await _async_upsert_cumulative_overlay(
                 hass,
                 account_key=account_key,
                 account_id=account_id,
                 statistic_suffix=STATISTIC_ID_SUFFIX_COST,
                 entity_unique_suffix=ENTITY_UNIQUE_COST,
-                overlay=overlay_cost,
+                overlay=overlays.costs,
                 metadata_builder=_build_cost_metadata,
                 entity_metadata_builder=_build_entity_cost_metadata,
                 display_name=_entity_statistic_name(cost=True),
-                lump_min=MONTHLY_LUMP_MIN_COST,
-                daily_lump_min=DAILY_LUMP_MIN_COST,
+                coarse_starts=overlays.coarse_costs,
+                coarse_record=coarse_record.coarse_cost_dates if coarse_record is not None else None,
                 hard_ack=False,
+                # A null-kWh hour carries no cost either.
+                gap_starts=overlays.gap_starts,
             )
-            if failed:
-                soft_failed.update(failed)
+            coarse_cost = outcome.coarse
+            if outcome.failed_days:
+                soft_failed.update(outcome.failed_days)
                 _LOGGER.error(
                     "Cost statistics ack failed (non-fatal); marking days failed: %s",
-                    ", ".join(failed) or "(none)",
+                    ", ".join(outcome.failed_days) or "(none)",
                 )
 
-        if include_cost and overlay_comp:
-            failed = await _async_upsert_cumulative_overlay(
-                hass,
-                account_key=account_key,
-                account_id=account_id,
-                statistic_suffix=STATISTIC_ID_SUFFIX_COMPENSATION,
-                entity_unique_suffix=ENTITY_UNIQUE_COMPENSATION,
-                overlay=overlay_comp,
-                metadata_builder=_build_compensation_metadata,
-                entity_metadata_builder=_build_entity_compensation_metadata,
-                display_name=_entity_statistic_name(compensation=True),
-                lump_min=None,
-                daily_lump_min=None,
-                hard_ack=False,
-            )
+        if include_cost and overlays.comps:
+            failed = (
+                await _async_upsert_cumulative_overlay(
+                    hass,
+                    account_key=account_key,
+                    account_id=account_id,
+                    statistic_suffix=STATISTIC_ID_SUFFIX_COMPENSATION,
+                    entity_unique_suffix=ENTITY_UNIQUE_COMPENSATION,
+                    overlay=overlays.comps,
+                    metadata_builder=_build_compensation_metadata,
+                    entity_metadata_builder=_build_entity_compensation_metadata,
+                    display_name=_entity_statistic_name(compensation=True),
+                    coarse_starts=None,
+                    coarse_record=None,
+                    hard_ack=False,
+                )
+            ).failed_days
             if failed:
                 soft_failed.update(failed)
                 _LOGGER.error(
@@ -1429,7 +1738,12 @@ async def async_import_with_baseline(
             )
         )
 
-    return ImportBaselineResult(len(intervals), tuple(sorted(soft_failed)))
+    return ImportBaselineResult(
+        len(intervals),
+        tuple(sorted(soft_failed)),
+        coarse_kwh=coarse_kwh,
+        coarse_cost=coarse_cost,
+    )
 
 
 async def _async_import_temperature_overlay(
@@ -1589,8 +1903,8 @@ async def async_migrate_signed_usage_split(
                 metadata_builder=_build_consumption_metadata,
                 entity_metadata_builder=_build_entity_consumption_metadata,
                 display_name=_entity_statistic_name(),
-                lump_min=None,
-                daily_lump_min=None,
+                coarse_starts=None,
+                coarse_record=None,
                 hard_ack=True,
             )
         if return_overlay:
@@ -1604,11 +1918,11 @@ async def async_migrate_signed_usage_split(
                 metadata_builder=_build_return_metadata,
                 entity_metadata_builder=_build_entity_return_metadata,
                 display_name=_entity_statistic_name(return_energy=True),
-                lump_min=None,
-                daily_lump_min=None,
+                coarse_starts=None,
+                coarse_record=None,
                 hard_ack=False,
             )
-            if failed:
+            if failed.failed_days:
                 _LOGGER.error("Signed-usage return migration ack failed for %s", account_key[:8])
                 return False
         if cost_overlay:
@@ -1622,11 +1936,11 @@ async def async_migrate_signed_usage_split(
                 metadata_builder=_build_cost_metadata,
                 entity_metadata_builder=_build_entity_cost_metadata,
                 display_name=_entity_statistic_name(cost=True),
-                lump_min=None,
-                daily_lump_min=None,
+                coarse_starts=None,
+                coarse_record=None,
                 hard_ack=False,
             )
-            if failed:
+            if failed.failed_days:
                 _LOGGER.error("Signed-usage cost migration ack failed for %s", account_key[:8])
                 return False
         if comp_overlay:
@@ -1640,11 +1954,11 @@ async def async_migrate_signed_usage_split(
                 metadata_builder=_build_compensation_metadata,
                 entity_metadata_builder=_build_entity_compensation_metadata,
                 display_name=_entity_statistic_name(compensation=True),
-                lump_min=None,
-                daily_lump_min=None,
+                coarse_starts=None,
+                coarse_record=None,
                 hard_ack=False,
             )
-            if failed:
+            if failed.failed_days:
                 _LOGGER.error("Signed-usage compensation migration ack failed for %s", account_key[:8])
                 return False
     except Exception as exc:
@@ -1670,9 +1984,15 @@ async def async_import_statistics(
     include_cost: bool = True,
     *,
     account_id: str | None = None,
+    coarse_record: ImportStoreData | None = None,
 ) -> ImportBaselineResult:
     return await async_import_with_baseline(
-        hass, account_key, intervals, include_cost=include_cost, account_id=account_id
+        hass,
+        account_key,
+        intervals,
+        include_cost=include_cost,
+        account_id=account_id,
+        coarse_record=coarse_record,
     )
 
 

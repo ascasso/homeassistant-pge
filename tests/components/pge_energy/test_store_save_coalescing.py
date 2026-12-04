@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import gc
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,6 +21,8 @@ import pytest
 
 from custom_components.pge_energy import backfill
 from custom_components.pge_energy import store as store_mod
+from custom_components.pge_energy.models import UsageInterval, UsageResolution
+from custom_components.pge_energy.statistics import ImportBaselineResult
 from custom_components.pge_energy.store import (
     ImportStoreData,
     async_clear_import_state,
@@ -28,6 +31,22 @@ from custom_components.pge_energy.store import (
     async_save_import_state,
     discard_store_cache,
 )
+
+
+def _hourly_interval(start: datetime) -> UsageInterval:
+    """A real interval: the batch reads resolution and kWh to stage coarse totals."""
+    return UsageInterval(
+        account_key="acct",
+        resolution=UsageResolution.HOURLY,
+        start=start,
+        end=start + timedelta(hours=1),
+        kwh=Decimal("1.0"),
+        amount=Decimal("0.1"),
+        temperature=None,
+        usage_status=None,
+        interval_size=None,
+        source_timestamp=None,
+    )
 
 
 class _FakeHass:
@@ -132,24 +151,21 @@ async def test_dirty_checkpoint_persisted_before_recorder_import(monkeypatch):
     """Backfill batch order: checkpoint save → recorder import → completion save."""
     order: list[str] = []
     coord = SimpleNamespace(
-        import_store=ImportStoreData(account_key="k"),
+        import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
         account_id="aid",
         entry=SimpleNamespace(options={}, data={}),
         async_refresh_lifetime_totals=AsyncMock(),
     )
-    interval = SimpleNamespace(
-        start=datetime(2024, 1, 1, tzinfo=UTC),
-        end=datetime(2024, 1, 2, tzinfo=UTC),
-    )
+    interval = _hourly_interval(datetime(2024, 1, 1, tzinfo=UTC))
 
     async def _record_save(hass, entry_id, data, **kwargs):  # noqa: ARG001
         order.append("save")
 
     async def _record_import(*args, **kwargs):  # noqa: ARG002, ARG001
         order.append("import")
-        return SimpleNamespace(cost_failed_days=[])
+        return ImportBaselineResult(1)
 
     monkeypatch.setattr(backfill, "async_save_import_state", _record_save)
     monkeypatch.setattr(backfill, "async_import_with_baseline", _record_import)
@@ -162,17 +178,14 @@ async def test_dirty_checkpoint_persisted_before_recorder_import(monkeypatch):
 async def test_batch_deferred_when_preimport_checkpoint_times_out(monkeypatch):
     """A timed-out pre-import checkpoint defers the batch — recorder untouched."""
     coord = SimpleNamespace(
-        import_store=ImportStoreData(account_key="k"),
+        import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
         account_id="aid",
         entry=SimpleNamespace(options={}, data={}),
         async_refresh_lifetime_totals=AsyncMock(),
     )
-    interval = SimpleNamespace(
-        start=datetime(2024, 1, 1, tzinfo=UTC),
-        end=datetime(2024, 1, 2, tzinfo=UTC),
-    )
+    interval = _hourly_interval(datetime(2024, 1, 1, tzinfo=UTC))
 
     async def _timeout_save(*args, **kwargs):  # noqa: ARG001
         raise TimeoutError
@@ -191,7 +204,7 @@ async def test_batch_deferred_when_preimport_checkpoint_times_out(monkeypatch):
 
 async def test_deferred_batch_progress_save_does_not_persist_phantom_dirty(monkeypatch):
     """Hourly caller progress save after DEFERRED must not write dirty_from."""
-    store = ImportStoreData(account_key="k")
+    store = ImportStoreData(account_key="k", coarse_provenance_migration_done=True)
     coord = SimpleNamespace(
         import_store=store,
         import_lock=asyncio.Lock(),
@@ -200,10 +213,7 @@ async def test_deferred_batch_progress_save_does_not_persist_phantom_dirty(monke
         entry=SimpleNamespace(options={}, data={}),
         async_refresh_lifetime_totals=AsyncMock(),
     )
-    interval = SimpleNamespace(
-        start=datetime(2024, 1, 1, tzinfo=UTC),
-        end=datetime(2024, 1, 2, tzinfo=UTC),
-    )
+    interval = _hourly_interval(datetime(2024, 1, 1, tzinfo=UTC))
     saved_payloads: list[ImportStoreData] = []
 
     async def _timeout_then_record(hass, entry_id, data, *, critical=True):  # noqa: ARG001
@@ -352,17 +362,14 @@ async def test_postimport_checkpoint_is_enqueued_not_inline(monkeypatch):
     """Post-import saves ride the debounced writer instead of blocking the tier."""
     calls: list[str] = []
     coord = SimpleNamespace(
-        import_store=ImportStoreData(account_key="k"),
+        import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
         account_id="aid",
         entry=SimpleNamespace(options={}, data={}),
         async_refresh_lifetime_totals=AsyncMock(),
     )
-    interval = SimpleNamespace(
-        start=datetime(2024, 1, 1, tzinfo=UTC),
-        end=datetime(2024, 1, 2, tzinfo=UTC),
-    )
+    interval = _hourly_interval(datetime(2024, 1, 1, tzinfo=UTC))
     criticals: list[bool] = []
 
     async def _record_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
@@ -372,7 +379,7 @@ async def test_postimport_checkpoint_is_enqueued_not_inline(monkeypatch):
         calls.append("durable")
 
     async def _record_import(*args, **kwargs):  # noqa: ARG002, ARG001
-        return SimpleNamespace(cost_failed_days=[])
+        return ImportBaselineResult(1)
 
     monkeypatch.setattr(backfill, "async_save_import_state", _record_save)
     monkeypatch.setattr(backfill, "async_import_with_baseline", _record_import)

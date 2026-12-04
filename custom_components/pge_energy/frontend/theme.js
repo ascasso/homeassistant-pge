@@ -148,17 +148,6 @@ export function todColors(el = null) {
   };
 }
 
-export function billFamilyColors(el = null) {
-  const root = el || document.documentElement;
-  return {
-    basic: cssVar("--pge-bill-basic", "#607d8b", root),
-    energyUse: cssVar("--pge-bill-energy", "#2a78d6", root),
-    delivery: cssVar("--pge-bill-delivery", "#7b61ff", root),
-    taxes: cssVar("--pge-bill-taxes", "#ffc107", root),
-    other: cssVar("--pge-bill-other", "#795548", root),
-  };
-}
-
 /** Series palette with no repeated color; extra HA tokens pad it to at least 8. */
 export function galleryPalette(el = null) {
   const root = el || (typeof document !== "undefined" ? document.documentElement : null);

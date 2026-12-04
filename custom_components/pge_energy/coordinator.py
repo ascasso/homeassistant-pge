@@ -15,6 +15,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .api import PGEApiClient
 from .api_host import resolver_from_client
 from .auth import PGEAuthManager
+from .bill_pdf_sync import bill_pdf_summary_at_load
 from .billing_models import (
     AccountSnapshot,
     BillingFreshness,
@@ -47,12 +48,15 @@ from .const import (
 from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
 from .exceptions import (
     PGEAuthenticationError,
+    PGECaptchaUnsupportedError,
     PGEConnectionError,
     PGEDiscoveryIncompleteError,
     PGEGraphQLError,
     PGEMfaUnsupportedError,
+    PGEPasswordRejectedError,
     PGERateLimitError,
     PGESchemaError,
+    PGETokenRejectedError,
 )
 from .models import (
     DataFreshness,
@@ -68,8 +72,8 @@ from .options import get_entry_option, resolve_polling_timedelta
 from .ptr_events import PtrEventCoordinator
 from .statistics import (
     async_import_with_baseline,
+    async_migrate_coarse_provenance,
     async_refresh_lifetime_totals,
-    async_repair_coarse_fine_collisions,
     async_repair_suffix_sums,
 )
 from .store import (
@@ -127,9 +131,23 @@ class _RecoveryPendingError(Exception):
     """Internal control flow: a retained dirty_from blocks a new import."""
 
 
+class _CoarseRecordPendingError(Exception):
+    """Internal control flow: the record of parked totals is not built yet."""
+
+
+_COARSE_RECORD_PENDING_MESSAGE = (
+    "Statistics import deferred: coarse-total record not built yet (recorder read failed); will retry"
+)
+
+
 # Per-entry monotonic deadline for the next admitted network refresh.
 # Survives coordinator replacement because it is not stored on the instance.
 _REFRESH_NEXT_MONOTONIC: dict[str, float] = {}
+# Per-entry token of the coordinator that claimed the current window. A
+# suppressed refresh is a reload loop only when an earlier coordinator holds
+# the claim. The dict keeps the token alive, so an identity check cannot match
+# a different coordinator the way a reused ``id()`` could.
+_REFRESH_CLAIMER: dict[str, object] = {}
 
 
 def _monotonic() -> float:
@@ -144,20 +162,34 @@ def refresh_admission_remaining(entry_id: str) -> float:
     return max(0.0, deadline - _monotonic())
 
 
-def claim_refresh_admission(entry_id: str) -> bool:
-    """Admit one refresh and start the cooldown. False when the window is still open."""
+def claim_refresh_admission(entry_id: str, claimer: object | None = None) -> bool:
+    """Admit one refresh and start the cooldown. False when the window is still open.
+
+    ``claimer`` is the claiming coordinator's token; ``None`` records no owner.
+    """
     if refresh_admission_remaining(entry_id) > 0:
         return False
     _REFRESH_NEXT_MONOTONIC[entry_id] = _monotonic() + RELOAD_REFRESH_COOLDOWN_SECONDS
+    if claimer is None:
+        _REFRESH_CLAIMER.pop(entry_id, None)
+    else:
+        _REFRESH_CLAIMER[entry_id] = claimer
     return True
+
+
+def refresh_admission_claimed_by(entry_id: str, claimer: object) -> bool:
+    """True when ``claimer`` holds this entry's current refresh window."""
+    return _REFRESH_CLAIMER.get(entry_id) is claimer
 
 
 def clear_refresh_admission(entry_id: str | None = None) -> None:
     """Drop admission state for one entry, or every entry on HA shutdown."""
     if entry_id is None:
         _REFRESH_NEXT_MONOTONIC.clear()
+        _REFRESH_CLAIMER.clear()
         return
     _REFRESH_NEXT_MONOTONIC.pop(entry_id, None)
+    _REFRESH_CLAIMER.pop(entry_id, None)
 
 
 def _parse_store_dt(raw: str | None) -> datetime | None:
@@ -241,10 +273,14 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._post_setup_task: asyncio.Task | None = None
         # One post-setup claim covers the first refresh without consuming the window twice.
         self._setup_refresh_claimed = False
+        # Identifies this coordinator's claims on the reload breaker.
+        self._admission_token = object()
         self._refresh_suppressed = False
         self._initial_refresh_suppressed = False
         # Debounce reauth flows so a flapping Cognito blip does not spam the UI.
         self._reauth_requested = False
+        # The password-reject warning is logged once per coordinator.
+        self._password_reject_reported = False
 
         super().__init__(
             hass,
@@ -258,6 +294,13 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.tod = TodPricingCoordinator(hass, entry, self)
         # Peak Time Rebate event coordinator (manual schedule + detection).
         self.ptr = PtrEventCoordinator(hass, entry, self)
+        # Keep a Cognito cooldown in the Store so a restart inside it does not
+        # try another password login.
+        auth_manager.on_cognito_rate_limited = self.note_cognito_rate_limited
+        # Write a password reject to the entry as soon as it is known. The
+        # renewal that found it can still fail for another reason, and no
+        # other write would follow before a restart.
+        auth_manager.on_password_rejected = self.persist_auth_to_entry
 
     @property
     def has_retained_state(self) -> bool:
@@ -388,10 +431,16 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
         if import_state_backoff_remaining(self.entry.entry_id) > 0:
             return False
-        return claim_refresh_admission(self.entry.entry_id)
+        return claim_refresh_admission(self.entry.entry_id, self._admission_token)
 
     def note_refresh_suppressed(self) -> float:
         """Log a suppressed refresh and return how many seconds to wait.
+
+        The reload-loop ERROR is logged only when an earlier coordinator for
+        this entry claimed the window, which means the entry was set up again.
+        A later poll of this same coordinator inside its own window (for
+        example the refresh asked for when a short backfill ends) is only
+        deferred, and logs at DEBUG.
 
         This does not change ``update_interval``. Post-setup schedules one
         resume from the returned delay. A suppressed poll sets
@@ -400,7 +449,13 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         delay, reload_blocked = self.network_refresh_delay()
         entry_id = str(self.entry.entry_id)
-        if reload_blocked:
+        if reload_blocked and refresh_admission_claimed_by(self.entry.entry_id, self._admission_token):
+            _LOGGER.debug(
+                "PGE refresh for %s deferred by the reload breaker; next refresh in %.0fs",
+                entry_id[:8],
+                delay,
+            )
+        elif reload_blocked:
             _LOGGER.error(
                 "PGE reload loop detected for %s; next refresh in %.0fs",
                 entry_id[:8],
@@ -567,6 +622,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.net_metering_snapshot = NetMeteringSnapshot.from_dict(self._import_store.net_metering_snapshot)
         self.rate_compare_snapshot = RateCompareSnapshot.from_dict(self._import_store.rate_compare_snapshot)
         self._hydrate_sensor_snapshots_from_store()
+        # The panel's PDF button and the bill sensors' ``pdf_url`` read this;
+        # without it they stay empty until the first billing sync after a start.
+        self.bill_pdf_summary = bill_pdf_summary_at_load(self.entry, self._import_store)
         if self._import_store.sync_status:
             self._sync_progress = snapshot_from_store_fields(self._import_store)
         # Never restore a live-looking status with no task behind it. Resume re-enters
@@ -885,21 +943,42 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.error("dirty_from repair failed: %s", exc)
             return
 
-    async def async_repair_coarse_fine_if_needed(self) -> None:
-        """Clear stored coarse DAILY/MONTHLY rows that collide with finer rows."""
-        try:
-            async with self.import_lock:
-                cleared = await async_repair_coarse_fine_collisions(
-                    self.hass,
-                    self.account_key,
-                    account_id=self.account_id,
-                    include_cost=self.include_cost,
-                )
-        except Exception as exc:
-            _LOGGER.error("Coarse/fine collision repair failed: %s", exc)
+    async def async_migrate_coarse_provenance_if_needed(self) -> None:
+        """Build the Store record of parked DAILY/MONTHLY totals once.
+
+        Reads the recorder only. Days that look damaged by the old size rule are
+        marked incomplete so the next history sync downloads them again.
+        """
+        if self._import_store.coarse_provenance_migration_done:
             return
-        if cleared:
-            await self.async_refresh_lifetime_totals()
+        async with self.import_lock:
+            await self.async_coarse_record_ready_locked()
+
+    async def async_coarse_record_ready_locked(self) -> bool:
+        """True when the record of parked totals is built; caller holds import_lock.
+
+        An import that reconciles coarse totals must not run before the
+        migration has succeeded: with an empty record, partial hours of a
+        day that holds a DAILY total would be written on top of it, and the
+        mixed day could no longer be recognized. So each import calls this
+        right before it writes and defers when it returns False; a failed
+        migration (recorder read) is retried here. Never raises.
+        """
+        # Read the live store: a checkpoint reset may have replaced the
+        # object while the caller waited for the lock.
+        if self._import_store.coarse_provenance_migration_done:
+            return True
+        try:
+            return await async_migrate_coarse_provenance(
+                self.hass,
+                self.account_key,
+                self._import_store,
+                include_cost=self.include_cost,
+                entry_id=self.entry.entry_id,
+            )
+        except Exception as exc:
+            _LOGGER.error("Coarse-total record migration failed: %s", exc)
+            return False
 
     async def async_reset_checkpoint(self) -> None:
         async with self.job_lock:
@@ -917,8 +996,18 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # nothing acquires job_lock while holding import_lock) guarantees
                 # this reset cannot erase a durable dirty_from mid-import.
                 async with self.import_lock:
+                    previous = self._import_store
                     await async_clear_import_state(self.hass, self.entry.entry_id)
-                    self._import_store = ImportStoreData(account_key=self.account_key)
+                    # The reset forgets import progress, not the recorder rows:
+                    # the record of which midnight rows hold a DAILY/MONTHLY
+                    # total still describes the kept statistics. Losing it would
+                    # let partial hours add on top of those totals.
+                    self._import_store = ImportStoreData(
+                        account_key=self.account_key,
+                        coarse_kwh_dates=dict(previous.coarse_kwh_dates),
+                        coarse_cost_dates=dict(previous.coarse_cost_dates),
+                        coarse_provenance_migration_done=previous.coarse_provenance_migration_done,
+                    )
                     # Bind the replacement object: straggler saves holding the
                     # pre-reset object (e.g. billing captured it mid-flight) are
                     # dropped/substituted instead of resurrecting wiped state.
@@ -945,6 +1034,44 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # options change, so this write does not schedule another setup.
         self.hass.config_entries.async_update_entry(self.entry, data=merged)
 
+    def note_cognito_rate_limited(self, until: datetime) -> None:
+        """Record a Cognito cooldown in the Store; the save runs in the background.
+
+        Called from inside the login path, so it never raises and never waits.
+        """
+        if self._retired:
+            return
+        self._import_store.cognito_rate_limit_until = until.isoformat()
+        save = self._async_save_cognito_rate_limit()
+        try:
+            self.hass.async_create_background_task(
+                save,
+                name=f"{DOMAIN}_cognito_cooldown_save_{self.entry.entry_id[:8]}",
+                eager_start=False,
+            )
+        except Exception as exc:  # noqa: BLE001 - e.g. Home Assistant shutting down
+            save.close()
+            _LOGGER.debug("PGE Cognito cooldown save not scheduled: %s", exc)
+
+    async def _async_save_cognito_rate_limit(self) -> None:
+        if self._retired:
+            return
+        try:
+            await async_save_import_state(self.hass, self.entry.entry_id, self._import_store, critical=False)
+        except Exception as exc:  # noqa: BLE001 - losing it costs at most one login after a restart
+            _LOGGER.debug("PGE Cognito cooldown save failed: %s", exc)
+
+    def restore_cognito_rate_limit(self) -> None:
+        """Re-apply a Cognito cooldown saved before a restart, when it is still running."""
+        until = _parse_store_dt(self._import_store.cognito_rate_limit_until)
+        if until is None or until.tzinfo is None:
+            self._import_store.cognito_rate_limit_until = None
+            return
+        if self.auth_manager.restore_cognito_rate_limit_until(until):
+            _LOGGER.info("PGE Cognito cooldown restored until %s", until.isoformat())
+            return
+        self._import_store.cognito_rate_limit_until = None
+
     async def async_get_usage_with_auth_retry(
         self,
         start: datetime,
@@ -957,14 +1084,16 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Keeps the surrounding sync/backfill job running across mid-request
         token expiry by renewing under the auth lock and retrying once.
         """
-        await self.auth_manager.ensure_valid_token()
+        sent_token = await self.auth_manager.ensure_valid_token()
         self.persist_auth_to_entry()
         try:
             return await self.client.get_usage(resolution, start, end, self.account_key)
+        except (PGECaptchaUnsupportedError, PGEMfaUnsupportedError):
+            raise
         except PGEAuthenticationError:
             if self.auth_manager.auth_mode != "credential":
                 raise
-            await self.auth_manager.force_renew()
+            await self.auth_manager.force_renew(rejected_token=sent_token)
             self.persist_auth_to_entry()
             return await self.client.get_usage(resolution, start, end, self.account_key)
 
@@ -974,14 +1103,16 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         end: datetime,
     ):
         """Monthly paged fetch with the same renew+retry semantics as hourly."""
-        await self.auth_manager.ensure_valid_token()
+        sent_token = await self.auth_manager.ensure_valid_token()
         self.persist_auth_to_entry()
         try:
             return await self.client.get_monthly_usage_paged(start, end, self.account_key)
+        except (PGECaptchaUnsupportedError, PGEMfaUnsupportedError):
+            raise
         except PGEAuthenticationError:
             if self.auth_manager.auth_mode != "credential":
                 raise
-            await self.auth_manager.force_renew()
+            await self.auth_manager.force_renew(rejected_token=sent_token)
             self.persist_auth_to_entry()
             return await self.client.get_monthly_usage_paged(start, end, self.account_key)
 
@@ -1040,6 +1171,10 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         When retained usage/billing/history exists, return the previous payload
         so entities stay available. Only raise when there is nothing to show yet
         (first setup) or MFA permanently blocks the account.
+
+        CAPTCHA passes auth_failed=False. A device challenge stops this attempt
+        but is not evidence the stored password is wrong, so it must not open
+        a credential reauth flow or clear one that is already pending.
         """
         self._last_api_error = message
         if tracking:
@@ -1066,6 +1201,80 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if auth_failed:
             raise ConfigEntryAuthFailed(message) from hard_exc
         raise UpdateFailed(message) from hard_exc
+
+    @staticmethod
+    def _auth_failure_message(exc: BaseException) -> str:
+        """Safe cause plus class. Integration-authored messages only; no traceback."""
+        reason = str(exc).strip() or type(exc).__name__
+        return f"Authentication failed: {reason} [{type(exc).__name__}]"
+
+    @staticmethod
+    def _captcha_failure_message(exc: BaseException) -> str:
+        reason = str(exc).strip() or type(exc).__name__
+        return (
+            "Automated login cannot complete this CAPTCHA/device challenge; "
+            "re-entering the same password will not resolve it. "
+            f"{reason} [{type(exc).__name__}]"
+        )
+
+    def _note_password_rejected(self) -> None:
+        """Tell the user once that PGE refused the stored password.
+
+        Polls keep working on the refresh credential, so nothing else would
+        surface the problem until that credential expires too. The reauth
+        latch stays set while the reject is remembered, so this opens one
+        prompt, not one per poll.
+        """
+        if not self._password_reject_reported:
+            self._password_reject_reported = True
+            _LOGGER.warning(
+                "PGE rejected the stored password for entry %s. Polls continue on the "
+                "refresh credential and the password is not sent again. Enter the "
+                "current password in the reauthentication prompt or in Configure > "
+                "Update credentials",
+                str(self.entry.entry_id)[:8],
+            )
+        self._request_reauth()
+
+    async def _async_soft_fail_password_rejected(
+        self,
+        exc: PGEPasswordRejectedError,
+        *,
+        tracking: bool,
+    ) -> dict[str, Any]:
+        """Soft-fail a poll whose renewal had no usable credential left.
+
+        The auth manager already stopped sending the password and wrote that
+        to the entry when it learned of the reject. The write is repeated
+        here because it costs nothing when the entry already says so, and a
+        restart must never send the rejected password once more.
+        """
+        self.persist_auth_to_entry()
+        return await self._async_soft_fail_poll(
+            self._auth_failure_message(exc),
+            tracking=tracking,
+            auth_failed=True,
+            hard_exc=exc,
+        )
+
+    async def _async_soft_fail_token_rejected(
+        self,
+        exc: PGETokenRejectedError,
+        *,
+        tracking: bool,
+    ) -> dict[str, Any]:
+        """Soft-fail a poll that the login budget stopped.
+
+        PGE rejected a token it had just issued, or logins are paused after
+        several such rejections. The login itself worked, so the stored
+        password is not the problem and the user is not asked for it.
+        """
+        return await self._async_soft_fail_poll(
+            self._auth_failure_message(exc),
+            tracking=tracking,
+            auth_failed=False,
+            hard_exc=exc,
+        )
 
     def _apply_post_poll_update_interval(self) -> None:
         """Prefer configured schedule, catch-up, or Cognito cooldown — whichever is later."""
@@ -1149,13 +1358,27 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             force_login = self.auth_manager.auth_mode == "credential" and not backfill_running
             await self.auth_manager.ensure_valid_token(force=force_login)
             self.persist_auth_to_entry()
-            self._reauth_requested = False
+            if self.auth_manager.password_rejected:
+                # This token came from the refresh credential. Keep the reauth
+                # latch set, or every poll would open a new prompt.
+                self._note_password_rejected()
+            else:
+                self._reauth_requested = False
         except PGEMfaUnsupportedError as exc:
             # MFA is unsupported permanently — surface reauth/setup failure.
             if tracking:
                 self.fail_sync_job(str(exc))
                 await self.async_persist_sync_progress()
             raise ConfigEntryAuthFailed(str(exc)) from exc
+        except PGECaptchaUnsupportedError as exc:
+            # Challenge blocks authenticated progress. It does not prove the
+            # password is wrong, so keep history and do not prompt for it.
+            return await self._async_soft_fail_poll(
+                self._captcha_failure_message(exc),
+                tracking=tracking,
+                auth_failed=False,
+                hard_exc=exc,
+            )
         except PGEDiscoveryIncompleteError as exc:
             return await self._async_soft_fail_poll(
                 str(exc),
@@ -1171,9 +1394,13 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 auth_failed=False,
                 hard_exc=exc,
             )
+        except PGEPasswordRejectedError as exc:
+            return await self._async_soft_fail_password_rejected(exc, tracking=tracking)
+        except PGETokenRejectedError as exc:
+            return await self._async_soft_fail_token_rejected(exc, tracking=tracking)
         except PGEAuthenticationError as exc:
             return await self._async_soft_fail_poll(
-                "Authentication failed",
+                self._auth_failure_message(exc),
                 tracking=tracking,
                 auth_failed=True,
                 hard_exc=exc,
@@ -1215,9 +1442,28 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             iso = day.isoformat()
             try:
                 response = await self.async_get_usage_with_auth_retry(day_start, request_end)
+            except PGEMfaUnsupportedError as exc:
+                # A 401 renewal inside this loop never reaches the poll-start
+                # handler. MFA is permanent, so fail the same way it does there
+                # instead of soft-failing as an ordinary credential error.
+                if tracking:
+                    self.fail_sync_job(str(exc))
+                    await self.async_persist_sync_progress()
+                raise ConfigEntryAuthFailed(str(exc)) from exc
+            except PGECaptchaUnsupportedError as exc:
+                return await self._async_soft_fail_poll(
+                    self._captcha_failure_message(exc),
+                    tracking=tracking,
+                    auth_failed=False,
+                    hard_exc=exc,
+                )
+            except PGEPasswordRejectedError as exc:
+                return await self._async_soft_fail_password_rejected(exc, tracking=tracking)
+            except PGETokenRejectedError as exc:
+                return await self._async_soft_fail_token_rejected(exc, tracking=tracking)
             except PGEAuthenticationError as exc:
                 return await self._async_soft_fail_poll(
-                    "Authentication failed",
+                    self._auth_failure_message(exc),
                     tracking=tracking,
                     auth_failed=True,
                     hard_exc=exc,
@@ -1322,6 +1568,12 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     # the post-transaction handler repair instead.
                     if self._import_store.dirty_from is not None:
                         raise _RecoveryPendingError
+                    # Gate: without the record of parked DAILY/MONTHLY totals
+                    # (its migration read failed), partial hours would be added
+                    # on top of a stored total. Retry the migration; defer the
+                    # import while it still fails.
+                    if not await self.async_coarse_record_ready_locked():
+                        raise _CoarseRecordPendingError
                     # Crash-recovery transaction under import_lock: land the
                     # marker durably, import, then clear it — backfill batches and
                     # failed-range retries share this lock and dirty_from, so
@@ -1343,12 +1595,16 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         self._last_api_error = err
                         return await self._async_soft_fail_poll(err, tracking=tracking)
                     try:
+                        # Correction polls import HOURLY rows only, so there is
+                        # no coarse total to write ahead; the import still reads
+                        # and settles the Store record of parked totals.
                         import_result = await async_import_with_baseline(
                             self.hass,
                             self.account_key,
                             all_intervals,
                             include_cost=self.include_cost,
                             account_id=self.account_id,
+                            coarse_record=self._import_store,
                         )
                     except Exception as exc:
                         # Marker stays retained (memory + disk): a partial recorder
@@ -1412,6 +1668,11 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 err = "correction import skipped: retained recovery marker awaiting repair"
                 self._last_api_error = err
                 return await self._async_soft_fail_poll(err, tracking=tracking)
+            except _CoarseRecordPendingError:
+                # Nothing was written and no day is marked complete; the tip
+                # merged above keeps the sensors current. The next poll retries.
+                self._last_api_error = _COARSE_RECORD_PENDING_MESSAGE
+                return await self._async_soft_fail_poll(_COARSE_RECORD_PENDING_MESSAGE, tracking=tracking)
             try:
                 await self.async_refresh_lifetime_totals()
             except Exception as exc:

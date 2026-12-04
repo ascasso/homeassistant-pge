@@ -12,14 +12,14 @@ import {
   projectDirectionalUsage,
   symmetricExtent,
   todPeriodForPacific,
-} from "./data.js?v=0.12.22";
+} from "./data.js?v=0.13.0";
 import {
   chromeColors,
   galleryPalette,
   seriesColors,
   tooltipTheme,
   withAlpha,
-} from "./theme.js?v=0.12.22";
+} from "./theme.js?v=0.13.0";
 
 export { seriesColors };
 
@@ -1571,34 +1571,6 @@ export async function createSankey(host, { nodes, links } = {}) {
       ],
     },
     { height: 280 },
-  );
-}
-
-export async function createTreemap(host, { data } = {}) {
-  const rows = data || [];
-  if (rows.some((row) => Number.isFinite(Number(row?.value)) && Number(row.value) < 0)) {
-    return showChartEmpty(host, "A bill family is negative, so this chart is hidden.");
-  }
-  const ready = rows.filter((row) => Number.isFinite(Number(row?.value)) && Number(row.value) !== 0);
-  if (ready.length < 2) return showChartEmpty(host, "Not enough bill detail.");
-  const { theme, tip } = galleryBase(host);
-  return mount(
-    host,
-    {
-      ...chartMotion(),
-      backgroundColor: theme.bg,
-      tooltip: { ...tip, trigger: "item" },
-      series: [
-        {
-          type: "treemap",
-          data: ready,
-          breadcrumb: { show: false },
-          label: { color: theme.text },
-          itemStyle: { borderColor: theme.bg },
-        },
-      ],
-    },
-    { height: 260 },
   );
 }
 

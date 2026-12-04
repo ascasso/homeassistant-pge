@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import date, datetime
+from typing import Any
 
 import voluptuous as vol
 from homeassistant.components import persistent_notification
@@ -16,12 +17,14 @@ from homeassistant.helpers import aiohttp_client
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.service import async_register_admin_service
 
 from .api import PGEApiClient
 from .api_host import apply_configured_host, forget_resolver
 from .auth import PGEAuthManager
 from .backfill import async_backfill_range, async_fetch_hourly_day
 from .bill_pdf import async_migrate_legacy_bill_pdfs
+from .bill_pdf_cleanup import async_remove_bill_pdf_parse_artifacts
 from .bill_pdf_view import async_setup_bill_pdf_view
 from .billing_statistics import (
     async_cleanup_orphaned_billing_entity_mirrors,
@@ -47,6 +50,7 @@ from .const import (
     CONF_ENCRYPTED_SA_ID,
     CONF_INCLUDE_COST,
     CONF_PASSWORD,
+    CONF_PASSWORD_REJECTED,
     CONF_REFRESH_CREDENTIAL,
     CONF_TOKEN_EXPIRES_AT,
     DEFAULT_AUTO_BACKFILL,
@@ -60,6 +64,7 @@ from .const import (
 from .coordinator import PGECoordinator, clear_refresh_admission
 from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
 from .device_lookup import async_device_for_entry
+from .exceptions import PGEAuthenticationError, PGERateLimitError
 from .options import (
     get_entry_option,
     history_incomplete,
@@ -82,7 +87,7 @@ from .store import (
     discard_store_cache,
 )
 from .tariff_updater import TariffUpdaterCoordinator
-from .time_util import iter_local_days, today_local
+from .time_util import iter_local_days, parse_pacific_bound, today_local
 from .websocket import async_setup_websocket
 
 _LOGGER = logging.getLogger(__name__)
@@ -161,13 +166,41 @@ def _attach_update_listener(entry: PGEConfigEntry) -> None:
     entry.async_on_unload(_retire_generation)
 
 
-BACKFILL_SCHEMA = vol.Schema(
-    {
-        vol.Required("entry_id"): cv.string,
-        vol.Required("start_date"): str,
-        vol.Required("end_date"): str,
-    }
+def _backfill_bound(value: Any, *, end_of_day: bool) -> datetime:
+    """Validate one backfill date or datetime; no time zone means Pacific."""
+    try:
+        return parse_pacific_bound(cv.string(value), end_of_day=end_of_day)
+    except ValueError as exc:
+        raise vol.Invalid(f"Expected an ISO date or datetime (for example 2026-11-25), got {value!r}") from exc
+
+
+def _backfill_start(value: Any) -> datetime:
+    return _backfill_bound(value, end_of_day=False)
+
+
+def _backfill_end(value: Any) -> datetime:
+    # A date-only end names a whole Pacific day, so the last day is included.
+    return _backfill_bound(value, end_of_day=True)
+
+
+def _backfill_window(data: dict[str, Any]) -> dict[str, Any]:
+    if data["start_date"] >= data["end_date"]:
+        raise vol.Invalid("start_date must be before end_date")
+    return data
+
+
+BACKFILL_SCHEMA = vol.All(
+    vol.Schema(
+        {
+            vol.Required("entry_id"): cv.string,
+            vol.Required("start_date"): _backfill_start,
+            vol.Required("end_date"): _backfill_end,
+        }
+    ),
+    _backfill_window,
 )
+
+REFRESH_SCHEMA = vol.Schema({vol.Optional("entry_id"): cv.string})
 
 ENTRY_SCHEMA = vol.Schema(
     {
@@ -179,15 +212,7 @@ DOWNLOAD_BILL_PDF_SCHEMA = vol.Schema(
     {
         vol.Required("entry_id"): cv.string,
         vol.Required("bill_date"): cv.string,
-        vol.Optional("form"): vol.In({"detailed", "simplified"}),
         vol.Optional("force", default=False): cv.boolean,
-    }
-)
-
-REPARSE_BILL_PDFS_SCHEMA = vol.Schema(
-    {
-        vol.Required("entry_id"): cv.string,
-        vol.Optional("bill_date"): cv.string,
     }
 )
 
@@ -231,6 +256,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
         encrypted_premise_id=entry.data.get(CONF_ENCRYPTED_PREMISE_ID),
         encrypted_sa_id=entry.data.get(CONF_ENCRYPTED_SA_ID),
         hass=hass,
+        password_rejected=entry.data.get(CONF_PASSWORD_REJECTED) is True,
     )
 
     # Persist immutable account_key on first run / migration.
@@ -268,6 +294,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
         # A parked import-state write is still draining on slow storage: retry
         # setup rather than hydrating stale checkpoint data mid-write.
         raise ConfigEntryNotReady("PGE import state write still draining on slow storage") from exc
+    # A restart inside a Cognito cooldown must not try another password login.
+    coordinator.restore_cognito_rate_limit()
 
     # Bill PDFs used to sit under www/ (served at /local/ without login). Move
     # this account's files to the private folder before anything can read
@@ -329,20 +357,84 @@ async def _async_maybe_start_auto_backfill(
         return
     if not coordinator.try_reserve_backfill():
         return
-    start, end = history_window_datetimes(start_day, end_day)
-    _LOGGER.info(
-        "Auto backfill starting for %s (%s .. %s)",
-        coordinator.account_key[:8],
-        start_day.isoformat(),
-        end_day.isoformat(),
-    )
-    _start_backfill_task(
-        hass,
-        entry.entry_id,
-        coordinator,
-        coroutine=_async_backfill_with_watchdog(hass, entry.entry_id, coordinator, start, end),
-        name_suffix="auto",
-    )
+    with _release_reservation_on_failure(coordinator):
+        start, end = history_window_datetimes(start_day, end_day)
+        _LOGGER.info(
+            "Auto backfill starting for %s (%s .. %s)",
+            coordinator.account_key[:8],
+            start_day.isoformat(),
+            end_day.isoformat(),
+        )
+        _start_backfill_task(
+            hass,
+            entry.entry_id,
+            coordinator,
+            coroutine=_async_backfill_with_watchdog(hass, entry.entry_id, coordinator, start, end),
+            name_suffix="auto",
+        )
+
+
+@contextlib.contextmanager
+def _release_reservation_on_failure(coordinator: PGECoordinator) -> Iterator[None]:
+    """Give the backfill slot back when the work after reserving it fails.
+
+    A reservation with no task behind it blocks every manual sync until the
+    integration reloads, and nothing else clears it. Only wrap the work that
+    runs before the task exists: once the task owns the slot, its own cleanup
+    releases it.
+    """
+    try:
+        yield
+    except BaseException:
+        coordinator.release_backfill_reservation()
+        raise
+
+
+async def _async_begin_reserved_backfill(
+    hass: HomeAssistant,
+    entry_id: str,
+    coordinator: PGECoordinator,
+    start: datetime,
+    end: datetime,
+    *,
+    name_suffix: str,
+) -> None:
+    """Begin the sync job and start the task for a slot the caller has reserved.
+
+    If anything fails before the task exists, the reservation is released and a
+    job that was already announced is marked failed so the status cannot keep
+    saying "backfilling" with nothing running.
+    """
+    job_begun = False
+    try:
+        incomplete = [
+            d
+            for d in iter_local_days(start, end)
+            if d != today_local() and d.isoformat() not in coordinator.import_store.completed_local_dates
+        ]
+        coordinator.begin_sync_job(
+            status=SYNC_STATUS_BACKFILLING,
+            phase=SYNC_PHASE_HOURLY,
+            total=len(incomplete),
+            message=f"Hourly 0/{len(incomplete)}",
+        )
+        job_begun = True
+        await coordinator.async_persist_sync_progress()
+        _start_backfill_task(
+            hass,
+            entry_id,
+            coordinator,
+            coroutine=_async_backfill_with_watchdog(hass, entry_id, coordinator, start, end),
+            name_suffix=name_suffix,
+        )
+    except BaseException as exc:
+        coordinator.release_backfill_reservation()
+        if job_begun:
+            with contextlib.suppress(Exception):
+                coordinator.fail_sync_job(
+                    f"Backfill could not start: {exc}" if str(exc) else "Backfill could not start"
+                )
+        raise
 
 
 def _start_backfill_task(
@@ -366,7 +458,10 @@ def _start_backfill_task(
 
 
 def _coordinator_for_entry(hass: HomeAssistant, entry_id: str) -> PGECoordinator | None:
-    return hass.data.get(DOMAIN, {}).get(entry_id)
+    # The domain dict also holds the tariff updater, so only an account
+    # coordinator counts as a match.
+    coordinator = hass.data.get(DOMAIN, {}).get(entry_id)
+    return coordinator if isinstance(coordinator, PGECoordinator) else None
 
 
 def async_device_progress_path(hass: HomeAssistant, entry_id: str, account_key: str) -> str | None:
@@ -425,28 +520,10 @@ async def async_start_history_backfill(hass: HomeAssistant, entry_id: str) -> st
     if not coordinator.try_reserve_backfill():
         return "busy"
 
-    entry = coordinator.entry
-    start_day, end_day = resolve_history_bounds(entry)
-    start, end = history_window_datetimes(start_day, end_day)
-    incomplete = [
-        d
-        for d in iter_local_days(start, end)
-        if d != today_local() and d.isoformat() not in coordinator.import_store.completed_local_dates
-    ]
-    coordinator.begin_sync_job(
-        status=SYNC_STATUS_BACKFILLING,
-        phase=SYNC_PHASE_HOURLY,
-        total=len(incomplete),
-        message=f"Hourly 0/{len(incomplete)}",
-    )
-    await coordinator.async_persist_sync_progress()
-    _start_backfill_task(
-        hass,
-        entry_id,
-        coordinator,
-        coroutine=_async_backfill_with_watchdog(hass, entry_id, coordinator, start, end),
-        name_suffix="manual",
-    )
+    with _release_reservation_on_failure(coordinator):
+        start_day, end_day = resolve_history_bounds(coordinator.entry)
+        start, end = history_window_datetimes(start_day, end_day)
+    await _async_begin_reserved_backfill(hass, entry_id, coordinator, start, end, name_suffix="manual")
     await async_notify_sync_started(
         hass,
         entry_id=entry_id,
@@ -468,12 +545,18 @@ def _async_setup_services(hass: HomeAssistant) -> None:
                 _LOGGER.error("Unknown entry_id for refresh: %s", entry_id)
             return
         for eid, coordinator in list(hass.data.get(DOMAIN, {}).items()):
-            if coordinator.sync_job_in_progress:
+            # Skip the tariff updater, which shares this dict.
+            if not isinstance(coordinator, PGECoordinator) or coordinator.sync_job_in_progress:
                 continue
             await async_start_manual_refresh(hass, eid)
 
     async def async_backfill(call: ServiceCall) -> None:
         entry_id = call.data["entry_id"]
+        # The schema has already turned both bounds into Pacific-aware datetimes
+        # and checked their order, so nothing between here and the task can
+        # fail on the input.
+        start: datetime = call.data["start_date"]
+        end: datetime = call.data["end_date"]
         coordinator = _coordinator_for_entry(hass, entry_id)
         if coordinator is None:
             _LOGGER.error("Unknown entry_id for backfill: %s", entry_id)
@@ -482,32 +565,7 @@ def _async_setup_services(hass: HomeAssistant) -> None:
             _LOGGER.warning("Backfill already in progress for %s", entry_id)
             return
 
-        start = datetime.fromisoformat(call.data["start_date"].replace("Z", "+00:00"))
-        end = datetime.fromisoformat(call.data["end_date"].replace("Z", "+00:00"))
-        if start >= end:
-            coordinator.release_backfill_reservation()
-            _LOGGER.error("backfill: start_date must be before end_date")
-            return
-
-        incomplete = [
-            d
-            for d in iter_local_days(start, end)
-            if d != today_local() and d.isoformat() not in coordinator.import_store.completed_local_dates
-        ]
-        coordinator.begin_sync_job(
-            status=SYNC_STATUS_BACKFILLING,
-            phase=SYNC_PHASE_HOURLY,
-            total=len(incomplete),
-            message=f"Hourly 0/{len(incomplete)}",
-        )
-        await coordinator.async_persist_sync_progress()
-        _start_backfill_task(
-            hass,
-            entry_id,
-            coordinator,
-            coroutine=_async_backfill_with_watchdog(hass, entry_id, coordinator, start, end),
-            name_suffix="service",
-        )
+        await _async_begin_reserved_backfill(hass, entry_id, coordinator, start, end, name_suffix="service")
         await async_notify_sync_started(
             hass,
             entry_id=entry_id,
@@ -539,6 +597,11 @@ def _async_setup_services(hass: HomeAssistant) -> None:
         _LOGGER.info("Import checkpoint reset for %s", coordinator.account_key)
 
     async def async_download_bill_pdf(call: ServiceCall) -> None:
+        """Download one indexed statement now, in the configured form.
+
+        ``force`` downloads again even when the file is on disk or its retry
+        wait after a failed download is still running.
+        """
         from homeassistant.exceptions import HomeAssistantError
 
         from .bill_pdf_sync import async_sync_bill_pdfs
@@ -560,27 +623,6 @@ def _async_setup_services(hass: HomeAssistant) -> None:
             )
         except Exception as exc:
             raise HomeAssistantError(f"Bill PDF download failed: {exc.__class__.__name__}") from exc
-
-    async def async_reparse_bill_pdfs(call: ServiceCall) -> None:
-        from homeassistant.exceptions import HomeAssistantError
-
-        from .bill_pdf_sync import async_reparse_bill_pdfs
-
-        entry_id = call.data["entry_id"]
-        bill_date = call.data.get("bill_date")
-        coordinator = _coordinator_for_entry(hass, entry_id)
-        if coordinator is None:
-            raise HomeAssistantError("Config entry not found")
-        try:
-            await async_reparse_bill_pdfs(
-                hass,
-                coordinator,
-                bill_date=str(bill_date) if bill_date else None,
-            )
-        except ValueError as exc:
-            raise HomeAssistantError(str(exc)) from exc
-        except Exception as exc:
-            raise HomeAssistantError(f"Bill PDF reparse failed: {exc.__class__.__name__}") from exc
 
     async def async_set_ptr_event(call: ServiceCall) -> None:
         from homeassistant.exceptions import HomeAssistantError
@@ -627,15 +669,21 @@ def _async_setup_services(hass: HomeAssistant) -> None:
             raise HomeAssistantError("Config entry not found")
         await coordinator.ptr.async_acknowledge_detection()
 
-    hass.services.async_register(DOMAIN, "refresh", async_refresh)
-    hass.services.async_register(DOMAIN, "backfill", async_backfill, BACKFILL_SCHEMA)
-    hass.services.async_register(DOMAIN, "retry_failed_ranges", async_retry_failed, ENTRY_SCHEMA)
-    hass.services.async_register(DOMAIN, "reset_import_checkpoint", async_reset_checkpoint, ENTRY_SCHEMA)
-    hass.services.async_register(DOMAIN, "download_bill_pdf", async_download_bill_pdf, DOWNLOAD_BILL_PDF_SCHEMA)
-    hass.services.async_register(DOMAIN, "reparse_bill_pdfs", async_reparse_bill_pdfs, REPARSE_BILL_PDFS_SCHEMA)
-    hass.services.async_register(DOMAIN, "set_ptr_event", async_set_ptr_event, SET_PTR_EVENT_SCHEMA)
-    hass.services.async_register(DOMAIN, "clear_ptr_event", async_clear_ptr_event, ENTRY_SCHEMA)
-    hass.services.async_register(DOMAIN, "acknowledge_ptr_event", async_acknowledge_ptr_event, ENTRY_SCHEMA)
+    # Admin only: a refresh logs in to PGE with the stored password, and the
+    # others start long imports or change retained data. A call with no user in
+    # its context (automations, scripts, the panel's own admin session through
+    # the websocket) is allowed by Home Assistant.
+    for name, handler, schema in (
+        ("refresh", async_refresh, REFRESH_SCHEMA),
+        ("backfill", async_backfill, BACKFILL_SCHEMA),
+        ("retry_failed_ranges", async_retry_failed, ENTRY_SCHEMA),
+        ("reset_import_checkpoint", async_reset_checkpoint, ENTRY_SCHEMA),
+        ("download_bill_pdf", async_download_bill_pdf, DOWNLOAD_BILL_PDF_SCHEMA),
+        ("set_ptr_event", async_set_ptr_event, SET_PTR_EVENT_SCHEMA),
+        ("clear_ptr_event", async_clear_ptr_event, ENTRY_SCHEMA),
+        ("acknowledge_ptr_event", async_acknowledge_ptr_event, ENTRY_SCHEMA),
+    ):
+        async_register_admin_service(hass, DOMAIN, name, handler, schema)
 
 
 async def _async_resume_backfill(
@@ -648,8 +696,18 @@ async def _async_resume_backfill(
         coordinator.release_backfill_reservation()
         coordinator.set_backfill_task(None, generation=coordinator.backfill_generation)
         return
-    start = datetime.fromisoformat(store.target_start)
-    end = datetime.fromisoformat(store.target_end)
+    try:
+        # A target saved before the service read dates as Pacific has no zone;
+        # Pacific is what it was meant to be.
+        start = parse_pacific_bound(store.target_start)
+        end = parse_pacific_bound(store.target_end)
+    except ValueError:
+        _LOGGER.warning("Ignoring unreadable saved backfill range for %s", entry_id[:8])
+        store.target_start = None
+        store.target_end = None
+        coordinator.release_backfill_reservation()
+        coordinator.set_backfill_task(None, generation=coordinator.backfill_generation)
+        return
     await _async_backfill_with_watchdog(hass, entry_id, coordinator, start, end)
 
 
@@ -787,7 +845,13 @@ async def _async_retry_failed_ranges(
     for iso in failed:
         day = date.fromisoformat(iso)
         try:
-            _, intervals = await async_fetch_hourly_day(coordinator, day)
+            try:
+                _, intervals = await async_fetch_hourly_day(coordinator, day)
+            except (PGEAuthenticationError, PGERateLimitError) as exc:
+                # Every later day would hit the same rejection and ask for
+                # another login. Stop; the days stay failed for the next retry.
+                _LOGGER.warning("Retry of failed days stopped at %s: %s", iso, exc)
+                return
             clipped = clip_hourly_to_local_day(day, intervals or [])
             ok_complete, reason = validate_hourly_day(day, clipped, clip_boundary=False)
             if is_invalid_closed_day(ok_complete, reason):
@@ -795,6 +859,7 @@ async def _async_retry_failed_ranges(
                 continue
             import_failed: Exception | None = None
             marker_blocked = False
+            record_pending = False
             if clipped:
                 async with coordinator.import_lock:
                     # Rebind to the CURRENT store: a concurrent checkpoint
@@ -808,6 +873,15 @@ async def _async_retry_failed_ranges(
                     # clears it (best-effort below, boot/correction otherwise).
                     if store.dirty_from is not None:
                         marker_blocked = True
+                    elif (
+                        not store.coarse_provenance_migration_done
+                        and not await coordinator.async_coarse_record_ready_locked()
+                    ):
+                        # Without the record of parked DAILY/MONTHLY totals
+                        # (its migration read failed), partial hours would be
+                        # added on top of a stored total. Stop; the days stay
+                        # failed and the next retry or poll retries the migration.
+                        record_pending = True
                     else:
                         # Crash-recovery transaction under import_lock: set the
                         # marker, land it durably, import, then clear it. A
@@ -827,12 +901,16 @@ async def _async_retry_failed_ranges(
                             store.dirty_from = None
                             continue
                         try:
+                            # Retries import HOURLY rows only (no coarse total to
+                            # write ahead); the import reads and settles the
+                            # Store record of parked DAILY/MONTHLY totals.
                             import_result = await async_import_with_baseline(
                                 hass,
                                 coordinator.account_key,
                                 clipped,
                                 include_cost=include_cost,
                                 account_id=coordinator.account_id,
+                                coarse_record=store,
                             )
                         except Exception as exc:
                             # Marker stays retained (memory + disk): a partial
@@ -850,6 +928,13 @@ async def _async_retry_failed_ranges(
                             # Land the cleared marker before releasing the lock so the
                             # next importer starts from an on-disk clean boundary.
                             await _async_retry_checkpoint_save(hass, coordinator)
+                if record_pending:
+                    _LOGGER.warning(
+                        "Retry of failed days deferred at %s: coarse-total record not built yet "
+                        "(recorder read failed); will retry",
+                        iso,
+                    )
+                    return
                 if marker_blocked or import_failed is not None:
                     # Repair outside the lock (repair takes import_lock itself).
                     # On failure the marker persists and gates every importer
@@ -905,6 +990,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool
             tariff_coord = hass.data.get(DOMAIN, {}).get(tariff_key)
             if tariff_coord is not None:
                 hass.data[DOMAIN].pop(tariff_key, None)
+            # The login budget and Cognito cooldown live under their own key
+            # (LOGIN_BUDGET_DATA_KEY) and are kept, so a reload cannot reset them.
             hass.data.pop(DOMAIN, None)
             async_teardown_panel(hass)
             if hass.services.has_service(DOMAIN, "refresh"):
@@ -919,7 +1006,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool
                 "clear_ptr_event",
                 "acknowledge_ptr_event",
                 "download_bill_pdf",
-                "reparse_bill_pdfs",
             ):
                 if hass.services.has_service(DOMAIN, service):
                     hass.services.async_remove(DOMAIN, service)
@@ -950,23 +1036,36 @@ async def _async_post_setup_body(
         delay = coordinator.note_refresh_suppressed()
         _schedule_post_setup_resume(hass, entry.entry_id, delay)
         return
-    coordinator._setup_refresh_claimed = True
-    try:
-        await coordinator.async_start_tod()
-        await coordinator.async_start_ptr()
-        await coordinator.async_config_entry_first_refresh()
-    except ConfigEntryAuthFailed:
-        _LOGGER.error("PGE authentication failed during initial refresh — update credentials")
+    # Build the record of parked DAILY/MONTHLY totals before the first poll
+    # imports anything: without it the poll cannot tell a parked total from a
+    # real midnight hour and would let partial hours add on top of it. Runs
+    # once, reads the recorder only, and un-completes damaged days before the
+    # auto backfill below decides whether history is incomplete.
+    await coordinator.async_migrate_coarse_provenance_if_needed()
+    if coordinator.retired:
         return
-    except Exception as exc:
-        _LOGGER.error("Failed initial PGE data refresh: %s", exc)
-        # Continue to repair/backfill attempts only after a successful refresh.
+    coordinator._setup_refresh_claimed = True
+    # Both soft-fail internally and never raise.
+    await coordinator.async_start_tod()
+    await coordinator.async_start_ptr()
+    # ``async_refresh``, not ``async_config_entry_first_refresh``: this body runs
+    # as a background task, and Home Assistant accepts the first-refresh call
+    # only while the entry is SETUP_IN_PROGRESS. After any await above it is
+    # usually LOADED already (fork issue 82). ``async_refresh`` logs a failed
+    # poll once, records it in ``last_update_success``, schedules the next poll
+    # unless authentication failed, and on ConfigEntryAuthFailed asks for a
+    # reauth flow (Home Assistant skips it when one is already open).
+    await coordinator.async_refresh()
+    if not coordinator.last_update_success and isinstance(coordinator.last_exception, ConfigEntryAuthFailed):
+        # No repair or backfill on credentials Home Assistant just refused.
+        return
+    # Any other failed poll was logged above; repair and backfill still run.
+    # They have their own error handling, and the backfill keeps history moving.
 
     if coordinator.retired or coordinator._initial_refresh_suppressed:
         return
 
     await coordinator.async_repair_dirty_if_needed()
-    await coordinator.async_repair_coarse_fine_if_needed()
     await async_cleanup_orphaned_billing_entity_mirrors(
         hass,
         entry_id=entry.entry_id,
@@ -974,6 +1073,14 @@ async def _async_post_setup_body(
         store=coordinator.import_store,
     )
     await async_clear_bill_avg_temp_entity_statistics(
+        hass,
+        entry_id=entry.entry_id,
+        account_key=coordinator.account_key,
+        store=coordinator.import_store,
+    )
+    # Every entry, whatever its options: the parser's entities and statistics
+    # existed whether or not PDFs were downloaded (fork issue 51).
+    await async_remove_bill_pdf_parse_artifacts(
         hass,
         entry_id=entry.entry_id,
         account_key=coordinator.account_key,

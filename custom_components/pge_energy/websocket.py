@@ -11,7 +11,6 @@ from homeassistant.components.http.auth import async_sign_path
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 
-from .bill_pdf_statistics import BILL_PDF_METRIC_SUFFIXES
 from .bill_pdf_view import retained_bill_pdf_url
 from .const import (
     BILL_PDF_SIGNED_URL_TTL,
@@ -257,10 +256,6 @@ def _entity_ids(hass: HomeAssistant, account_key: str) -> dict[str, str | None]:
     return entities
 
 
-def _bill_pdf_statistic_ids(account_key: str) -> dict[str, str]:
-    return {key: f"{DOMAIN}:{account_key}{suffix}" for key, suffix in BILL_PDF_METRIC_SUFFIXES.items()}
-
-
 @callback
 def _account_payload(hass: HomeAssistant, entry_id: str, coordinator: PGECoordinator) -> dict[str, Any]:
     entry = coordinator.entry
@@ -298,7 +293,6 @@ def _account_payload(hass: HomeAssistant, entry_id: str, coordinator: PGECoordin
             "tod_rate_basic_service": get_entry_option(entry, CONF_TOD_RATE_BASIC_SERVICE, None),
         },
         "statistic_ids": _statistic_ids(account_key),
-        "bill_pdf_statistic_ids": _bill_pdf_statistic_ids(account_key),
         "bill_pdf": dict(coordinator.bill_pdf_summary or {}),
         "tod": _tod_payload(coordinator),
         "entity_ids": _entity_ids(hass, account_key),

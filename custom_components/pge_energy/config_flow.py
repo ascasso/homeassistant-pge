@@ -58,6 +58,7 @@ from .const import (
     CONF_INCLUDE_DIAGNOSTICS,
     CONF_MANUAL_SYNC_ACTION,
     CONF_PASSWORD,
+    CONF_PASSWORD_REJECTED,
     CONF_POLLING_INTERVAL,
     CONF_POLLING_INTERVAL_UNIT,
     CONF_REFRESH_CREDENTIAL,
@@ -378,6 +379,9 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     update_data[CONF_REFRESH_CREDENTIAL] = result.refresh_credential
                 if user_input.get(CONF_PASSWORD):
                     update_data[CONF_PASSWORD] = user_input[CONF_PASSWORD]
+                # PGE just accepted these credentials, so a remembered reject no
+                # longer applies. Explicit False: the entry copy above carries it.
+                update_data[CONF_PASSWORD_REJECTED] = False
                 billing_ids = await _async_discover_billing_ids(
                     self.hass,
                     token=result.access_token,
@@ -930,6 +934,9 @@ class PGEOptionsFlow(config_entries.OptionsFlow):
                 if user_input.get(CONF_PASSWORD):
                     # Persist alongside refresh so renew can fall back to password login.
                     update_data[CONF_PASSWORD] = user_input[CONF_PASSWORD]
+                # PGE just accepted these credentials, so a remembered reject no
+                # longer applies. Explicit False: the entry copy above carries it.
+                update_data[CONF_PASSWORD_REJECTED] = False
                 billing_ids = await _async_discover_billing_ids(
                     self.hass,
                     token=result.access_token,

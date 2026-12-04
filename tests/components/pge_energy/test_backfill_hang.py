@@ -58,7 +58,8 @@ def _make_coordinator() -> PGECoordinator:
     auth.persistable_auth_data = MagicMock(return_value={})
     client = MagicMock()
     coord = PGECoordinator(hass, entry, auth, client)
-    coord._import_store = ImportStoreData(account_key="keykeykeykeykeyk")
+    # The record of parked totals is built: these tests are not about its migration.
+    coord._import_store = ImportStoreData(account_key="keykeykeykeykeyk", coarse_provenance_migration_done=True)
     coord.async_update_listeners = MagicMock()
     coord.async_request_refresh = AsyncMock()
     hass.data[DOMAIN][entry.entry_id] = coord
@@ -724,17 +725,14 @@ async def test_backfill_exit_requests_tip_refresh():
 async def test_batch_checkpoint_transaction_holds_import_lock(monkeypatch):
     """Marker save, import, and clear-save all run inside the import_lock."""
     coord = SimpleNamespace(
-        import_store=ImportStoreData(account_key="k"),
+        import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
         account_id="aid",
         entry=SimpleNamespace(options={}, data={}),
         async_refresh_lifetime_totals=AsyncMock(),
     )
-    interval = SimpleNamespace(
-        start=datetime(2024, 1, 1, tzinfo=UTC),
-        end=datetime(2024, 1, 2, tzinfo=UTC),
-    )
+    interval = _retry_interval(datetime(2024, 1, 1, tzinfo=UTC))
     events = []
 
     async def _rec_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
@@ -742,7 +740,7 @@ async def test_batch_checkpoint_transaction_holds_import_lock(monkeypatch):
 
     async def _rec_import(*args, **kwargs):  # noqa: ARG002, ARG001
         events.append(("import", coord.import_lock.locked()))
-        return SimpleNamespace(cost_failed_days=[])
+        return ImportBaselineResult(1)
 
     monkeypatch.setattr(backfill, "async_save_import_state", _rec_save)
     monkeypatch.setattr(backfill, "async_import_with_baseline", _rec_import)
@@ -760,7 +758,7 @@ async def test_retry_rebinds_store_replaced_by_reset_during_fetch(monkeypatch):
     import custom_components.pge_energy as pge_root
 
     coord = SimpleNamespace(
-        import_store=ImportStoreData(account_key="k"),
+        import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
         account_id="aid",
@@ -768,7 +766,7 @@ async def test_retry_rebinds_store_replaced_by_reset_during_fetch(monkeypatch):
     )
     old_store = coord.import_store
     old_store.failed_local_dates = ["2024-01-01"]
-    new_store = ImportStoreData(account_key="k")
+    new_store = ImportStoreData(account_key="k", coarse_provenance_migration_done=True)
     saved_ids: list[int] = []
     import_markers: list[str | None] = []
 
@@ -817,16 +815,13 @@ async def test_retry_rebinds_store_replaced_by_reset_during_fetch(monkeypatch):
 async def test_batch_defers_when_store_discards_stale_critical_save(monkeypatch):
     """An orphaned batch whose checkpoint is stale-deferred never imports."""
     coord = SimpleNamespace(
-        import_store=ImportStoreData(account_key="k"),
+        import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
         account_id="aid",
         entry=SimpleNamespace(options={}, data={}),
     )
-    interval = SimpleNamespace(
-        start=datetime(2024, 1, 1, tzinfo=UTC),
-        end=datetime(2024, 1, 2, tzinfo=UTC),
-    )
+    interval = _retry_interval(datetime(2024, 1, 1, tzinfo=UTC))
     record_import = AsyncMock(return_value=SimpleNamespace(cost_failed_days=[]))
 
     async def _rec_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
@@ -845,17 +840,14 @@ async def test_batch_defers_when_store_discards_stale_critical_save(monkeypatch)
 async def test_batch_fatal_on_import_error_retains_marker(monkeypatch):
     """Import exception keeps dirty_from, repairs best-effort, returns FATAL."""
     coord = SimpleNamespace(
-        import_store=ImportStoreData(account_key="k"),
+        import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
         account_id="aid",
         entry=SimpleNamespace(options={}, data={}),
         async_repair_dirty_if_needed=AsyncMock(),
     )
-    interval = SimpleNamespace(
-        start=datetime(2024, 1, 1, tzinfo=UTC),
-        end=datetime(2024, 1, 2, tzinfo=UTC),
-    )
+    interval = _retry_interval(datetime(2024, 1, 1, tzinfo=UTC))
 
     async def _rec_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
         return None
@@ -999,7 +991,7 @@ async def test_retry_stops_after_import_failure_keeping_marker(monkeypatch):
     import custom_components.pge_energy as pge_root
 
     coord = SimpleNamespace(
-        import_store=ImportStoreData(account_key="k"),
+        import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
         account_id="aid",

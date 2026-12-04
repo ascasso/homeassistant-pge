@@ -27,13 +27,17 @@ backfill:
         text:
     start_date:
       name: Start date
-      description: ISO datetime for the oldest interval to fetch.
+      description: >
+        ISO date (2026-11-25) or datetime for the oldest interval to fetch.
+        Without a time zone it is Pacific time.
       required: true
       selector:
         text:
     end_date:
       name: End date
-      description: ISO datetime for the newest interval to fetch.
+      description: >
+        ISO date (2026-11-25) or datetime for the newest interval to fetch.
+        Without a time zone it is Pacific time. A date alone includes that whole day.
       required: true
       selector:
         text:
@@ -61,8 +65,9 @@ reset_import_checkpoint:
 download_bill_pdf:
   name: Download bill PDF
   description: >
-    Download, parse, and import one known statement PDF by bill date from the
-    Store index. Does not accept encrypted bill ids in the service call.
+    Download one known statement PDF by bill date from the Store index, in the
+    form set under Configure. Does not accept encrypted bill ids in the service
+    call.
   fields:
     entry_id:
       name: Config entry ID
@@ -75,40 +80,15 @@ download_bill_pdf:
       required: true
       selector:
         text:
-    form:
-      name: PDF form
-      description: Optional detailed or simplified override.
-      required: false
-      selector:
-        select:
-          options:
-            - detailed
-            - simplified
     force:
       name: Force redownload
-      description: Redownload even when the retained file hash is valid.
+      description: >
+        Download again even when the file is already on disk, or while the
+        wait after a failed download is still running.
       required: false
       default: false
       selector:
         boolean:
-
-reparse_bill_pdfs:
-  name: Reparse bill PDFs
-  description: >
-    Reparse retained bill PDF files locally without network calls. Useful after
-    parser upgrades or to retry reconciliation on a kept file.
-  fields:
-    entry_id:
-      name: Config entry ID
-      required: true
-      selector:
-        text:
-    bill_date:
-      name: Bill date
-      description: Optional single statement (YYYY-MM-DD). Omit to reparse all retained files.
-      required: false
-      selector:
-        text:
 
 set_ptr_event:
   name: Set Peak Time Rebate event
@@ -162,3 +142,7 @@ acknowledge_ptr_event:
       required: true
       selector:
         text:
+
+refresh_tariffs:
+  name: Refresh tariff sources
+  description: Check the PGE tariff pages now for a new Time of Day or Basic Service rate. Applies to all entries.

@@ -29,7 +29,7 @@
 
 ## Diagnostics redaction
 
-`diagnostics.py` redacts tokens, person IDs, account IDs, email, password, refresh credentials, encrypted billing identifiers, and full `encrypted_bill_id` values via `async_redact_data`. Bill PDF diagnostics expose only counts, parse status codes, and truncated hashes — never raw extracted text.
+`diagnostics.py` redacts tokens, person IDs, account IDs, email, password, refresh credentials, encrypted billing identifiers, and full `encrypted_bill_id` values via `async_redact_data`. Bill PDF diagnostics expose only whether downloads are on, the number of indexed bills, and the last success time and error code; never file contents.
 
 ## Bill PDF files
 
@@ -39,12 +39,13 @@ A bill PDF holds the customer name, service address, account number, usage, and 
 - **Panel link.** A browser tab cannot send the login token with a plain link. **View bill PDF** asks the admin-only websocket command `pge_energy/bill_pdf/sign` for a signed URL (Home Assistant `async_sign_path`) when the user points at, focuses, or clicks the button, and uses each signed URL for one open. The signature is bound to that admin's own session and to that one file, and it works for 60 seconds. Anyone who has the signed URL can open the PDF during those 60 seconds, so do not pass it on.
 - **`pdf_url` and `pdf_path`.** The `pdf_url` sensor attribute and `bill_pdf.url` in the websocket payload hold the API path above. It is not a public link: it opens only with an admin login. `pdf_path` is relative to the config directory. Nothing in the integration publishes a `/local/…` link to a bill.
 - **Upgrade from 0.12.21 or earlier.** Those versions wrote the PDFs under `www/pge_energy/<account_key>/bills/`, which Home Assistant serves at `/local/…` **without login**. The file names are a bill date plus the form name, and `<account_key>` is derived from the account number, so the URL could be guessed. At every start each loaded entry moves its own files to the new folder, and also the files of every other account folder still under `www/pge_energy/` (an entry that was removed, disabled, or re-added under another key). It then deletes the old copies and the folders left empty. An old file is deleted only after a complete copy exists at the new location. If a move fails, a warning is logged, the file stays reachable at `/local/…`, and the next start tries again. Files the integration did not write are left where they are, so check `www/pge_energy/` by hand if the folder is still there after the upgrade. If no PGE entry is loaded at all, nothing runs and nothing is moved. A saved `/local/pge_energy/…` link stops working. If the instance was reachable from the internet while the option was on, treat the bills stored at that time as possibly disclosed.
-- Removing the integration does **not** auto-delete retained PDFs or normalized Store/recorder history. Normalized parse data in Store contains no customer name, service address, meter numbers, or raw PDF text.
+- Removing the integration does **not** auto-delete retained PDFs. The PDFs are stored and served, never read: nothing from a PDF's text goes into the Store, the recorder, an entity, or a log.
 
 ## Custom panel static paths and websocket
 
 - Static HTTP paths `/pge_energy_frontend/` and `/pge_energy_brand/` are unauthenticated (HA static-path default). They serve **only** the panel ES modules, vendored Apache ECharts, and bundled brand images — never Python sources, Store data, or credentials. Two prefixes are used so the integration package root is never exposed.
 - Sidebar panel `/pge` and websocket commands `pge_energy/accounts` / `pge_energy/sync/subscribe` / `pge_energy/bill_pdf/sign` require an **admin** Home Assistant user.
+- Every `pge_energy` service is registered with `async_register_admin_service`, so a signed-in non-admin user, or a stolen non-admin token, cannot call it (Home Assistant answers `Unauthorized`). That covers `refresh` (each refresh logs in to PGE with the stored password), `backfill`, `reset_import_checkpoint`, the bill PDF services, the Peak Time Rebate services, and `refresh_tariffs`. A call with no user in its context, as an automation or script run by Home Assistant makes it, is allowed.
 - Websocket payloads are credential-free (account_key, entity/statistic ids, sync progress, options). No password, bearer token, refresh secret, or encrypted person/account/premise/SA ids.
 
 ## Credential revocation

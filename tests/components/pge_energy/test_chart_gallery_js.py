@@ -36,9 +36,6 @@ HOST_IDS = (
     "chart-bill-imported",
     "chart-program-savings",
     "chart-balance-due",
-    "chart-bill-anatomy",
-    "chart-treemap",
-    "chart-waterfall",
     "chart-bill-explainer",
     "chart-weather-counterfactual",
     "chart-baseload-history",
@@ -50,9 +47,7 @@ HOST_IDS = (
 PANEL_SERIES_IMPORTS = (
     "baseloadFloor",
     "baseloadSteps",
-    "billAnatomyRows",
     "billExplainer",
-    "billFamilies",
     "billVsImported",
     "centsPerKwh",
     "counterfactual",
@@ -67,7 +62,6 @@ PANEL_SERIES_IMPORTS = (
     "hasExport",
     "histogramBins",
     "hourWeekdayMatrix",
-    "lineItemShares",
     "moneyHourPareto",
     "monthRidges",
     "monthlyByYear",
@@ -81,9 +75,7 @@ PANEL_SERIES_IMPORTS = (
     "statementWindows",
     "tempBins",
     "todMinusBasicByMonth",
-    "treemapSlices",
     "typicalDayProfiles",
-    "waterfallSteps",
     "weatherModel",
 )
 
@@ -92,7 +84,6 @@ WRAPPERS = (
     "createPolarScatter",
     "createBoxPlot",
     "createSankey",
-    "createTreemap",
     "createParallel",
     "createRidgeline",
     "createWaterfall",
@@ -138,9 +129,6 @@ CHART_NAMES = (
     "Bill kWh vs imported kWh",
     "Program savings",
     "Balance and amount due",
-    "Stacked bill anatomy",
-    "Latest statement treemap",
-    "Statement waterfall",
     "Why this bill changed",
     "Weather-normalized counterfactual",
     "Always-on load history",
@@ -203,7 +191,7 @@ def test_more_charts_hold_load_shape_overlaps():
     source = PANEL_JS.read_text(encoding="utf-8")
     start = source.index('data-section="more-charts"')
     body = source[start : start + 12000]
-    for host_id in ("chart-baseload", "chart-polar", "chart-treemap"):
+    for host_id in ("chart-baseload", "chart-polar"):
         assert host_id in body
     gallery = (FRONTEND / "chart-gallery.js").read_text(encoding="utf-8")
     assert "Overnight floor" in gallery
@@ -231,7 +219,6 @@ def test_panel_hosts_and_gallery_persist_keys():
         "chart_gallery_load",
         "chart_gallery_tod",
         "chart_gallery_billing",
-        "chart_gallery_pdf",
     ):
         assert f'data-persist="{key}"' in source
 
@@ -270,7 +257,7 @@ def test_waterfalls_show_signed_dollar_labels():
     body = charts[start : charts.index("export async function createThemeRiver", start)]
     assert "label: {" in body
     assert "show: true" in body
-    assert gallery.count('unit: "$"') >= 2
+    assert gallery.count('unit: "$"') >= 1
 
 
 def test_heatmap_legend_and_day_click():
@@ -325,15 +312,6 @@ def test_gallery_bars_are_rounded_and_focus_series():
     source = CHARTS_JS.read_text(encoding="utf-8")
     assert "borderRadius: [4, 4, 0, 0]" in source
     assert 'focus: "series"' in source
-
-
-def test_bill_charts_use_family_colors():
-    gallery = (FRONTEND / "chart-gallery.js").read_text(encoding="utf-8")
-    charts = CHARTS_JS.read_text(encoding="utf-8")
-    assert "billFamilyColors(" in gallery
-    start = charts.index("export async function createTreemap")
-    body = charts[start : charts.index("export async function createParallel", start)]
-    assert "color: [colors.kwh" not in body
 
 
 def test_tod_charts_use_period_colors():

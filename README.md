@@ -14,7 +14,7 @@ Home Assistant custom integration for **Portland General Electric (PGE)** — im
 
 ## Installation
 
-The version offered matches the latest GitHub Release, e.g. `0.12.22`.
+The version offered matches the latest GitHub Release, e.g. `0.13.0`.
 
 ### Marketplace (recommended)
 
@@ -73,9 +73,7 @@ _Usage — hourly kWh bars with a cost series, grid flow for solar accounts, plu
 
 ![Billing and programs — balance, amount due, current bill, program enrollments, lifetime totals](./assets/readme/billing-programs.svg)
 
-- **Bill PDFs (opt-in)** — download statement PDFs, parse them locally with `pypdf`, reconcile against GraphQL, and import 18 statement-dated statistics.
-
-![Bill PDF pipeline — download, parse, reconcile, import](./assets/readme/bill-pdf.svg)
+- **Bill PDFs (opt-in)** — download statement PDFs, keep them in the Home Assistant config folder, and open them from the panel with an admin login.
 
 - **Multi-account discovery** — one PGE login automatically discovers all active accounts; each gets its own config entry, device, and statistics.
 
@@ -333,7 +331,7 @@ The integration registers `/pge` and (for admin users, by default) a sidebar ite
 - **Sync status** — collapsible import progress and PGE publication gaps, placed immediately above Diagnostics.
 - **Usage** — combined multi-series chart. For generating accounts, **grid flow** bars go above zero for import and below zero for export (Opower/HA Energy style); the money line is **import cost**, or **net interval amount** (`cost − compensation`) when export credits are present in the range — an interval estimate, not PGE's statement credit bank. Ranges end at Pacific midnight of the current day. Fast-select: **24h / 3 days / 7 days / Month / This cycle / Last cycle**, with **More…** for `6h`/`12h`/`3mo`/`6mo`/`12mo`/YTD. **Range accounting** uses the same signed projection.
 - **Analytics** — weather vs usage (daily kWh vs outdoor °F) and cost intelligence (monthly average rate, billed vs payments).
-- **Billing** — balance, statements, lifetime totals, and programs; when bill PDFs are enabled, **View bill PDF** + **Statement details (PDF)**.
+- **Billing** — balance, statements, lifetime totals, and programs; when bill PDFs are enabled and a file is stored, **View bill PDF** with the statement date.
 - **Time of Day** — current E-TOU period/rate KPIs with a next-transition countdown, an enrollment badge, and the week schedule grid (Sun–Sat × 24h Pacific) highlighting the current hour. Usage is bucketed by period (energy, imported cost, TOD-priced, share, avg billed ¢/kWh). The local comparison **hero** is TOD-priced kWh vs **billed imported energy** for a window chosen **in the Time of Day section** (24h / 3 days / 7 days / Month / This cycle / Last cycle / More… / custom; default Last cycle; independent of the Usage chart range). A collapsed **How this was calculated** table also shows the offline/portal **rate-card** TOD vs Basic model (kWh × published/default ¢ — not billed). Official PGE `getRateCompare` savings stay a separate card when the portal returns them. Holiday/off-peak days for the current year are listed in a collapsed note.
 - Configure → **Panel** customizes the sidebar link (show/hide, title, icon), the admin gate, and the default landing section (including **Time of Day**). Hiding the link does **not** unregister `/pge` — it stays reachable by URL.
 
@@ -592,29 +590,6 @@ Ledger dollars in Billing is the billed-versus-paid chart. Cost intelligence kee
 - Data: `account_balance` and `amount_due` means.
 - Window: Last 5 published years of the mean series. Hidden with fewer than two finite points.
 
-#### Stacked bill anatomy
-
-- Where: Billing Bill PDF details, `#chart-bill-anatomy`.
-- Represents: Each statement stacked as basic, energy use, delivery, taxes, and other. Other is new charges minus those four families. Delivery charges are not stacked on top of their parts.
-- Data: `billAnatomyRows` on `bill_pdf_statistic_ids`.
-- Window: PDF statement rows. The whole Bill PDF block is omitted when every PDF series is empty.
-
-#### Latest statement treemap
-
-- Where: Billing Bill PDF details, `#chart-treemap`.
-- Represents: The latest statement's five families.
-- Data: `treemapSlices` on the latest PDF row.
-- Window: The latest PDF statement. Hidden when the PDF block is omitted or fewer than two slices remain.
-
-#### Statement waterfall
-
-- Where: Billing Bill PDF details, `#chart-waterfall`.
-- Represents: Previous amount due, payment received, new charges, and amount due.
-- Data: `waterfallSteps` on `previous_amount_due`, `payment_received`, `balance_forward`, and `amount_due`.
-- Window: The latest PDF statement. Hidden when the PDF block is omitted.
-
-Stacked bill anatomy has a dollars or percent toggle. Percent mode is the former line-item mix.
-
 #### Why this bill changed
 
 - Where: Billing Charts details, first host, `#chart-bill-explainer`.
@@ -665,13 +640,15 @@ The estimate sensors are PGE's projection (`getEnergyTrackerData`) and will not 
 
 ### Bill PDFs (opt-in)
 
-Enable **Download bill PDFs** in Configure → Sync settings (requires billing import; default **off**). After each billing sync the integration downloads eligible statement PDFs to `<config>/pge_energy/<account_key>/bills/`, parses them locally with `pypdf`, reconciles amount/kWh/period against GraphQL (**fail-closed** on mismatch), and imports 18 statement-dated `_bill_pdf_*` statistics. GraphQL billing sensors remain canonical; the PDF line-item sensors are disabled by default to reduce clutter.
+Enable **Download bill PDFs** in Configure → Sync settings (requires billing import; default **off**). After each billing sync the integration downloads the statement PDFs that the retention setting keeps to `<config>/pge_energy/<account_key>/bills/`. The PDFs are stored and opened, not read: the bill amounts come from the GraphQL billing sensors. A file already on disk is not downloaded again. When PGE has no PDF for a statement yet, or a download fails, that statement is tried again after 12 hours, then after a wait that doubles each time up to once a week; `download_bill_pdf` with `force` tries at once. With retention **Latest**, the previous statement's file stays until the new one is downloaded.
+
+Versions before 0.13 also parsed the PDFs. On the first start of 0.13 the integration removes the 17 entities and 18 `pge_energy:<account_key>_bill_pdf_*` statistics that parsing created, once per entry. This cannot be undone.
 
 > A bill PDF opens only with an **admin** Home Assistant login. The folder is not under `www/`, so nothing is served at `/local/…`. **View bill PDF** in the panel opens the file through a signed link that works for 60 seconds. The `pdf_url` sensor attribute is the API path `/api/pge_energy/bill_pdf/<entry_id>/<file>`, which also needs that login. Versions up to 0.12.21 stored the PDFs under `www/pge_energy/`, reachable without login; at start the integration moves every account's files out of `www/` and deletes the old copies. A saved `/local/pge_energy/…` link stops working. See [`SECURITY.md`](SECURITY.md).
 
 ### Services
 
-All long-running services require `entry_id`:
+All long-running services require `entry_id`. Every service is **admin only**: a call made by a signed-in non-admin user is refused with `Unauthorized`. Automations and scripts that Home Assistant runs itself are not tied to a user and keep working. `start_date` and `end_date` of `backfill` take an ISO date (`2026-11-25`) or datetime. A value without a time zone is Pacific time, and a date-only `end_date` includes that whole Pacific day. Anything else is rejected before a job starts.
 
 | Service                              | Purpose                                                                  |
 | ------------------------------------ | ------------------------------------------------------------------------ |
@@ -679,8 +656,11 @@ All long-running services require `entry_id`:
 | `pge_energy.backfill`                | Tiered hourly → daily → monthly backfill over `start_date`–`end_date`    |
 | `pge_energy.retry_failed_ranges`     | Retry previously failed import ranges                                    |
 | `pge_energy.reset_import_checkpoint` | Reset the backfill watermark (does not delete recorder history)          |
-| `pge_energy.download_bill_pdf`       | Download a specific statement PDF (`bill_date`; optional `form`/`force`) |
-| `pge_energy.reparse_bill_pdfs`       | Reparse retained PDFs only (no network)                                  |
+| `pge_energy.download_bill_pdf`       | Download a specific statement PDF (`bill_date`; optional `force`)        |
+| `pge_energy.set_ptr_event`           | Schedule a manual Peak Time Rebate window (`start_date`, `end_date`)     |
+| `pge_energy.clear_ptr_event`         | Remove the scheduled Peak Time Rebate window                             |
+| `pge_energy.acknowledge_ptr_event`   | Acknowledge a detected Peak Time Rebate event                            |
+| `pge_energy.refresh_tariffs`         | Check the tariff sources now (takes no `entry_id`)                       |
 
 ---
 
@@ -748,7 +728,7 @@ Time-of-Day rates are resolved per poll: manual overrides → effective-dated on
 
 If PGE moves their API host, set `PGE_API_HOST` to an `https://` origin on `portlandgeneral.com`, or enter that origin under Configure, Sync settings, API host. Hosts outside that domain are ignored unless `PGE_API_HOST_ALLOW_FOREIGN=1`, which is unsupported.
 
-Common issues, including quiet expected log warnings (`pypdf` layout warnings, caught soft-failures), `sqlite3.IntegrityError: UNIQUE constraint failed` on pre-0.7.4 installs, and the logger filters that keep Settings → System → Logs focused, are collected in [`docs/HA_TROUBLESHOOTING.md`](docs/HA_TROUBLESHOOTING.md).
+Common issues, including quiet expected log warnings (caught soft-failures), `sqlite3.IntegrityError: UNIQUE constraint failed` on pre-0.7.4 installs, and the logger filters that keep Settings → System → Logs focused, are collected in [`docs/HA_TROUBLESHOOTING.md`](docs/HA_TROUBLESHOOTING.md).
 
 ## Development
 
@@ -757,6 +737,8 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements_test.txt
 bash scripts/run_tests.sh
 ```
+
+`scripts/run_tests.sh` also runs the mypy type check against the baseline in `pyproject.toml`. The type check of the panel's JavaScript needs network access (it fetches a pinned TypeScript with `npx`), so it runs on its own: `node scripts/check_frontend_types.mjs`. Both are explained in [`AGENTS.md`](AGENTS.md) under local checks.
 
 Local CLI testing reuses the production `api` / `auth` / `portal_auth` modules with an opt-in `.env` (gitignored, never auto-loaded): [`docs/LIVE_TESTING.md`](docs/LIVE_TESTING.md).
 

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import logging
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from custom_components.pge_energy.billing_api import PaymentHistoryPage
 from custom_components.pge_energy.billing_models import (
     AccountSnapshot,
     BillingFreshness,
@@ -17,7 +19,8 @@ from custom_components.pge_energy.billing_models import (
     ProgramsSnapshot,
     RateCompareSnapshot,
 )
-from custom_components.pge_energy.billing_sync import async_run_billing_sync
+from custom_components.pge_energy.billing_statistics import _floor_hour
+from custom_components.pge_energy.billing_sync import _async_page_ledger, async_run_billing_sync
 from custom_components.pge_energy.const import CONF_INCLUDE_BILLING
 from custom_components.pge_energy.exceptions import PGEGraphQLError
 from custom_components.pge_energy.store import ImportStoreData
@@ -99,7 +102,7 @@ async def test_happy_path_persists_ids_and_checkpoints():
     )
     client = MagicMock()
     client.get_account_detail = AsyncMock(return_value=snap)
-    client.get_payment_history_page = AsyncMock(return_value=(events, 1))
+    client.fetch_payment_history_page = AsyncMock(return_value=PaymentHistoryPage(events, 1, 1))
     client.get_programs = AsyncMock(return_value=programs)
     client.get_energy_tracker_estimates = AsyncMock(return_value=estimates)
     client.get_net_metering_details = AsyncMock(side_effect=PGEGraphQLError("not applicable"))
@@ -122,6 +125,7 @@ async def test_happy_path_persists_ids_and_checkpoints():
             "custom_components.pge_energy.billing_sync.async_import_ledger_events",
             new=AsyncMock(),
         ) as import_ledger,
+        patch("custom_components.pge_energy.billing_sync.async_wait_recorder_queue"),
         patch(
             "custom_components.pge_energy.billing_sync.async_import_programs_metrics",
             new=AsyncMock(),
@@ -146,8 +150,8 @@ async def test_happy_path_persists_ids_and_checkpoints():
     assert coord.import_store.billing_history_complete is True
     assert coord.billing_freshness.last_error is None
     assert coord.billing_freshness.last_success is not None
-    client.get_payment_history_page.assert_awaited()
-    assert client.get_payment_history_page.await_args.kwargs["account_number"] == "0000000000"
+    client.fetch_payment_history_page.assert_awaited()
+    assert client.fetch_payment_history_page.await_args.kwargs["account_number"] == "0000000000"
     import_ledger.assert_awaited_once()
     assert import_ledger.await_args.args[3] == events
 
@@ -167,7 +171,7 @@ async def test_tracker_failure_keeps_previous_and_continues():
     )
     client = MagicMock()
     client.get_account_detail = AsyncMock(return_value=snap)
-    client.get_payment_history_page = AsyncMock(return_value=([], 0))
+    client.fetch_payment_history_page = AsyncMock(return_value=PaymentHistoryPage([], 0, 0))
     client.get_programs = AsyncMock(return_value=ProgramsSnapshot())
     client.get_energy_tracker_estimates = AsyncMock(side_effect=PGEGraphQLError("nope"))
     client.get_net_metering_details = AsyncMock(side_effect=PGEGraphQLError("nope"))
@@ -226,7 +230,7 @@ async def test_empty_net_metering_payload_keeps_previous_snapshot():
     )
     client = MagicMock()
     client.get_account_detail = AsyncMock(return_value=snap)
-    client.get_payment_history_page = AsyncMock(return_value=([], 0))
+    client.fetch_payment_history_page = AsyncMock(return_value=PaymentHistoryPage([], 0, 0))
     client.get_programs = AsyncMock(return_value=ProgramsSnapshot())
     client.get_energy_tracker_estimates = AsyncMock(side_effect=PGEGraphQLError("nope"))
     client.get_net_metering_details = AsyncMock(
@@ -284,7 +288,7 @@ async def test_empty_rate_compare_payload_keeps_previous_snapshot():
     )
     client = MagicMock()
     client.get_account_detail = AsyncMock(return_value=snap)
-    client.get_payment_history_page = AsyncMock(return_value=([], 0))
+    client.fetch_payment_history_page = AsyncMock(return_value=PaymentHistoryPage([], 0, 0))
     client.get_programs = AsyncMock(return_value=ProgramsSnapshot())
     client.get_energy_tracker_estimates = AsyncMock(side_effect=PGEGraphQLError("nope"))
     client.get_net_metering_details = AsyncMock(side_effect=PGEGraphQLError("nope"))
@@ -365,7 +369,7 @@ async def test_all_null_rate_compare_payload_keeps_previous_snapshot():
     )
     client = MagicMock()
     client.get_account_detail = AsyncMock(return_value=snap)
-    client.get_payment_history_page = AsyncMock(return_value=([], 0))
+    client.fetch_payment_history_page = AsyncMock(return_value=PaymentHistoryPage([], 0, 0))
     client.get_programs = AsyncMock(return_value=ProgramsSnapshot())
     client.get_energy_tracker_estimates = AsyncMock(side_effect=PGEGraphQLError("nope"))
     client.get_net_metering_details = AsyncMock(side_effect=PGEGraphQLError("nope"))
@@ -426,7 +430,7 @@ async def test_all_null_net_metering_payload_keeps_previous_snapshot():
     )
     client = MagicMock()
     client.get_account_detail = AsyncMock(return_value=snap)
-    client.get_payment_history_page = AsyncMock(return_value=([], 0))
+    client.fetch_payment_history_page = AsyncMock(return_value=PaymentHistoryPage([], 0, 0))
     client.get_programs = AsyncMock(return_value=ProgramsSnapshot())
     client.get_energy_tracker_estimates = AsyncMock(side_effect=PGEGraphQLError("nope"))
     client.get_net_metering_details = AsyncMock(
@@ -483,7 +487,7 @@ async def test_soft_fail_after_account_fetch_persists_warm_snapshots():
     )
     client = MagicMock()
     client.get_account_detail = AsyncMock(return_value=snap)
-    client.get_payment_history_page = AsyncMock(return_value=([], 0))
+    client.fetch_payment_history_page = AsyncMock(return_value=PaymentHistoryPage([], 0, 0))
     client.get_programs = AsyncMock(side_effect=RuntimeError("programs boom"))
     client.get_energy_tracker_estimates = AsyncMock(side_effect=PGEGraphQLError("nope"))
     client.get_net_metering_details = AsyncMock(side_effect=PGEGraphQLError("nope"))
@@ -512,3 +516,564 @@ async def test_soft_fail_after_account_fetch_persists_warm_snapshots():
     assert coord.billing_freshness.last_error == "programs boom"
     assert coord.import_store.account_snapshot is not None
     assert coord.import_store.account_snapshot["account_number"] == "0000000000"
+
+
+@pytest.mark.asyncio
+async def test_ledger_retry_resumes_after_imported_events():
+    coord = _coordinator()
+    events = [
+        LedgerEvent(LedgerEventType.PAYMENT, datetime(2026, 7, day, tzinfo=UTC), amount_paid=day)
+        for day in (5, 4, 3, 2, 1)
+    ]
+    fail_next = True
+
+    async def fetch(*args, offset, limit, **kwargs):
+        nonlocal fail_next
+        if offset == 2 and fail_next:
+            fail_next = False
+            raise PGEGraphQLError("page unavailable")
+        chunk = events[offset : offset + limit]
+        return PaymentHistoryPage(chunk, len(events), len(chunk))
+
+    client = MagicMock()
+    client.fetch_payment_history_page = AsyncMock(side_effect=fetch)
+    queued = []
+    imported = []
+    checkpoints = []
+    saved_store = None
+
+    async def drain(hass):
+        imported.extend(queued)
+        queued.clear()
+
+    async def save(hass, entry_id, store):
+        nonlocal saved_store
+        saved_store = store.to_dict()
+        checkpoints.append((store.billing_history_offset, list(imported)))
+
+    async def walk():
+        await _async_page_ledger(
+            MagicMock(),
+            coord,
+            client,
+            account_number=coord.account_id,
+            encrypted_account_number="enc-a",
+            encrypted_person_id="enc-p",
+            page_limit=2,
+            max_pages=10,
+        )
+
+    with (
+        patch(
+            "custom_components.pge_energy.billing_sync.async_import_ledger_events",
+            side_effect=lambda hass, key, account, page: queued.extend(page),
+        ),
+        patch("custom_components.pge_energy.billing_sync.async_wait_recorder_queue", side_effect=drain),
+        patch("custom_components.pge_energy.billing_sync.async_save_import_state", side_effect=save),
+    ):
+        with pytest.raises(PGEGraphQLError, match="page unavailable"):
+            await walk()
+        # Each page stops before its last hour, which the next request re-reads.
+        assert checkpoints == [(1, events[:1]), (2, events[:2])]
+        coord = _coordinator()
+        coord.import_store = ImportStoreData.from_dict(saved_store)
+        assert not coord.import_store.billing_history_complete
+        await walk()
+
+    calls = client.fetch_payment_history_page.await_args_list
+    assert calls[2].kwargs["offset"] == 2  # the failed request
+    assert calls[3].kwargs["offset"] == 2  # the retry resumes there
+    assert imported == events
+    assert checkpoints[-1] == (len(events), events)
+    assert coord.import_store.billing_history_complete
+
+
+@pytest.mark.asyncio
+async def test_ledger_keeps_same_hour_payments_in_one_import():
+    coord = _coordinator()
+    events = [
+        LedgerEvent(LedgerEventType.PAYMENT, datetime(2026, 7, day, tzinfo=UTC), amount_paid=amount)
+        for amount, day in enumerate((5, 4, 4, 4, 4, 3, 2), start=1)
+    ]
+
+    async def fetch(*args, offset, limit, **kwargs):
+        chunk = events[offset : offset + limit]
+        return PaymentHistoryPage(chunk, len(events), len(chunk))
+
+    client = MagicMock()
+    client.fetch_payment_history_page = AsyncMock(side_effect=fetch)
+    with (
+        patch("custom_components.pge_energy.billing_sync.async_import_ledger_events") as import_page,
+        patch("custom_components.pge_energy.billing_sync.async_wait_recorder_queue"),
+        patch("custom_components.pge_energy.billing_sync.async_save_import_state"),
+    ):
+        for _ in range(len(events)):
+            await _async_page_ledger(
+                MagicMock(),
+                coord,
+                client,
+                account_number=coord.account_id,
+                encrypted_account_number="enc-a",
+                encrypted_person_id="enc-p",
+                page_limit=2,
+                # Every request counts (fork issue 70): the four-row hour needs three.
+                max_pages=3,
+            )
+            if coord.import_store.billing_history_complete:
+                break
+    pages = [call.args[3] for call in import_page.await_args_list]
+    assert [event for page in pages for event in page] == events
+    assert any(all(event in page for event in events[1:5]) for page in pages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("Unauthorized", "GraphQL rejected the session as unauthenticated"),
+        ("Access denied", "GraphQL rejected the request as access denied"),
+        ("Invalid input", "GraphQL request failed (code BAD_USER_INPUT, field getAccountDetailList)"),
+    ],
+)
+async def test_billing_graphql_soft_failure_keeps_server_details_private(caplog, reason, expected):
+    coord = _coordinator()
+    private_values = ("user@example.com", "0000000000", "eyJmock.payload.signature")
+    error = {
+        "message": " ".join((reason, *private_values)),
+        "extensions": {"code": "BAD_USER_INPUT"},
+        "path": ["getAccountDetailList"],
+    }
+    session = MagicMock()
+    response = session.post.return_value.__aenter__.return_value
+    response.status = 200
+    response.json = AsyncMock(return_value={"errors": [error]})
+    with (
+        patch("custom_components.pge_energy.billing_sync.aiohttp_client.async_get_clientsession", return_value=session),
+        patch("custom_components.pge_energy.billing_sync.async_save_import_state") as save,
+    ):
+        await async_run_billing_sync(MagicMock(), coord)
+
+    assert save.await_args.args[2].billing_last_error == expected
+    assert coord.billing_freshness.last_error == expected
+    assert expected in caplog.text
+    for value in private_values:
+        assert value not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Ledger offset follows the rows the server sent (fork issue 70)
+# ---------------------------------------------------------------------------
+
+_LEDGER_BASE = datetime(2026, 7, 1, 12, tzinfo=UTC)
+
+
+def _ledger_rows(hours: list[int]) -> list[LedgerEvent]:
+    """Newest-first payments; ``hours[i]`` is how many hours row i is before the base."""
+    return [
+        LedgerEvent(
+            LedgerEventType.PAYMENT,
+            # Minutes only fall within the hour, newest first inside it.
+            _LEDGER_BASE - timedelta(hours=hour) + timedelta(minutes=59 - index % 60),
+            amount_paid=float(index + 1),
+        )
+        for index, hour in enumerate(hours)
+    ]
+
+
+class _FakeLedgerServer:
+    """Payment history behind ``fetch_payment_history_page``; ``None`` rows fail to parse."""
+
+    def __init__(self, rows, *, cap=None, fail_offsets=(), max_calls=200, total=None, empty_offsets=()):
+        self.rows = rows
+        self.cap = cap
+        # ``total`` overstates the feed when it is larger than the number of rows.
+        self.total = len(rows) if total is None else total
+        self.fail_offsets = set(fail_offsets)
+        # Offsets answered once with an empty page (a glitch), then normally.
+        self.empty_offsets = set(empty_offsets)
+        self.max_calls = max_calls
+        self.calls: list[int] = []
+
+    async def fetch(self, *args, offset, limit, **kwargs):
+        self.calls.append(offset)
+        if len(self.calls) > self.max_calls:
+            raise AssertionError("ledger walk did not end")
+        if offset in self.fail_offsets:
+            self.fail_offsets.discard(offset)
+            raise PGEGraphQLError("page unavailable")
+        if offset in self.empty_offsets:
+            self.empty_offsets.discard(offset)
+            return PaymentHistoryPage([], self.total, 0)
+        size = limit if self.cap is None else min(limit, self.cap)
+        chunk = self.rows[offset : offset + size]
+        events = [row for row in chunk if row is not None]
+        return PaymentHistoryPage(events, self.total, len(chunk))
+
+    def client(self):
+        client = MagicMock(spec=["fetch_payment_history_page"])
+        client.fetch_payment_history_page = AsyncMock(side_effect=self.fetch)
+        return client
+
+
+class _FakeLedgerRecorder:
+    """Replaces each (type, UTC hour) total per import, like ``_async_import_sum_series``."""
+
+    def __init__(self):
+        self.hours: dict[tuple[LedgerEventType, datetime], float] = {}
+        self.imports: list[list[LedgerEvent]] = []
+
+    async def import_events(self, hass, account_key, account_id, events):
+        self.imports.append(list(events))
+        batch: dict[tuple[LedgerEventType, datetime], float] = {}
+        for event in events:
+            key = (event.event_type, _floor_hour(event.date))
+            batch[key] = batch.get(key, 0.0) + event.amount_paid
+        self.hours.update(batch)
+
+    @property
+    def imported(self) -> list[LedgerEvent]:
+        return [event for page in self.imports for event in page]
+
+
+def _expected_hours(rows) -> dict[tuple[LedgerEventType, datetime], float]:
+    expected: dict[tuple[LedgerEventType, datetime], float] = {}
+    for event in rows:
+        if event is None:
+            continue
+        key = (event.event_type, _floor_hour(event.date))
+        expected[key] = expected.get(key, 0.0) + event.amount_paid
+    return expected
+
+
+class _LedgerHarness:
+    """Run ``_async_page_ledger`` repeatedly against one server, store, and recorder."""
+
+    def __init__(self, server: _FakeLedgerServer, *, store: ImportStoreData | None = None):
+        self.server = server
+        self.client = server.client()
+        self.recorder = _FakeLedgerRecorder()
+        self.store = store or ImportStoreData(account_key="keykeykeykeykeyk")
+        self.saved: list[tuple[int, bool]] = []
+        self.saved_empty_runs = self.store.billing_history_empty_runs
+        self.calls_per_run: list[int] = []
+
+    async def _save(self, hass, entry_id, store):
+        self.saved.append((store.billing_history_offset, store.billing_history_complete))
+        self.saved_empty_runs = store.billing_history_empty_runs
+
+    async def run(self, *, page_limit=15, max_pages=50):
+        coord = _coordinator()
+        coord.import_store = ImportStoreData.from_dict(self.store.to_dict())
+        before = len(self.server.calls)
+        try:
+            with (
+                patch(
+                    "custom_components.pge_energy.billing_sync.async_import_ledger_events",
+                    side_effect=self.recorder.import_events,
+                ),
+                patch("custom_components.pge_energy.billing_sync.async_wait_recorder_queue"),
+                patch("custom_components.pge_energy.billing_sync.async_save_import_state", side_effect=self._save),
+            ):
+                await _async_page_ledger(
+                    MagicMock(),
+                    coord,
+                    self.client,
+                    account_number=coord.account_id,
+                    encrypted_account_number="enc-a",
+                    encrypted_person_id="enc-p",
+                    page_limit=page_limit,
+                    max_pages=max_pages,
+                )
+        finally:
+            self.calls_per_run.append(len(self.server.calls) - before)
+            # Only what was saved survives into the next run.
+            if self.saved:
+                self.store.billing_history_offset, self.store.billing_history_complete = self.saved[-1]
+            self.store.billing_history_empty_runs = self.saved_empty_runs
+        return coord
+
+    async def run_until_complete(self, *, page_limit=15, max_pages=50, runs=20):
+        for _ in range(runs):
+            await self.run(page_limit=page_limit, max_pages=max_pages)
+            if self.store.billing_history_complete:
+                return
+        raise AssertionError("ledger history never completed")
+
+
+# 40 rows, newest first, with several same-hour runs (one straddles row 14/15).
+_HOURS_40 = [0, 1, 1, 2, 3, 4, 5, 5, 5, 6, 7, 8, 9, 10, 10, 10, 10, 11, 12, 13]
+_HOURS_40 += [14, 15, 16, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 26, 27, 28, 29, 30, 31]
+
+
+def _assert_each_event_once(recorder: _FakeLedgerRecorder, rows) -> None:
+    events = [row for row in rows if row is not None]
+    assert len(recorder.imported) == len(events)
+    assert {id(event) for event in recorder.imported} == {id(event) for event in events}
+    assert recorder.hours == _expected_hours(rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [15, 10])
+async def test_ledger_capped_pages_import_every_event_once(cap):
+    rows = _ledger_rows(_HOURS_40)
+    harness = _LedgerHarness(_FakeLedgerServer(rows, cap=cap))
+
+    await harness.run(page_limit=15, max_pages=50)
+
+    _assert_each_event_once(harness.recorder, rows)
+    assert harness.saved[-1] == (40, True)
+    # Requests never ask for more than the page size.
+    assert all(call.kwargs["limit"] == 15 for call in harness.client.fetch_payment_history_page.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_ledger_same_hour_across_page_boundary_imported_together():
+    rows = _ledger_rows(_HOURS_40)
+    harness = _LedgerHarness(_FakeLedgerServer(rows))
+
+    await harness.run(page_limit=15, max_pages=50)
+
+    straddling = rows[13:17]  # hour 10: rows 13 and 14 on page one, 15 and 16 on page two
+    assert {_floor_hour(event.date) for event in straddling} == {_floor_hour(rows[13].date)}
+    assert any(all(event in page for event in straddling) for page in harness.recorder.imports)
+    _assert_each_event_once(harness.recorder, rows)
+
+
+@pytest.mark.asyncio
+async def test_ledger_interrupted_walk_resumes_without_loss_or_double_count():
+    rows = _ledger_rows(_HOURS_40)
+    # With a cap of 10 the walk requests offsets 0, 9, 18, 27, 36; the third fails.
+    harness = _LedgerHarness(_FakeLedgerServer(rows, cap=10, fail_offsets={18}))
+
+    with pytest.raises(PGEGraphQLError, match="page unavailable"):
+        await harness.run(page_limit=15, max_pages=50)
+    assert not harness.store.billing_history_complete
+    resume = harness.store.billing_history_offset
+    assert resume == 18
+    assert harness.recorder.imported == rows[:18]
+
+    await harness.run(page_limit=15, max_pages=50)
+
+    assert harness.server.calls[harness.calls_per_run[0]] == resume
+    _assert_each_event_once(harness.recorder, rows)
+    assert harness.saved[-1] == (40, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hours", "malformed"),
+    [
+        # Malformed rows on pages one and two: nothing splits until the end.
+        (_HOURS_40, (12, 27)),
+        # Page one has a malformed row; page two is all the hour page one ends with.
+        (list(range(10)) + [50] * 25 + list(range(60, 80)), (3,)),
+    ],
+)
+async def test_ledger_unparsable_row_does_not_split_or_skip(hours, malformed):
+    rows: list[LedgerEvent | None] = list(_ledger_rows(hours))
+    for index in malformed:
+        rows[index] = None
+    harness = _LedgerHarness(_FakeLedgerServer(rows))
+
+    await harness.run(page_limit=15, max_pages=50)
+
+    _assert_each_event_once(harness.recorder, rows)
+    assert harness.saved[-1] == (len(rows), True)
+
+
+@pytest.mark.asyncio
+async def test_ledger_max_pages_counts_every_request_and_resumes_pending_rows():
+    # Rows 10..29 are one hour: page two (rows 10..24) cannot be split.
+    hours = list(range(10)) + [50] * 20 + list(range(60, 70))
+    rows = _ledger_rows(hours)
+    harness = _LedgerHarness(_FakeLedgerServer(rows))
+
+    await harness.run(page_limit=15, max_pages=2)
+    # Rows 0..9 imported; the hour starting at row 10 was pending when the budget ran out.
+    assert harness.calls_per_run == [2]
+    assert harness.recorder.imported == rows[:10]
+    assert harness.store.billing_history_offset == 10
+    assert not harness.store.billing_history_complete
+
+    await harness.run_until_complete(page_limit=15, max_pages=2)
+
+    assert all(calls <= 2 for calls in harness.calls_per_run)
+    _assert_each_event_once(harness.recorder, rows)
+    assert any(all(event in page for event in rows[10:30]) for page in harness.recorder.imports)
+
+
+@pytest.mark.asyncio
+async def test_ledger_whole_page_of_one_hour_then_more_of_it_then_other_hours():
+    hours = [7] * 15 + [7] * 6 + list(range(8, 27))
+    rows = _ledger_rows(hours)
+    harness = _LedgerHarness(_FakeLedgerServer(rows))
+
+    await harness.run(page_limit=15, max_pages=50)
+
+    _assert_each_event_once(harness.recorder, rows)
+    assert harness.recorder.imports[0][:21] == rows[:21]
+    assert harness.saved[-1] == (40, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [None, 15])
+async def test_ledger_complete_history_refresh_keeps_boundary_hour_total(cap):
+    rows = _ledger_rows(_HOURS_40)
+    store = ImportStoreData(account_key="keykeykeykeykeyk")
+    store.billing_history_offset = 40
+    store.billing_history_complete = True
+    harness = _LedgerHarness(_FakeLedgerServer(rows, cap=cap), store=store)
+    harness.recorder.hours = _expected_hours(rows)  # the full history is already imported
+
+    await harness.run(page_limit=15, max_pages=50)
+
+    assert harness.recorder.imports, "the newest page is refreshed"
+    assert harness.recorder.hours == _expected_hours(rows)
+    assert harness.saved == []  # a complete history keeps its checkpoint
+
+
+@pytest.mark.asyncio
+async def test_ledger_walk_continues_after_an_import_that_keeps_the_offset():
+    # Page one is one hour and page two another. Importing page one leaves the
+    # offset at page two (its hour may continue), which is progress: the walk
+    # fetches page two again and finishes the history in the same run.
+    hours = [3] * 15 + [4] * 15 + [5, 6, 7, 8, 9]
+    rows = _ledger_rows(hours)
+    harness = _LedgerHarness(_FakeLedgerServer(rows, max_calls=20))
+
+    await harness.run(page_limit=15, max_pages=1000)
+
+    assert harness.calls_per_run == [4]
+    _assert_each_event_once(harness.recorder, rows)
+    assert harness.saved[-1] == (35, True)
+
+
+# ---------------------------------------------------------------------------
+# An empty page before the reported total is not the end of the feed (issue 73)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_ledger_empty_page_mid_history_ends_run_incomplete_and_next_run_finishes():
+    rows = _ledger_rows(_HOURS_40)
+    # Page one ends inside hour 10 (rows 13..16), so the walk asks for offset 13 next.
+    harness = _LedgerHarness(_FakeLedgerServer(rows, empty_offsets={13}))
+
+    await harness.run(page_limit=15, max_pages=50)
+
+    assert not harness.store.billing_history_complete
+    assert harness.store.billing_history_offset == 13
+    assert harness.store.billing_history_empty_runs == 1
+    assert harness.recorder.imported == rows[:13]
+    assert harness.calls_per_run == [2]  # the run stops on the empty page
+
+    await harness.run(page_limit=15, max_pages=50)
+
+    assert harness.store.billing_history_complete
+    assert harness.store.billing_history_empty_runs == 0
+    _assert_each_event_once(harness.recorder, rows)
+    assert harness.saved[-1] == (40, True)
+
+
+@pytest.mark.asyncio
+async def test_ledger_empty_page_keeps_pending_rows_unimported():
+    # Page one is one hour, so it stays pending; the second request is empty.
+    rows = _ledger_rows([5] * 15 + list(range(6, 26)))
+    harness = _LedgerHarness(_FakeLedgerServer(rows, empty_offsets={15}))
+
+    await harness.run(page_limit=15, max_pages=50)
+
+    assert harness.recorder.imports == []
+    assert harness.store.billing_history_offset == 0
+    assert not harness.store.billing_history_complete
+
+    await harness.run_until_complete()
+
+    _assert_each_event_once(harness.recorder, rows)
+
+
+@pytest.mark.asyncio
+async def test_ledger_overstated_total_completes_on_the_third_run_with_one_warning(caplog):
+    rows = _ledger_rows(_HOURS_40)
+    harness = _LedgerHarness(_FakeLedgerServer(rows, total=50))
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.pge_energy.billing_sync"):
+        await harness.run()
+        assert not harness.store.billing_history_complete
+        assert harness.store.billing_history_empty_runs == 1
+        await harness.run()
+        assert not harness.store.billing_history_complete
+        assert harness.store.billing_history_empty_runs == 2
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        await harness.run()
+
+    assert harness.store.billing_history_complete
+    assert harness.store.billing_history_empty_runs == 0
+    assert harness.saved[-1] == (40, True)
+    _assert_each_event_once(harness.recorder, rows)
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "40" in message and "50" in message
+    assert "keykey" not in message
+
+
+@pytest.mark.asyncio
+async def test_ledger_empty_run_counter_resets_after_a_run_that_imports():
+    rows = _ledger_rows(_HOURS_40)
+    store = ImportStoreData(account_key="keykeykeykeykeyk")
+    store.billing_history_empty_runs = 2  # two earlier runs ended on an empty page
+    harness = _LedgerHarness(_FakeLedgerServer(rows, empty_offsets={13}), store=store)
+
+    await harness.run()
+
+    # This run imported rows, so the earlier count is gone; its own empty page is the first.
+    assert harness.recorder.imported == rows[:13]
+    assert harness.store.billing_history_empty_runs == 1
+    assert not harness.store.billing_history_complete
+
+    await harness.run()
+
+    assert harness.store.billing_history_empty_runs == 0
+    assert harness.store.billing_history_complete
+    _assert_each_event_once(harness.recorder, rows)
+
+
+@pytest.mark.asyncio
+async def test_ledger_empty_history_is_a_normal_end(caplog):
+    harness = _LedgerHarness(_FakeLedgerServer([]))
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.pge_energy.billing_sync"):
+        await harness.run()
+
+    assert harness.saved[-1] == (0, True)
+    assert harness.store.billing_history_empty_runs == 0
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.asyncio
+async def test_ledger_complete_history_refresh_tolerates_an_empty_response():
+    rows = _ledger_rows(_HOURS_40)
+    store = ImportStoreData(account_key="keykeykeykeykeyk")
+    store.billing_history_offset = 40
+    store.billing_history_complete = True
+    harness = _LedgerHarness(_FakeLedgerServer(rows, empty_offsets={0}), store=store)
+    harness.recorder.hours = _expected_hours(rows)
+
+    await harness.run()
+
+    assert harness.recorder.imports == []
+    assert harness.saved == []  # nothing is written for a completed history
+    assert harness.store.billing_history_complete
+    assert harness.store.billing_history_empty_runs == 0
+
+
+def test_import_store_without_the_empty_run_counter_loads():
+    data = ImportStoreData(account_key="keykeykeykeykeyk").to_dict()
+    assert data["billing_history_empty_runs"] == 0
+    del data["billing_history_empty_runs"]
+    assert ImportStoreData.from_dict(data).billing_history_empty_runs == 0
+
+    data["billing_history_empty_runs"] = 2
+    assert ImportStoreData.from_dict(data).billing_history_empty_runs == 2
+    assert ImportStoreData.from_dict({**data, "billing_history_empty_runs": None}).billing_history_empty_runs == 0

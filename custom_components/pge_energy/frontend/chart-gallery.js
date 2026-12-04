@@ -12,10 +12,9 @@ import {
   createRidgeline,
   createSankey,
   createThemeRiver,
-  createTreemap,
   createWaterfall,
-} from "./charts.js?v=0.12.22";
-import { billFamilyColors, todColors } from "./theme.js?v=0.12.22";
+} from "./charts.js?v=0.13.0";
+import { todColors } from "./theme.js?v=0.13.0";
 import {
   estimatePlanCostSeries,
   fetchStatisticSeries,
@@ -26,7 +25,7 @@ import {
   TOD_PERIOD_LABELS,
   todPeriodForPacific,
   isTodOffPeakDay,
-} from "./data.js?v=0.12.22";
+} from "./data.js?v=0.13.0";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const HOURS = Array.from({ length: 24 }, (_, hour) => String(hour).padStart(2, "0"));
@@ -906,7 +905,8 @@ function hideFigure(panel, id, hidden) {
   if (figure) figure.hidden = hidden;
 }
 
-export async function renderPdfSolar(panel, fns) {
+/** Duck curves for accounts that export power: import and export by hour, and by month. */
+export async function renderSolarCharts(panel, fns) {
   const stamp = galleryStamp(panel);
   const mount = (id, factory) => mountHost(panel, id, factory, stamp);
   if (!panel._account) return;
@@ -961,118 +961,6 @@ export async function renderPdfSolar(panel, fns) {
       }),
     );
   }
-
-  const slot = panel.shadowRoot?.getElementById("chart-pdf-slot");
-  if (!slot) return;
-  const ids = panel._account.bill_pdf_statistic_ids || {};
-  const fetched = await Promise.all(
-    Object.entries(ids).map(async ([key, statisticId]) => {
-      if (!statisticId) return [key, { xs: [], values: [] }];
-      const series = await fetchStatisticSeries(panel._hass, statisticId, {
-        start: new Date("2019-01-01T00:00:00.000Z"),
-        end,
-        period: "hour",
-        maxPoints: Infinity,
-      });
-      return [key, { xs: series.xs || [], values: series.values || [] }];
-    }),
-  );
-  if (galleryStale(panel, stamp)) return;
-  const byTs = new Map();
-  let any = false;
-  for (const [key, series] of fetched) {
-    for (const row of sparseChanges(series, { keepZero: true })) {
-      any = true;
-      const statement = byTs.get(row.ts) || { ts: row.ts };
-      statement[key] = row.value;
-      byTs.set(row.ts, statement);
-    }
-  }
-  if (!any) {
-    panel._disposeHostCharts(slot);
-    slot.replaceChildren();
-    return;
-  }
-  panel._disposeHostCharts(slot);
-  panel._billAnatomyMode = panel._billAnatomyMode || "dollars";
-  slot.innerHTML = panel._pdfGalleryHtml();
-  slot.querySelectorAll("[data-bill-mode]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      panel._billAnatomyMode = btn.dataset.billMode === "percent" ? "percent" : "dollars";
-      void renderPdfSolar(panel, fns);
-    });
-  });
-  const statements = [...byTs.values()].sort((a, b) => a.ts - b.ts);
-  const anatomy = fns.billAnatomyRows(statements);
-  const labels = anatomy.map((row) => pacificYmd(new Date(row.ts * 1000)));
-  const familyKeys = ["basic", "energyUse", "delivery", "taxes", "other"];
-  const familyLabels = ["Basic", "Energy use", "Delivery", "Taxes", "Other"];
-  await mount( "chart-bill-anatomy", (host) => {
-    const family = billFamilyColors(host);
-    return createGalleryChart(host, {
-      categories: labels,
-      yName: panel._billAnatomyMode === "percent" ? "Share" : "Dollars",
-      percent: panel._billAnatomyMode === "percent",
-      series: familyKeys.map((key, index) => ({
-        name: familyLabels[index],
-        values: panel._billAnatomyMode === "percent"
-          ? statements.map((row) => fns.lineItemShares(row).find((share) => share.key === key)?.share ?? null)
-          : anatomy.map((row) => row[key]),
-        type: "bar",
-        stack: "bill",
-        color: family[key],
-      })),
-    });
-  });
-  const slices = fns.treemapSlices(statements);
-  await mount( "chart-treemap", (host) => {
-    const family = billFamilyColors(host);
-    return createTreemap(host, {
-      data: slices.map((slice) => ({
-        name: slice.label,
-        value: slice.value,
-        itemStyle: { color: family[slice.key] },
-      })),
-    });
-  });
-  const latest = statements[statements.length - 1];
-  await mount( "chart-waterfall", (host) =>
-    createWaterfall(host, {
-      unit: "$",
-      steps: fns.waterfallSteps(latest).map((step, index, all) => ({
-        label: step.label,
-        value: step.value,
-        total: index === all.length - 1,
-      })),
-    }),
-  );
-  await mount( "chart-fixed-variable", (host) =>
-    createGalleryChart(host, {
-      categories: labels,
-      yName: "Dollars",
-      series: familyKeys.map((key, index) => ({
-        name: familyLabels[index],
-        values: anatomy.map((row) => row[key]),
-        type: "bar",
-        stack: "fixed",
-      })),
-    }),
-  );
-  await mount( "chart-line-mix", (host) => {
-    const family = billFamilyColors(host);
-    return createGalleryChart(host, {
-      categories: labels,
-      yName: "Share",
-      percent: true,
-      series: familyKeys.map((key, index) => ({
-        name: familyLabels[index],
-        values: statements.map((row) => fns.lineItemShares(row).find((share) => share.key === key)?.share ?? null),
-        type: "bar",
-        stack: "share",
-        color: family[key],
-      })),
-    });
-  });
 }
 
 const SHIFT_PRESETS = {

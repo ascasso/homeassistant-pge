@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 import aiohttp
 
@@ -40,10 +39,29 @@ from .exceptions import (
     PGERateLimitError,
     PGESchemaError,
 )
+from .graphql_errors import (
+    _classify_graphql_errors,
+    _sanitize_error_text,
+)
+from .graphql_errors import (
+    _graphql_authentication_reason as _graphql_authentication_reason,
+)
+from .graphql_errors import (
+    _graphql_authorization_reason as _graphql_authorization_reason,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=5, sock_connect=5)
+
+
+class PaymentHistoryPage(NamedTuple):
+    """One payment history response: parsed events, server total, raw row count."""
+
+    events: list[LedgerEvent]
+    total: int
+    row_count: int
+
 
 # Portal-style origin (account/bill/programs calls originate from the main
 # portal SPA, not the usage widget).
@@ -303,13 +321,6 @@ def _parse_retry_after(value: str | None, *, default: float = 60.0, cap: float =
     return min(cap, max(0.0, delay))
 
 
-def _sanitize_error_text(text: str, *, limit: int = 200) -> str:
-    """Strip likely account/person identifiers before logging."""
-    cleaned = re.sub(r"\b\d{8,12}\b", "[id]", text)
-    cleaned = re.sub(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[jwt]", cleaned)
-    return cleaned[:limit]
-
-
 def _safe_float(value: Any) -> float | None:
     """Coerce a GraphQL scalar (number or currency-ish string) to float."""
     if value is None:
@@ -438,16 +449,6 @@ def _select_account(
     )
 
 
-def _classify_graphql_errors(errors: list[dict[str, Any]]) -> None:
-    messages = " | ".join(str(e.get("message", e)) for e in errors)
-    joined = messages.lower()
-    if any(x in joined for x in ("unauthoriz", "unauthenticated", "token", "auth")):
-        raise PGEAuthenticationError(f"GraphQL auth error: {messages}")
-    if any(x in joined for x in ("forbidden", "not allowed", "access denied")):
-        raise PGEAuthorizationError(f"GraphQL authorization error: {messages}")
-    raise PGEGraphQLError(f"GraphQL errors: {messages}", errors)
-
-
 class PGEBillingApiClient:
     """GraphQL client for PGE account/billing/programs data.
 
@@ -518,7 +519,7 @@ class PGEBillingApiClient:
                     if resp.status == 401:
                         if not renewed:
                             renewed = True
-                            await self._auth_manager.force_renew()
+                            await self._auth_manager.force_renew(rejected_token=token)
                             continue
                         raise PGEAuthenticationError("Token expired or invalid")
                     if resp.status == 403:
@@ -553,6 +554,8 @@ class PGEBillingApiClient:
                 continue
             else:
                 hosts.mark_success(origin, reason="billing request succeeded")
+                if not data.get("errors"):
+                    self._auth_manager.note_token_accepted(token)
                 if data.get("errors"):
                     _classify_graphql_errors(list(data["errors"]))
                 result = data.get("data")
@@ -669,7 +672,30 @@ class PGEBillingApiClient:
         limit: int = 15,
         offset: int = 0,
     ) -> tuple[list[LedgerEvent], int]:
-        """Return a server-paged ledger page plus totalDetailsRecords.
+        """Return a server-paged ledger page plus totalDetailsRecords."""
+        page = await self.fetch_payment_history_page(
+            encrypted_account_number,
+            encrypted_person_id,
+            account_number=account_number,
+            limit=limit,
+            offset=offset,
+        )
+        return page.events, page.total
+
+    async def fetch_payment_history_page(
+        self,
+        encrypted_account_number: str,
+        encrypted_person_id: str = "",
+        *,
+        account_number: str | None = None,
+        limit: int = 15,
+        offset: int = 0,
+    ) -> PaymentHistoryPage:
+        """Return a server-paged ledger page, totalDetailsRecords, and the raw row count.
+
+        ``row_count`` is the number of rows the server sent, before parsing
+        drops malformed ones. A caller paging by offset must advance by it,
+        not by ``limit``: PGE may send fewer rows than requested (fork issue 70).
 
         Uses nested ``AccountDetail.paymentHistory`` (portal charge-summary
         op fails with opaque errors). Matches the bound account by encrypted
@@ -693,7 +719,7 @@ class PGEBillingApiClient:
         if isinstance(accounts, dict):
             accounts = [accounts]
         if not accounts:
-            return [], 0
+            return PaymentHistoryPage([], 0, 0)
         matched = _select_account(
             accounts,
             account_number=account_number,
@@ -701,6 +727,8 @@ class PGEBillingApiClient:
         )
         history = matched.get("paymentHistory") or {}
         rows = history.get("paymentHistoryDetails") or []
+        if not isinstance(rows, list):
+            rows = []
         total = int(history.get("totalDetailsRecords") or len(rows))
 
         events: list[LedgerEvent] = []
@@ -710,7 +738,7 @@ class PGEBillingApiClient:
             event = self._parse_ledger_event(row)
             if event is not None:
                 events.append(event)
-        return events, total
+        return PaymentHistoryPage(events, total, len(rows))
 
     def _parse_ledger_event(self, row: dict[str, Any]) -> LedgerEvent | None:
         event_date = _parse_date(row.get("date"))

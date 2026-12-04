@@ -10,9 +10,30 @@ Protocol notes for the unofficial Portland General Electric portal login chain u
    - `getAccountInfo` → encrypted person id + each group's `defaultAccount` number.
    - `getAccountDetailList` (`groupId: ALL_ACCTS`, `accountStatus: ACTIVE`) → full ACTIVE account list for the login, via a minimal document (`totalCount`, `accounts { accountNumber encryptedPersonId }`). Gated on `accountMeta.totalAccounts`: skipped when the group defaults already cover every account (single-account logins avoid the extra round-trip); unknown `totalAccounts` still enumerates.
    - Merge (union, defaults first) so non-default accounts on a shared login are selectable in config flow. Soft-fail transient detail-list errors and keep `getAccountInfo` defaults; MFA/CAPTCHA challenges on the detail-list call fail closed.
-4. Runtime renewal prefers password re-login when stored; falls back to `REFRESH_TOKEN_AUTH` only on recoverable credential auth errors (not throttle).
+4. Runtime renewal prefers password re-login when stored. When the Cognito password step fails, what happens next depends on the failure. Throttle and lockout, MFA, and CAPTCHA propagate without a second Cognito call. A definite password reject falls back to `REFRESH_TOKEN_AUTH` and is remembered (see Rejected password below). Any other refusal by the Cognito password step (a locked or disabled account, a risk block, an unclassified Cognito error) logs one warning with the integration-written cause and falls back to `REFRESH_TOKEN_AUTH` without being remembered, so the password is tried again at the next renewal. A failure after Cognito accepted the password (missing IdToken, Apigee token exchange, account discovery) propagates without a refresh, because a refresh would fail the same way.
 
-MFA / CAPTCHA challenges fail closed (`PGEMfaUnsupportedError` / `PGECaptchaUnsupportedError`).
+MFA / CAPTCHA challenges fail closed at setup and in the options flow (`PGEMfaUnsupportedError` / `PGECaptchaUnsupportedError`). A runtime poll that raises `PGECaptchaUnsupportedError` keeps already downloaded data and does not ask for the password again. That is containment, not CAPTCHA support. A usage 401 whose renewal returns MFA raises `ConfigEntryAuthFailed` and does not use the password soft-fail reauth.
+
+## Rejected password
+
+`PGEPasswordRejectedError` (a subclass of `PGEAuthenticationError`) marks a definite reject: sending the same password again cannot succeed and counts toward Cognito's password lockout. Only the `USER_PASSWORD_AUTH` call raises it, and only for these Cognito answers:
+
+| Cognito answer | Meaning |
+| --- | --- |
+| `NotAuthorizedException` / `"Incorrect username or password."` | Wrong password (or unknown user when the pool hides user existence) |
+| `UserNotFoundException` | No such user |
+| `PasswordResetRequiredException` | The password must be reset on the PGE site |
+| Challenge `NEW_PASSWORD_REQUIRED` | A new password must be set on the PGE site |
+
+Not a definite reject: `"Password attempts exceeded"` (stays a rate limit), throttle, MFA, CAPTCHA, a pre-authentication hook that reports a locked account (`UserLambdaValidationException` with "lock"), `NotAuthorizedException` for a disabled user or a sign-in blocked by Cognito's risk checks, any other Cognito error, and every failure after Cognito accepted the password. Rate limits, MFA, and CAPTCHA propagate as their own classes. A locked or disabled account, a risk block, and an unclassified Cognito error are plain `PGEAuthenticationError`: with a refresh credential the login continues on it (`password_rejected` stays false, no reauth prompt, data keeps flowing; a pre-authentication hook does not block the refresh flow), and without one the error propagates unchanged and the poll takes the ordinary authentication-failure path. If the refresh credential fails too, the error is a plain `PGEAuthenticationError` that keeps both causes, for example `PGE account appears locked; the refresh credential failed too: PGE refresh credential rejected`. A failure after Cognito accepted the password propagates without a refresh. In the `REFRESH_TOKEN_AUTH` flow `NotAuthorizedException` means the refresh token is invalid and is reported as `PGE refresh credential rejected`, never as a password reject.
+
+What the integration does after a definite reject:
+
+- `async_login_or_refresh` calls `on_password_rejected` as soon as Cognito rejects the password, then tries the refresh credential once and returns `password_rejected=True` on the result. The early call matters when the refresh ends in a connection error, a throttle, or a challenge: that error keeps its own type, and the reject is still remembered. Without a refresh credential the reject propagates. If the refresh credential fails too, it raises `PGEPasswordRejectedError` naming both failures, so the reject is never lost.
+- `PGEAuthManager` remembers the reject (`password_rejected` property) and stops sending the stored password: renewals use only the refresh credential, and with none left they raise `PGEPasswordRejectedError` without any network call.
+- The flag is persisted in the config entry data as `password_rejected` (an explicit `true`/`false`, because the entry merge cannot delete a key), so a restart does not send the rejected password again. The coordinator sets `PGEAuthManager.on_password_rejected` to its entry write, so the flag is saved the moment the reject is known, from a poll, a backfill, or a billing request alike. Setup passes it to the manager. The reauth flow and Configure → Update credentials write `false` after PGE accepts the new password, and their reload builds a manager that sends the new password.
+- The coordinator starts the reauth flow once and logs one WARNING naming the cause (entry id prefix only, no email, account number, or secret) while polls continue on the refresh credential. The reauth debounce is not reset by a refresh-credential token while the reject is remembered. When the refresh credential fails too, the poll takes the ordinary authentication-failure path: retained data stays, and the cause is in the log and sync status.
+- The setup, reauth, and Update credentials forms always validate the typed password without a refresh credential, so a wrong password there is still `invalid_auth`, whatever the edited entry remembers.
 
 Sanitized DEBUG diagnostics log discovery counts and account-number last-4 digits only (never full numbers, encrypted ids, or tokens).
 
@@ -41,10 +62,23 @@ Fixtures:
 
 - Cognito throttle / password-attempt lockout → `PGERateLimitError` (not `PGEAuthenticationError`).
 - No password→refresh InitiateAuth fallback on rate-limit (would amplify load).
-- Shared per-email cooldown in `hass.data[DOMAIN]["cognito_rate_limit_until"]` (default **60s** for `TooManyRequests`, **900s** for password-attempt lockout; cap 900s).
+- Shared per-email cooldown in the login budget under `hass.data["pge_energy_login_budget"]`, kept across an entry reload and saved in the import Store so a restart keeps it too (default **60s** for `TooManyRequests`, **900s** for password-attempt lockout; cap 900s).
 - Coordinator soft-fails with retained sensors; **does not** open reauth UI for Cognito rate-limit.
+- Ordinary poll authentication failures log `Authentication failed: <safe cause> [<exception class>]` and request one reauth flow until a later token acquisition clears the debounce. A token from the refresh credential does not clear it while a password reject is remembered (see Rejected password).
+- A poll CAPTCHA logs that re-entering the password will not clear the device challenge, keeps retained sensors, and raises `UpdateFailed` only when nothing has been downloaded. It does not reset an existing reauth debounce by itself.
+- Usage GraphQL authentication is classified to a fixed category (`unauthenticated`, rejected access token, or generic authentication). The server message is not copied into the exception, because it can contain emails, ids, tokens, or passwords.
 - Poll `update_interval` stretches to remaining cooldown when longer than the normal/catch-up schedule.
 - Concurrent `force_renew` waiters coalesce onto one Cognito login when a peer already replaced the token.
+- Renewals after a rejected token are limited by the login budget; see `ARCHITECTURE.md`, Login budget. A poll that the budget stops (`PGETokenRejectedError`) keeps retained data and does not request reauth, because the login itself worked.
+
+## Documentation status (checked 2026-12-02)
+
+A web search on that date found no PGE developer portal, API reference, or published schema for this API.
+
+- The API Evangelist listing ([apis.io](https://apis.io/apis/portland-general-electric/portland-general-electric-api/), [GitHub](https://github.com/api-evangelist/portland-general-electric)) is a third-party catalog entry, not PGE's. Its README says "This is not our API". It lists the base URL `https://api.portlandgeneral.com` but no endpoints, schema, or auth description, and the documentation host it names, `developer.portlandgeneral.com`, does not resolve (NXDOMAIN on public resolvers). Do not use it as a source.
+- `pge.com` and its Share My Data API belong to Pacific Gas and Electric in California, a different utility. Search results mix the two.
+
+Request shapes therefore come only from live capture and the portal's public assets.
 
 ## Related docs
 

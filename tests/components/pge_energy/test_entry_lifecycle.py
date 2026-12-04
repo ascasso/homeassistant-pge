@@ -12,6 +12,7 @@ from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_test_home_assistant,
@@ -40,6 +41,7 @@ from custom_components.pge_energy.coordinator import (
     clear_refresh_admission,
 )
 from custom_components.pge_energy.exceptions import PGEConnectionError
+from custom_components.pge_energy.options import resolve_polling_timedelta
 from custom_components.pge_energy.portal_auth import PortalAuthResult
 from custom_components.pge_energy.store import ImportStoreData
 
@@ -294,7 +296,7 @@ async def test_reload_refresh_circuit_breaker(monkeypatch, caplog):
         "custom_components.pge_energy.coordinator.resolve_polling_timedelta",
         lambda _entry: timedelta(hours=4),
     )
-    caplog.set_level(logging.ERROR, logger="custom_components.pge_energy.coordinator")
+    caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy.coordinator")
     coord = _make_coordinator("entry-loop")
     _arm_retained(coord)
     await coord._async_update_data()
@@ -306,7 +308,12 @@ async def test_reload_refresh_circuit_breaker(monkeypatch, caplog):
         assert payload["intervals"] == ["kept"]
         assert payload["stale"] is True
     assert coord.auth_manager.ensure_valid_token.await_count == 1
-    assert "PGE reload loop detected" in caplog.text
+    # This coordinator claimed the window itself, so no reload happened (fork
+    # issue 82): the deferral is DEBUG, not the reload-loop ERROR.
+    deferred = [r for r in caplog.records if "deferred by the reload breaker" in r.getMessage()]
+    assert len(deferred) == 9
+    assert {r.levelno for r in deferred} == {logging.DEBUG}
+    assert "PGE reload loop detected" not in caplog.text
 
     clock["now"] += 60
     await coord._async_update_data()
@@ -397,11 +404,11 @@ async def test_reload_refresh_post_setup_admits_once(monkeypatch, caplog):
         async def _refresh() -> None:
             refreshes.append(entry_id)
 
-        coord.async_config_entry_first_refresh = _refresh
+        coord.async_refresh = _refresh
         coord.async_start_tod = AsyncMock()
         coord.async_start_ptr = AsyncMock()
         coord.async_repair_dirty_if_needed = AsyncMock()
-        coord.async_repair_coarse_fine_if_needed = AsyncMock()
+        coord.async_migrate_coarse_provenance_if_needed = AsyncMock()
         coord.async_refresh_lifetime_totals = AsyncMock()
         hass.data[DOMAIN][entry_id] = coord
         return coord
@@ -411,6 +418,7 @@ async def test_reload_refresh_post_setup_admits_once(monkeypatch, caplog):
     with (
         patch("custom_components.pge_energy.async_cleanup_orphaned_billing_entity_mirrors", AsyncMock()),
         patch("custom_components.pge_energy.async_clear_bill_avg_temp_entity_statistics", AsyncMock()),
+        patch("custom_components.pge_energy.async_remove_bill_pdf_parse_artifacts", AsyncMock()),
         patch("custom_components.pge_energy.async_migrate_signed_usage_split", AsyncMock()),
         patch("custom_components.pge_energy._async_maybe_start_auto_backfill", AsyncMock()),
     ):
@@ -423,7 +431,9 @@ async def test_reload_refresh_post_setup_admits_once(monkeypatch, caplog):
         await _async_post_setup_body(hass, other_entry, other)
 
     assert refreshes == ["entry-setup", "entry-other"]
-    assert "PGE reload loop detected" in caplog.text
+    # Each of the nine later coordinators found the window claimed by an
+    # earlier one: a real reload, so each logs the ERROR.
+    assert caplog.text.count("PGE reload loop detected") == 9
     # Nine suppressed reloads of the first entry replace one timer; the other
     # entry was admitted and did not schedule one.
     assert len(scheduled) == 9
@@ -452,3 +462,185 @@ async def test_storage_cooldown_suppresses_poll(monkeypatch, caplog):
     assert "PGE reload loop detected" not in caplog.text
     assert timedelta(seconds=40) <= coord.update_interval <= timedelta(seconds=45)
     assert claim_refresh_admission("entry-stall") is True
+
+
+@pytest.mark.asyncio
+async def test_reload_loop_error_names_a_new_coordinator_only(monkeypatch, caplog):
+    """Fork issue 82: only a coordinator that did not claim the window logs the ERROR."""
+    clock = {"now": 50_000.0}
+    monkeypatch.setattr(
+        "custom_components.pge_energy.coordinator._monotonic",
+        lambda: clock["now"],
+    )
+    monkeypatch.setattr(
+        "custom_components.pge_energy.coordinator.resolve_polling_timedelta",
+        lambda _entry: timedelta(hours=4),
+    )
+    caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy.coordinator")
+    first = _make_coordinator("entry-claim")
+    _arm_retained(first)
+    await first._async_update_data()
+    assert first.auth_manager.ensure_valid_token.await_count == 1
+
+    # The same coordinator inside its own window: deferred, DEBUG only.
+    caplog.clear()
+    await first._async_update_data()
+    assert first.auth_manager.ensure_valid_token.await_count == 1
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (logging.DEBUG, "PGE refresh for entry-cl deferred by the reload breaker; next refresh in 60s"),
+    ]
+
+    # A replacement coordinator for the same entry (a reload) inside the window.
+    # The first one is gone, so nothing but the breaker's own record of the
+    # claim can tell the two apart.
+    del first
+    second = _make_coordinator("entry-claim")
+    _arm_retained(second)
+    caplog.clear()
+    await second._async_update_data()
+    second.auth_manager.ensure_valid_token.assert_not_awaited()
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (logging.ERROR, "PGE reload loop detected for entry-cl; next refresh in 60s"),
+    ]
+
+    # Once the window has passed, the replacement claims it and its own later
+    # polls are deferred quietly again.
+    clock["now"] += 60
+    await second._async_update_data()
+    assert second.auth_manager.ensure_valid_token.await_count == 1
+    caplog.clear()
+    await second._async_update_data()
+    assert "PGE reload loop detected" not in caplog.text
+    assert "deferred by the reload breaker" in caplog.text
+
+
+def _loaded_entry(hass) -> MockConfigEntry:
+    entry = _add_entry(hass)
+    entry.mock_state(hass, ConfigEntryState.LOADED)
+    return entry
+
+
+def _real_hass_coordinator(hass, entry) -> PGECoordinator:
+    auth = MagicMock()
+    auth.account_key = "keykeykeykeykeyk"
+    auth.auth_mode = AUTH_MODE_CREDENTIAL
+    auth.password_rejected = False
+    auth.ensure_valid_token = AsyncMock(return_value="tok")
+    auth.persistable_auth_data = MagicMock(return_value={CONF_BEARER_TOKEN: "tok"})
+    auth.cognito_rate_limit_remaining_seconds = MagicMock(return_value=0.0)
+    coord = PGECoordinator(hass, entry, auth, MagicMock())
+    coord._import_store = ImportStoreData(account_key="keykeykeykeykeyk")
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coord
+    return coord
+
+
+def _record_after_refresh_steps(coord: PGECoordinator, order: list[str]) -> list:
+    async def _migrate() -> None:
+        # The recorder read this await stands for is what let set-up finish
+        # before the first refresh (fork issue 82).
+        await asyncio.sleep(0)
+        order.append("migrate")
+
+    def _step(name: str) -> AsyncMock:
+        return AsyncMock(side_effect=lambda *args, **kwargs: order.append(name))
+
+    coord.async_migrate_coarse_provenance_if_needed = _migrate
+    coord.async_start_tod = AsyncMock()
+    coord.async_start_ptr = AsyncMock()
+    coord.async_repair_dirty_if_needed = _step("repair")
+    coord.async_refresh_lifetime_totals = AsyncMock()
+    return [
+        patch("custom_components.pge_energy.async_cleanup_orphaned_billing_entity_mirrors", AsyncMock()),
+        patch("custom_components.pge_energy.async_clear_bill_avg_temp_entity_statistics", AsyncMock()),
+        patch("custom_components.pge_energy.async_remove_bill_pdf_parse_artifacts", AsyncMock()),
+        patch("custom_components.pge_energy.async_migrate_signed_usage_split", AsyncMock()),
+        patch("custom_components.pge_energy._async_maybe_start_auto_backfill", _step("auto_backfill")),
+    ]
+
+
+async def test_post_setup_refreshes_when_the_entry_is_already_loaded(caplog):
+    """Fork issue 82: the background first refresh works after set-up has finished.
+
+    Home Assistant refuses ``async_config_entry_first_refresh`` once the entry
+    is LOADED, which it usually is by the time this background body gets there.
+    """
+    caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy")
+    async with async_test_home_assistant(load_registries=False) as hass:
+        entry = _loaded_entry(hass)
+        coord = _real_hass_coordinator(hass, entry)
+        order: list[str] = []
+
+        async def _poll() -> dict:
+            # The body's own claim covers this poll; it is not claimed twice.
+            assert coord._setup_refresh_claimed is True
+            coord._setup_refresh_claimed = False
+            order.append("poll")
+            return {"intervals": [], "failed_days": []}
+
+        coord._async_poll_usage = _poll
+        unsub = coord.async_add_listener(lambda: None)
+        patches = _record_after_refresh_steps(coord, order)
+        for p in patches:
+            p.start()
+        try:
+            await _async_post_setup_body(hass, entry, coord)
+        finally:
+            for p in patches:
+                p.stop()
+
+        assert entry.state is ConfigEntryState.LOADED
+        assert order == ["migrate", "poll", "repair", "auto_backfill"]
+        assert coord.last_update_success is True
+        assert coord.data == {"intervals": [], "failed_days": []}
+        # The refresh scheduled the next poll on the configured interval.
+        assert coord._unsub_refresh is not None
+        assert coord.update_interval == resolve_polling_timedelta(entry)
+        assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+        unsub()
+        await coord.async_shutdown()
+        await _stop_hass(hass)
+
+
+async def test_post_setup_auth_failure_stops_before_repair_and_backfill(caplog):
+    """A refused login in the first refresh: one ERROR, one reauth flow, no repair or backfill."""
+    from homeassistant.loader import DATA_COMPONENTS
+
+    from custom_components.pge_energy import config_flow as config_flow_module
+    from custom_components.pge_energy.exceptions import PGEAuthenticationError
+
+    caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy")
+    async with async_test_home_assistant(load_registries=False) as hass:
+        # Run the integration's real reauth flow, as an installed integration
+        # whose config flow module Home Assistant has already imported.
+        hass.data[DATA_COMPONENTS][f"{DOMAIN}.config_flow"] = config_flow_module
+        entry = _loaded_entry(hass)
+        coord = _real_hass_coordinator(hass, entry)
+        coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=PGEAuthenticationError("refused"))
+        order: list[str] = []
+        unsub = coord.async_add_listener(lambda: None)
+        patches = _record_after_refresh_steps(coord, order)
+        for p in patches:
+            p.start()
+        try:
+            await _async_post_setup_body(hass, entry, coord)
+            await hass.async_block_till_done()
+        finally:
+            for p in patches:
+                p.stop()
+
+        assert order == ["migrate"]
+        assert coord.last_update_success is False
+        assert coord._reauth_requested is True
+        flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN, include_uninitialized=True)
+        assert [f["context"]["source"] for f in flows] == ["reauth"]
+        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+        assert errors == [
+            "Authentication failed while fetching pge_energy data: "
+            "Authentication failed: refused [PGEAuthenticationError]"
+        ]
+        # As before, a refused login does not schedule the next poll; the
+        # reauth flow reloads the entry.
+        assert coord._unsub_refresh is None
+        unsub()
+        await coord.async_shutdown()
+        await _stop_hass(hass)
