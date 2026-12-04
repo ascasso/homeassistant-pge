@@ -16,6 +16,7 @@ import {
   TOD_PERIODS,
   accountingPlan,
   aggregateEstimatedCostSeries,
+  basicRateAt,
   bucketTodByPeriod,
   clampToPublishedEnd,
   computeTodPlanCompare,
@@ -61,6 +62,7 @@ import {
   sumStatisticChange,
   todHolidays,
   todPeriodForPacific,
+  todRateAt,
   todWeekDays,
 } from "./data.js?v=0.13.0";
 import {
@@ -1078,7 +1080,7 @@ details.usage-accounting > summary,
 details.usage-rollup > summary,
 details.sync-gaps-panel > summary,
 details.chart-gallery > summary,
-details.tariff-status-block > summary,
+details.tod-rates-used > summary,
 details.diagnostics > summary,
 details.tod-holidays > summary,
 details.tod-compare-math > summary {
@@ -1098,7 +1100,7 @@ details.usage-accounting > summary::-webkit-details-marker,
 details.usage-rollup > summary::-webkit-details-marker,
 details.sync-gaps-panel > summary::-webkit-details-marker,
 details.chart-gallery > summary::-webkit-details-marker,
-details.tariff-status-block > summary::-webkit-details-marker,
+details.tod-rates-used > summary::-webkit-details-marker,
 details.diagnostics > summary::-webkit-details-marker,
 details.tod-holidays > summary::-webkit-details-marker,
 details.tod-compare-math > summary::-webkit-details-marker { display: none; }
@@ -1106,7 +1108,7 @@ details.usage-accounting > summary::marker,
 details.usage-rollup > summary::marker,
 details.sync-gaps-panel > summary::marker,
 details.chart-gallery > summary::marker,
-details.tariff-status-block > summary::marker,
+details.tod-rates-used > summary::marker,
 details.diagnostics > summary::marker,
 details.tod-holidays > summary::marker,
 details.tod-compare-math > summary::marker { content: ""; }
@@ -1114,7 +1116,7 @@ details.usage-accounting > summary::before,
 details.usage-rollup > summary::before,
 details.sync-gaps-panel > summary::before,
 details.chart-gallery > summary::before,
-details.tariff-status-block > summary::before,
+details.tod-rates-used > summary::before,
 details.diagnostics > summary::before,
 details.tod-holidays > summary::before,
 details.tod-compare-math > summary::before {
@@ -1129,7 +1131,7 @@ details.usage-accounting[open] > summary::before,
 details.usage-rollup[open] > summary::before,
 details.sync-gaps-panel[open] > summary::before,
 details.chart-gallery[open] > summary::before,
-details.tariff-status-block[open] > summary::before,
+details.tod-rates-used[open] > summary::before,
 details.diagnostics[open] > summary::before,
 details.tod-holidays[open] > summary::before,
 details.tod-compare-math[open] > summary::before { content: "›"; transform: rotate(90deg); }
@@ -1137,7 +1139,7 @@ details.usage-accounting > summary:hover,
 details.usage-rollup > summary:hover,
 details.sync-gaps-panel > summary:hover,
 details.chart-gallery > summary:hover,
-details.tariff-status-block > summary:hover,
+details.tod-rates-used > summary:hover,
 details.diagnostics > summary:hover {
   color: var(--primary-color);
   background: color-mix(
@@ -1150,7 +1152,7 @@ details.usage-accounting > summary:hover::before,
 details.usage-rollup > summary:hover::before,
 details.sync-gaps-panel > summary:hover::before,
 details.chart-gallery > summary:hover::before,
-details.tariff-status-block > summary:hover::before,
+details.tod-rates-used > summary:hover::before,
 details.diagnostics > summary:hover::before { color: var(--primary-color); }
 .rollup-title {
   display: block;
@@ -1160,9 +1162,8 @@ details.diagnostics > summary:hover::before { color: var(--primary-color); }
 }
 details.usage-accounting > summary .rollup-title,
 details.chart-gallery > summary .rollup-title,
-details.tariff-status-block > summary .rollup-title,
+details.tod-rates-used > summary .rollup-title,
 details.diagnostics > summary .rollup-title { font-size: 1.1rem; }
-details.tariff-status-block > summary .badge { margin-left: 8px; vertical-align: middle; }
 .rollup-caption {
   display: block;
   grid-column: 2;
@@ -1311,8 +1312,6 @@ details.usage-accounting .usage-accounting-body { padding: 0 0 4px; }
   .tod-day-full { display: none; }
   .tod-day-short { display: inline; }
   .tod-hour:not(:nth-child(3n + 2)) { visibility: hidden; }
-  .tariff-status-block .tod-table th:last-child,
-  .tariff-status-block .tod-table td:last-child { display: none; }
   .tod-usage .tod-table th:nth-child(5),
   .tod-usage .tod-table td:nth-child(5) { display: none; }
   details.tod-compare-math .tod-table thead { display: none; }
@@ -1446,7 +1445,7 @@ details.usage-accounting .usage-accounting-body { padding: 0 0 4px; }
   details.usage-rollup > summary,
   details.sync-gaps-panel > summary,
   details.chart-gallery > summary,
-  details.tariff-status-block > summary,
+  details.tod-rates-used > summary,
   details.diagnostics > summary {
     padding: 10px 12px;
     min-height: 44px;
@@ -1657,8 +1656,29 @@ section.chapter.explore-more > .fig-wide { grid-column: 1 / -1; }
     min-width: 0;
   }
   .tod-range .range-label { display: none; }
-  details.tariff-status-block { margin-top: 20px; }
+  details.tod-rates-used { margin-top: 20px; }
+  .tod-rates-body { padding: 0 12px 4px; }
+  .tod-rates-body .tod-table { margin-top: 0; }
+  .tod-rates-body .tod-table td:first-child { white-space: nowrap; }
+  .tod-rates-sources {
+    margin: 10px 0 0; padding-left: 1.2rem; display: grid; gap: 4px;
+    font-size: 0.82rem; color: var(--secondary-text-color); overflow-wrap: anywhere;
+  }
+  .tod-rates-sources a { color: var(--primary-color); }
+  .tod-rates-note { margin: 10px 0 0; font-size: 0.82rem; }
+  @container pge (max-width: 640px) {
+    .tod-rates-body { padding: 0 4px 4px; }
+    .tod-rates-body .tod-table th,
+    .tod-rates-body .tod-table td { padding: 6px 4px; }
+  }
 `;
+
+/** Labels for `rate_source` / `basic_rate_source` / `basic_comparison_source`. */
+const TOD_RATE_SOURCE_LABELS = {
+  override: "manual override",
+  catalog: "PGE rates (bundled)",
+  default: "offline defaults",
+};
 
 /** Daily calendars read every retained day, not the Usage chip. */
 const HEATMAP_HISTORY_START = new Date(Date.UTC(2000, 0, 1));
@@ -2475,12 +2495,7 @@ class PgeEnergyPanel extends HTMLElement {
     const period = tod.period || "off_peak";
     const rateUsd = Number(tod.rates?.[period]);
     const rateCents = Number.isFinite(rateUsd) ? rateUsd * 100 : null;
-    const sourceLabels = {
-      override: "manual override",
-      portal: "PGE",
-      default: "offline defaults",
-    };
-    const sourceLabel = sourceLabels[tod.rate_source] || tod.rate_source || "—";
+    const sourceLabel = TOD_RATE_SOURCE_LABELS[tod.rate_source] || tod.rate_source || "—";
     const fetched = tod.portal_fetched_at
       ? ` · updated ${this._fmtDate(tod.portal_fetched_at)}`
       : "";
@@ -2507,11 +2522,10 @@ class PgeEnergyPanel extends HTMLElement {
     const sourceHint = `Live rate: ${sourceLabel}${fetched}`;
     this._ensureTodRangeKey();
 
-    // Catalog data from the domain tariff updater (effective-dated).
+    // Effective-dated rate catalog bundled with each release (issue 50).
     const catalogs = tod.catalogs || {};
     const todCatalog = catalogs.tod || [];
     const basicCatalog = catalogs.basic || [];
-    const tariffStatus = tod.tariff_status || {};
     const hasCatalog = todCatalog.length > 0 && basicCatalog.length > 0;
 
     let usageHtml = "";
@@ -2606,7 +2620,6 @@ class PgeEnergyPanel extends HTMLElement {
               windowLabel: formatRangeLabel(window.start, window.end),
               todCatalog,
               basicCatalog,
-              tariffStatus,
               overrideRates: tod.override_rates || null,
               overrideScope: tod.override_scope || null,
               basicComparisonRate: tod.basic_comparison_rate,
@@ -2700,7 +2713,7 @@ class PgeEnergyPanel extends HTMLElement {
         ${usageHtml}
         ${savingsHtml}
       </div>
-      ${this._tariffStatusHtml(tariffStatus, todCatalog, basicCatalog)}
+      ${this._todRatesUsedHtml(todCatalog, basicCatalog)}
       </section>
       ${this._todGalleryHtml()}
     `;
@@ -5828,12 +5841,7 @@ class PgeEnergyPanel extends HTMLElement {
     const period = tod.period || "off_peak";
     const rateUsd = Number(tod.rates?.[period]);
     const rateCents = Number.isFinite(rateUsd) ? rateUsd * 100 : null;
-    const sourceLabels = {
-      override: "manual override",
-      portal: "PGE",
-      default: "offline defaults",
-    };
-    const sourceLabel = sourceLabels[tod.rate_source] || tod.rate_source || "—";
+    const sourceLabel = TOD_RATE_SOURCE_LABELS[tod.rate_source] || tod.rate_source || "—";
     const fetched = tod.portal_fetched_at
       ? ` · updated ${this._fmtDate(tod.portal_fetched_at)}`
       : "";
@@ -5860,11 +5868,10 @@ class PgeEnergyPanel extends HTMLElement {
     const sourceHint = `Live rate: ${sourceLabel}${fetched}`;
     this._ensureTodRangeKey();
 
-    // Catalog data from the domain tariff updater (effective-dated).
+    // Effective-dated rate catalog bundled with each release (issue 50).
     const catalogs = tod.catalogs || {};
     const todCatalog = catalogs.tod || [];
     const basicCatalog = catalogs.basic || [];
-    const tariffStatus = tod.tariff_status || {};
     const hasCatalog = todCatalog.length > 0 && basicCatalog.length > 0;
 
     let usageHtml = "";
@@ -5962,7 +5969,6 @@ class PgeEnergyPanel extends HTMLElement {
               windowLabel: formatRangeLabel(window.start, window.end),
               todCatalog,
               basicCatalog,
-              tariffStatus,
               overrideRates: tod.override_rates || null,
               overrideScope: tod.override_scope || null,
               basicComparisonRate: tod.basic_comparison_rate,
@@ -6058,7 +6064,7 @@ class PgeEnergyPanel extends HTMLElement {
         ${usageHtml}
         ${savingsHtml}
       </div>
-      ${this._tariffStatusHtml(tariffStatus, todCatalog, basicCatalog)}
+      ${this._todRatesUsedHtml(todCatalog, basicCatalog)}
       </section>
       ${this._todGalleryHtml()}
     `;
@@ -6068,42 +6074,91 @@ class PgeEnergyPanel extends HTMLElement {
     await this._softGallery(() => this._renderTodGallery());
   }
 
-  _tariffStatusHtml(status, todCatalog, basicCatalog) {
-    const hasData = todCatalog.length > 0 || basicCatalog.length > 0;
-    const lastAttempt = status.last_attempt ? this._fmtDate(status.last_attempt) : "never";
-    const lastSuccess = status.last_success ? this._fmtDate(status.last_success) : "never";
-    const isStale = status.is_stale;
-    const hasStatus = status.last_attempt || status.last_success || status.is_stale !== undefined;
-    const lastError = status.last_error || null;
-    const catalogState = !hasStatus ? "unknown" : isStale ? "stale" : "current";
-    const statusBadge = !hasStatus ? `<span class="badge unknown">unknown</span>` : isStale ? `<span class="badge off">stale</span>` : `<span class="badge on">current</span>`;
-    const effectiveRow = todCatalog.length > 0 ? todCatalog[todCatalog.length - 1] : null;
-    const effectiveFrom = effectiveRow?.effective_from || null;
-    const periodLabel = effectiveFrom ? ` effective ${this._escape(effectiveFrom)}` : "";
-    const catalogTitle = effectiveFrom
-      ? `Catalog: ${catalogState} (effective ${effectiveFrom})`
-      : `Catalog: ${catalogState}`;
+  /**
+   * Static "Rates used" disclosure (issue 50): the bundled effective-dated
+   * catalog rows the local TOD and Basic estimates price with. Newest first;
+   * empty string (block hidden) when the payload carries no catalog rows.
+   */
+  _todRatesUsedHtml(todCatalog, basicCatalog) {
+    const isRow = (row) =>
+      row != null && typeof row === "object" && typeof row.effective_from === "string" && row.effective_from !== "";
+    const todRows = Array.isArray(todCatalog) ? todCatalog.filter(isRow) : [];
+    const basicRows = Array.isArray(basicCatalog) ? basicCatalog.filter(isRow) : [];
+    if (!todRows.length && !basicRows.length) return "";
+    const dates = [...new Set([...todRows, ...basicRows].map((row) => row.effective_from))].sort().reverse();
+    const cents = (value) => {
+      const n = Number(value);
+      return value == null || !Number.isFinite(n) ? "—" : this._fmt(n * 100, "");
+    };
+    const rows = dates
+      .map((ymd) => {
+        const todRow = todRateAt(ymd, todRows);
+        const basicRow = basicRateAt(ymd, basicRows);
+        return `<tr>
+          <td>${this._escape(ymd)}</td>
+          ${TOD_PERIODS.map((p) => `<td class="num">${cents(todRow?.[p])}</td>`).join("")}
+          <td class="num">${cents(basicRow?.rate)}</td>
+        </tr>`;
+      })
+      .join("");
+    const sources = [];
+    for (const ymd of dates) {
+      for (const [label, list] of [["Time of Day", todRows], ["Basic", basicRows]]) {
+        for (const row of list) {
+          if (row.effective_from !== ymd) continue;
+          const html = this._todRateSourceHtml(row.source);
+          if (html) sources.push(`<li>${this._escape(ymd)} ${label}: ${html}</li>`);
+        }
+      }
+    }
     return `
-      <details class="tariff-status-block" data-persist="tariff_status"${this._detailsOpenAttr("tariff_status")}>
-        <summary><span class="rollup-title">${this._escape(catalogTitle)} ${statusBadge}</span></summary>
-        <div class="tod-table-wrap">
-          <table class="tod-table">
-            <thead><tr><th>Source</th><th>Last check</th><th>Last success</th><th>TOD rows</th><th>Basic rows</th><th>Note</th></tr></thead>
-            <tbody>
-              <tr>
-                <td>PGE public sources</td>
-                <td>${this._escape(lastAttempt)}</td>
-                <td>${this._escape(lastSuccess)}</td>
-                <td class="num">${todCatalog.length}</td>
-                <td class="num">${basicCatalog.length}</td>
-                <td>${lastError ? this._escape(lastError) : hasData ? `Catalog${periodLabel}` : "No catalog yet"}</td>
-              </tr>
-            </tbody>
-          </table>
+      <details class="tod-rates-used" data-persist="tod_rates_used"${this._detailsOpenAttr("tod_rates_used")}>
+        <summary>
+          <span class="rollup-title">Rates used</span>
+          <span class="rollup-caption">PGE prices shipped with this version, in ¢/kWh. Newest effective ${this._escape(dates[0])}.</span>
+        </summary>
+        <div class="tod-rates-body">
+          <div class="tod-table-wrap">
+            <table class="tod-table">
+              <thead><tr><th>Effective</th>${TOD_PERIODS.map((p) => `<th class="num">${TOD_PERIOD_LABELS[p]}</th>`).join("")}<th class="num">Basic</th></tr></thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
+          ${sources.length ? `<ul class="tod-rates-sources">${sources.join("")}</ul>` : ""}
+          <p class="muted tod-rates-note">Rates ship with integration releases. If PGE changed prices before an update, set them in Configure, Sync settings.</p>
         </div>
-        ${!hasData ? `<p class="muted" style="margin:8px 0 0">Waiting for first tariff discovery. Rates fall back to portal defaults or manual overrides.</p>` : ""}
       </details>
     `;
+  }
+
+  /** One catalog source as an escaped link (title, else host) plus its check date. */
+  _todRateSourceHtml(source) {
+    if (source == null || typeof source !== "object") return "";
+    const raw = typeof source.url === "string" ? source.url.trim() : "";
+    let href = "";
+    let host = "";
+    if (raw) {
+      try {
+        const parsed = new URL(raw);
+        if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+          href = parsed.href;
+          host = parsed.host;
+        }
+      } catch (_err) {
+        /* not an absolute URL: show the title only */
+      }
+    }
+    const title = typeof source.title === "string" && source.title.trim() ? source.title.trim() : host;
+    if (!title) return "";
+    const text = this._escape(title);
+    const link = href
+      ? `<a href="${this._escape(href)}" target="_blank" rel="noopener noreferrer">${text}</a>`
+      : text;
+    const verified =
+      typeof source.verified_on === "string" && source.verified_on
+        ? `, checked ${this._escape(source.verified_on)}`
+        : "";
+    return `${link}${verified}`;
   }
 
   _todCompareHtmlCoverage(coverage, hasCost) {
@@ -6130,7 +6185,6 @@ class PgeEnergyPanel extends HTMLElement {
     windowLabel,
     todCatalog,
     basicCatalog,
-    tariffStatus,
     overrideRates,
     overrideScope,
     basicComparisonRate,
@@ -6150,7 +6204,6 @@ class PgeEnergyPanel extends HTMLElement {
     const title = enrolled
       ? "On Time of Day vs Basic"
       : "If enrolled in Time of Day";
-    const subtitle = "Local estimate from on-device catalog";
 
     // Verdict: is TOD saving or costing more vs Basic.
     let verdictClass = "tod-compare-verdict";
@@ -6193,9 +6246,10 @@ class PgeEnergyPanel extends HTMLElement {
       return Number.isFinite(n) ? this._fmt(n * 100, "") : "—";
     }).join(" / ");
 
-    const basicSrc = basicComparisonSource || "offline defaults";
+    const basicSrc =
+      TOD_RATE_SOURCE_LABELS[basicComparisonSource] || basicComparisonSource || "offline defaults";
     const basicCents = basicComparisonRate != null ? this._fmt(basicComparisonRate * 100, " ¢/kWh") : "—";
-    const basicEffNote = basicComparisonEffectiveFrom ? ` (eff. ${basicComparisonEffectiveFrom})` : "";
+    const basicEffNote = basicComparisonEffectiveFrom ? `, effective ${this._escape(basicComparisonEffectiveFrom)}` : "";
     const basisNote = basicComparisonComponentBasis
       ? ` Basis: ${this._escape(basicComparisonComponentBasis)}.`
       : "";
@@ -6271,7 +6325,7 @@ class PgeEnergyPanel extends HTMLElement {
             <thead><tr><th>Line</th><th class="num">Amount</th><th class="num">Rate</th><th>What this is</th></tr></thead>
             <tbody>
               ${line(`TOD (${this._escape(sourceLabel)})`, money(localTodTotal), this._escape(`${rateList} ¢/kWh`), "Per-hour estimate: period kWh × effective-dated catalog rates. Rate shown is the current card; hourly rates may vary when the window crosses a tariff effective date.")}
-              ${line(`Basic (${this._escape(basicSrc)})${basicEffNote}`, money(localBasicTotal), basicCents, `Per-hour estimate: kWh × effective-dated Basic rate. Rate shown is the current card; hourly rates may vary across tariff effective dates.${basisNote}${exclNote}`)}
+              ${line(`Basic: ${this._escape(basicSrc)}${basicEffNote}`, money(localBasicTotal), basicCents, `Per-hour estimate: kWh × effective-dated Basic rate. Rate shown is the current card; hourly rates may vary across tariff effective dates.${basisNote}${exclNote}`)}
             </tbody>
           </table>
         </details>
@@ -6341,13 +6395,8 @@ class PgeEnergyPanel extends HTMLElement {
     const basicRaw = tod.basic_rate;
     const basic = basicRaw == null ? NaN : Number(basicRaw);
     const basicCentsLabel = Number.isFinite(basic) ? this._fmt(basic * 100, " ¢/kWh") : "—";
-    const sourceLabels = {
-      override: "manual override",
-      portal: "PGE",
-      default: "offline defaults",
-    };
     const basicSrc =
-      sourceLabels[tod.basic_rate_source] || tod.basic_rate_source || sourceLabel;
+      TOD_RATE_SOURCE_LABELS[tod.basic_rate_source] || tod.basic_rate_source || sourceLabel;
     const persist = ` data-persist="tod_compare"${this._detailsOpenAttr("tod_compare")}`;
     let rateCardAmount = "—";
     let rateCardNote = "Unavailable.";
@@ -6391,7 +6440,7 @@ class PgeEnergyPanel extends HTMLElement {
             <tbody>
               ${line("Billed energy", money(compare.billed), compare.effectiveUsdPerKwh != null ? this._fmt(compare.effectiveUsdPerKwh * 100, " ¢/kWh") : "—", "Imported hourly cost in this window.")}
               ${line(`TOD (${this._escape(sourceLabel)})`, money(compare.todPriced), this._escape(`${rateList} ¢/kWh`), "Period kWh × effective TOD rates.")}
-              ${line(`Basic (${this._escape(basicSrc)})`, money(compare.rateCardBasic), basicCentsLabel, "Rate-card model (kWh × Basic ¢) — not billed energy.")}
+              ${line(`Basic: ${this._escape(basicSrc)}`, money(compare.rateCardBasic), basicCentsLabel, "Rate-card model (kWh × Basic ¢) — not billed energy.")}
               ${line("Rate-card TOD vs Basic", this._escape(rateCardAmount), "—", this._escape(rateCardNote))}
             </tbody>
           </table>
