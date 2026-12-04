@@ -590,7 +590,7 @@ Ledger dollars in Billing is the billed-versus-paid chart. Cost intelligence kee
 #### Balance and amount due
 
 - Where: Billing Charts details, `#chart-balance-due`.
-- Represents: Account balance and amount due. These are mean series, not cumulative sums.
+- Represents: Account balance and amount due. These are mean series, not cumulative sums. Today the two lines are equal, because the balance series records the amount due.
 - Data: `account_balance` and `amount_due` means.
 - Window: Last 5 published years of the mean series. Hidden with fewer than two finite points.
 
@@ -638,7 +638,7 @@ Ledger dollars in Billing is the billed-versus-paid chart. Cost intelligence kee
 
 ### Billing & programs
 
-When **Import billing & programs** is on (default), the same device (`PGE <accountnum>`) gains balance, amount due, due date, last payment, current bill amount/kWh/period, previous balance/current charges, bill-period average temperature, YTD program savings, lifetime payments/billed, estimated current charges and next-bill (low/high) from PGE's own open-cycle projection, billing-cycle day/length, and binary sensors for Auto Pay, Paperless, Peak Time Rebates, Green Future, Time of Day, Smart Thermostat, and Habitat Support.
+When **Import billing & programs** is on (default), the same device (`PGE <accountnum>`) gains balance (today the same value as amount due: the integration reads no separate balance field yet), amount due, due date, last payment, current bill amount/kWh/period, previous balance/current charges, bill-period average temperature, YTD program savings, lifetime payments/billed, estimated current charges and next-bill (low/high) from PGE's own open-cycle projection, billing-cycle day/length, and binary sensors for Auto Pay, Paperless, Peak Time Rebates, Green Future, Time of Day, Smart Thermostat, and Habitat Support.
 
 The estimate sensors are PGE's projection (`getEnergyTrackerData`) and will not tie out against sums of imported hourly intervals; they stay unavailable until PGE reports `detailsAvailable`.
 
