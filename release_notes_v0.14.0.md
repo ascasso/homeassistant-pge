@@ -43,6 +43,7 @@
 - `pge_energy.reset_import_checkpoint` now forgets only usage import progress: imported and failed days, the backfill range and the sync status. It keeps the bill PDF index, the manual Peak Time Rebate schedule and detection state, the snapshots used at start, the login cooldown, the API host, the one-time clean-ups and the billing history progress. Before, it dropped them too: indexed bill PDFs answered 404 and were downloaded again, and a manual Peak Time Rebate schedule was lost (#87).
 - Each import is written once. The check after a write now waits until the recorder has saved it; before, it often read too early and wrote the rows a second time. A stuck recorder holds an import for at most a minute.
 - Hourly imports (the regular sync, the hourly history download and the retry of failed days) no longer save the integration's import state to disk before each write. Only daily and monthly imports still do. A recovery marker left by an earlier version is still repaired once at start.
+- If the disk stalls while Home Assistant reloads the integration, the integration's last saved state is now written once the disk recovers, instead of being dropped.
 - The Account balance sensor reports the amount due, because the integration reads no separate balance field yet. The README and the data contract now say so.
 
 **Rates**
@@ -104,7 +105,8 @@
   - `test_entity_statistics_collision.py` guards #35;
   - `test_redirects.py` and `test_host_server_errors.py` run against local servers that stand in for PGE and Cognito.
 - The import Store is saved only through `PGECoordinator.async_save_store`, which refuses once its coordinator is retired. A test fails on a new direct call to `async_save_import_state`.
+- The import Store's slow-disk handling is one write task per entry, behind a per-entry lock. A caller waits at most one save timeout; saves made during a stall share one queued write, which lands the newest state once the stalled write ends.
 - A test still running after 120 s dumps every thread's stack (`faulthandler_timeout`), and the CI suite step stops after 15 minutes.
-- The mypy baseline is down to 43 known errors, and the frontend type baseline is empty.
+- The mypy baseline is down to 40 known errors, and the frontend type baseline is empty.
 
 Tracked as #4, #6, #7, #8, #9, #20, #35, #38, #39, #50, #53, #57, #84, #87, #96, #99, #100, #102, #106, #107, #110, #113, #125 and #130, and steps of #52.
