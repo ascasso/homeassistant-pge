@@ -11,7 +11,7 @@ import {
   pacificYmd,
   publishedDataEnd,
   todPeriodForPacific,
-} from "./data.js?v=0.14.0";
+} from "./data.js?v=0.14.1";
 
 function finite(value) {
   if (value == null || value === "") return null;
