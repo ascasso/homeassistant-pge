@@ -60,7 +60,7 @@ follow_imports = "skip"
 module = "custom_components.pge_energy"
 disable_error_code = [
   "assignment",  # 1
-  "no-untyped-def",  # 2
+  "no-untyped-def",  # 1
 ]
 
 [[tool.mypy.overrides]]

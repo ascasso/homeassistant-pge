@@ -47,7 +47,7 @@ from .const import (
 )
 from .models import UsageInterval, UsageResolution
 from .options import pge_display_name
-from .store import ImportStoreData, async_save_import_state
+from .store import ImportStoreData, SaveStore
 from .time_util import PGE_TZ, local_day_bounds, today_local
 from .usage_direction import split_signed_usage
 
@@ -1275,7 +1275,7 @@ async def async_migrate_coarse_provenance(
     store: ImportStoreData,
     *,
     include_cost: bool = True,
-    entry_id: str | None = None,
+    save_store: SaveStore | None = None,
 ) -> bool:
     """One-time build of the coarse-total record from stored rows.
 
@@ -1335,8 +1335,8 @@ async def async_migrate_coarse_provenance(
         len(cost_totals),
     )
     store.coarse_provenance_migration_done = True
-    if entry_id:
-        await async_save_import_state(hass, entry_id, store, critical=False)
+    if save_store is not None:
+        await save_store(critical=False)
     return True
 
 
@@ -1674,7 +1674,7 @@ async def async_migrate_signed_usage_split(
     store: ImportStoreData,
     *,
     account_id: str | None = None,
-    entry_id: str | None = None,
+    save_store: SaveStore | None = None,
 ) -> bool:
     """One-time split of negative fine-grained consumption/cost into return/compensation.
 
@@ -1713,8 +1713,8 @@ async def async_migrate_signed_usage_split(
 
     if not cons_overlay and not cost_overlay:
         store.signed_usage_split_migration_done = True
-        if entry_id:
-            await async_save_import_state(hass, entry_id, store, critical=False)
+        if save_store is not None:
+            await save_store(critical=False)
         return True
 
     try:
@@ -1780,8 +1780,8 @@ async def async_migrate_signed_usage_split(
         return False
 
     store.signed_usage_split_migration_done = True
-    if entry_id:
-        await async_save_import_state(hass, entry_id, store, critical=False)
+    if save_store is not None:
+        await save_store(critical=False)
     _LOGGER.info(
         "Signed-usage migration complete for %s (%s consumption, %s cost rows)",
         account_key[:8],

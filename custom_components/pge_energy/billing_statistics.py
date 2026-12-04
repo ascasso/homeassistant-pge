@@ -71,7 +71,7 @@ from .statistics import (  # noqa: PLC2701
     _stat_row,
     async_resolve_sensor_entity_id,
 )
-from .store import ImportStoreData, async_save_import_state
+from .store import ImportStoreData, SaveStore
 
 # Monetary mean sensors use state_class=None; entity mirrors recreate
 # STATE_CLASS_REMOVED_ISSUE until their recorder metadata is cleared once.
@@ -431,7 +431,7 @@ async def async_refresh_billing_lifetime_totals(
 async def async_cleanup_orphaned_billing_entity_mirrors(
     hass: HomeAssistant,
     *,
-    entry_id: str,
+    save_store: SaveStore,
     account_key: str,
     store: ImportStoreData,
 ) -> bool:
@@ -487,14 +487,14 @@ async def async_cleanup_orphaned_billing_entity_mirrors(
         )
 
     store.billing_mirror_cleanup_done = True
-    await async_save_import_state(hass, entry_id, store)
+    await save_store()
     return True
 
 
 async def async_clear_bill_avg_temp_entity_statistics(
     hass: HomeAssistant,
     *,
-    entry_id: str,
+    save_store: SaveStore,
     account_key: str,
     store: ImportStoreData,
 ) -> bool:
@@ -514,7 +514,7 @@ async def async_clear_bill_avg_temp_entity_statistics(
     entity_id = async_resolve_sensor_entity_id(hass, account_key, ENTITY_UNIQUE_BILL_AVG_TEMPERATURE)
     if entity_id is None:
         store.bill_avg_temp_mirror_cleanup_done = True
-        await async_save_import_state(hass, entry_id, store)
+        await save_store()
         return True
 
     done = asyncio.Event()
@@ -551,5 +551,5 @@ async def async_clear_bill_avg_temp_entity_statistics(
         )
 
     store.bill_avg_temp_mirror_cleanup_done = True
-    await async_save_import_state(hass, entry_id, store)
+    await save_store()
     return True

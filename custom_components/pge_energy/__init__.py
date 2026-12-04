@@ -87,12 +87,7 @@ from .statistics import (
     async_migrate_signed_usage_split,
     setup_statistics_sensors,
 )
-from .store import (
-    async_flush_import_state,
-    async_save_import_state,
-    clear_retired_import_object,
-    discard_store_cache,
-)
+from .store import async_flush_import_state, discard_store_cache
 from .tariff_cleanup import async_remove_legacy_tariff_store
 from .time_util import iter_local_days, parse_pacific_bound, today_local
 from .websocket import async_setup_websocket
@@ -713,8 +708,6 @@ async def _async_resume_backfill(
 async def _async_persist_on_teardown(
     hass: HomeAssistant,
     coordinator: PGECoordinator,
-    entry_id: str,
-    store,
     *,
     generation: int,
 ) -> None:
@@ -726,7 +719,7 @@ async def _async_persist_on_teardown(
     if hass.is_stopping or not coordinator.owns_backfill_generation(generation):
         return
     with contextlib.suppress(Exception):
-        await async_save_import_state(hass, entry_id, store, critical=False)
+        await coordinator.async_save_store(critical=False)
     with contextlib.suppress(Exception):
         await coordinator.async_persist_sync_progress()
 
@@ -786,7 +779,7 @@ async def _async_run_backfill(
             coordinator.set_backfill_state(True, start, end, generation=generation)
             store.target_start = start.isoformat()
             store.target_end = end.isoformat()
-            await async_save_import_state(hass, entry_id, store)
+            await coordinator.async_save_store()
 
             await async_backfill_range(hass, entry_id, coordinator, start, end)
             # Finish the billing ledger + programs alongside history backfill.
@@ -798,7 +791,7 @@ async def _async_run_backfill(
             if clear_targets and coordinator.owns_backfill_generation(generation):
                 store.target_start = None
                 store.target_end = None
-            await _async_persist_on_teardown(hass, coordinator, entry_id, store, generation=generation)
+            await _async_persist_on_teardown(hass, coordinator, generation=generation)
             raise
         except Exception as exc:
             _LOGGER.error("Backfill job failed for %s: %s", entry_id[:8], exc)
@@ -806,7 +799,7 @@ async def _async_run_backfill(
             if coordinator.owns_backfill_generation(generation):
                 store.target_start = None
                 store.target_end = None
-            await _async_persist_on_teardown(hass, coordinator, entry_id, store, generation=generation)
+            await _async_persist_on_teardown(hass, coordinator, generation=generation)
         finally:
             coordinator.set_backfill_state(False, generation=generation)
             coordinator.set_backfill_task(None, generation=generation)
@@ -851,7 +844,6 @@ async def _async_retry_failed_ranges(
                 coordinator,
                 clipped,
                 include_cost=include_cost,
-                save_state=async_save_import_state,
                 import_statistics=async_import_with_baseline,
                 complete_days=[iso] if ok_complete else (),
             )
@@ -931,7 +923,6 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Purge this entry's external statistics so delete/re-add does not orphan history."""
     _cancel_post_setup_resume(entry.entry_id)
     clear_refresh_admission(entry.entry_id)
-    clear_retired_import_object(entry.entry_id)
     _UPDATE_LISTENER_GENERATION.pop(entry.entry_id, None)
     account_key = entry.data.get(CONF_ACCOUNT_KEY)
     if not account_key:
@@ -983,13 +974,13 @@ async def _async_post_setup_body(
     await coordinator.async_repair_dirty_if_needed()
     await async_cleanup_orphaned_billing_entity_mirrors(
         hass,
-        entry_id=entry.entry_id,
+        save_store=coordinator.async_save_store,
         account_key=coordinator.account_key,
         store=coordinator.import_store,
     )
     await async_clear_bill_avg_temp_entity_statistics(
         hass,
-        entry_id=entry.entry_id,
+        save_store=coordinator.async_save_store,
         account_key=coordinator.account_key,
         store=coordinator.import_store,
     )
@@ -997,7 +988,7 @@ async def _async_post_setup_body(
     # existed whether or not PDFs were downloaded (fork issue 51).
     await async_remove_bill_pdf_parse_artifacts(
         hass,
-        entry_id=entry.entry_id,
+        save_store=coordinator.async_save_store,
         account_key=coordinator.account_key,
         store=coordinator.import_store,
     )
@@ -1006,7 +997,7 @@ async def _async_post_setup_body(
         coordinator.account_key,
         coordinator.import_store,
         account_id=coordinator.account_id,
-        entry_id=entry.entry_id,
+        save_store=coordinator.async_save_store,
     )
     await coordinator.async_refresh_lifetime_totals()
     if (
