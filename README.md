@@ -37,6 +37,8 @@ From Home Assistant 2026.11, HACS is built in as the Marketplace.
 3. The same login can own multiple entries with different account numbers; each login's password is stored in that entry.
 4. **MFA-enabled PGE accounts are not supported** — if PGE requires MFA or CAPTCHA, setup fails closed.
 
+The PGE email, password and refresh token are stored unencrypted in Home Assistant's config entry file (`.storage/core.config_entries`), which is part of every Home Assistant backup. Keep backups encrypted and use a PGE password you use nowhere else. The integration cannot answer MFA, so the PGE account must have MFA off, and the password alone opens it. Details: [SECURITY.md](SECURITY.md#credentials-at-rest).
+
 Setup validates connectivity with an hourly request for yesterday, then the first sync backfills history.
 
 ---
