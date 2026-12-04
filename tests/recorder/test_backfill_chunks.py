@@ -71,7 +71,7 @@ def _day_rows(day: date) -> list[UsageInterval]:
 
 
 async def _run_backfill(
-    hass, monkeypatch, *, days: int = DAYS, on_fetch=None
+    hass, monkeypatch, *, days: int = DAYS, on_fetch=None, save=None
 ) -> tuple[PGECoordinator, list[list[UsageInterval]], list[date]]:
     assert await async_setup_component(hass, "homeassistant", {})
     await hass.async_block_till_done()
@@ -101,7 +101,7 @@ async def _run_backfill(
 
     monkeypatch.setattr(backfill, "async_fetch_hourly_day", fetch)
     monkeypatch.setattr(backfill, "async_import_with_baseline", counting_import)
-    monkeypatch.setattr("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock())
+    monkeypatch.setattr("custom_components.pge_energy.coordinator.async_save_import_state", save or AsyncMock())
     monkeypatch.setattr(backfill, "BACKFILL_DELAY_BETWEEN_CHUNKS", 0)
 
     last = FIRST + timedelta(days=days - 1)
@@ -172,6 +172,27 @@ async def test_sixty_day_backfill_writes_rows_linear_in_days(recorder_mock, hass
     # rows only. Measured: 7,910 rows (consumption, return and cost 2,157
     # each, temperature 1,439, over 1,439 hours). Two-day batches wrote 68,336.
     assert recorder_rows.total_written <= 6 * 24 * DAYS
+
+
+@pytest.mark.asyncio
+async def test_sixty_day_backfill_makes_no_durable_store_write(recorder_mock, hass, monkeypatch):
+    """The hourly tier saves its days through the debounced writer only (fork issue 52, step 5).
+
+    Measured: before the change the two chunks made 2 critical saves (the
+    pre-import marker) and 4 enqueued ones; now 0 critical and 4 enqueued
+    (settled days, then the tier checkpoint, per chunk).
+    """
+    saves: list[bool] = []
+
+    async def count(_hass, _entry_id, _data, *, critical=True):
+        saves.append(critical)
+
+    coord, imports, _fetched = await _run_backfill(hass, monkeypatch, save=count)
+
+    assert len(imports) == 2
+    assert len(coord.import_store.completed_local_dates) == DAYS
+    # (critical, enqueued)
+    assert (saves.count(True), saves.count(False)) == (0, 4)
 
 
 @pytest.mark.asyncio

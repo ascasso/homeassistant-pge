@@ -413,8 +413,8 @@ async def test_import_soft_fail_persists_tip_intervals():
 
 
 @pytest.mark.asyncio
-async def test_correction_import_failure_retains_marker_and_repairs():
-    """A hard import failure keeps the recovery boundary and repairs best-effort."""
+async def test_correction_import_failure_leaves_days_incomplete():
+    """A hard import failure soft-fails the poll; the hourly days stay incomplete, no marker is set."""
     coord = _make_coordinator()
     repair = AsyncMock()
     coord.async_repair_dirty_if_needed = repair
@@ -448,10 +448,12 @@ async def test_correction_import_failure_retains_marker_and_repairs():
     ):
         data = await coord._async_update_data()
 
-    # The retained marker survives the failed poll (repair stub simulated
-    # failure by not clearing it) so boot/correction repair keeps its boundary.
-    assert coord._import_store.dirty_from is not None
-    # Runtime repair was attempted after the lock released.
+    # An hourly import sets no recovery marker (fork issue 52): the next poll
+    # imports the same days again and that rewrites every sum.
+    assert coord._import_store.dirty_from is None
+    assert coord._import_store.completed_local_dates == []
+    # The transaction still asks for a repair after the lock is released;
+    # with no marker the real repair returns at once.
     repair.assert_awaited_once()
     assert data.get("stale") is True
 
@@ -766,7 +768,7 @@ async def test_soft_fail_poll_contains_terminal_save_timeout():
 
 @pytest.mark.asyncio
 async def test_correction_checkpoint_saves_hold_import_lock():
-    """Marker save, import, and clear-save all run inside the import_lock."""
+    """The hourly poll import makes no durable save; its clear-save is queued inside the import_lock."""
     coord = _make_coordinator()
     completed = (today_local() - timedelta(days=1)).isoformat()
     coord._import_store.completed_local_dates = [completed]
@@ -823,19 +825,59 @@ async def test_correction_checkpoint_saves_hold_import_lock():
     ):
         await coord._async_update_data()
 
-    durable = [(locked, marker) for critical, locked, marker in records if critical]
-    assert len(durable) >= 2  # pre-import marker (+ import)
-    assert all(locked for locked, _ in durable), records
-    # The pre-import durable save must observe the call-time marker even
-    # though the simulated prior lock owner cleared anything set pre-lock.
-    # Its value is the earliest corrected-interval start, which the import
-    # records as last_imported_start.
-    assert durable[0] == (True, coord._import_store.last_imported_start)
-    assert durable[0][1] is not None
+    # No durable save at all, and no save ever carried a marker (fork issue
+    # 52: an all-HOURLY import has no write-ahead).
+    assert [marker for critical, _locked, marker in records if critical] == ["import"], records
+    assert all(marker in (None, "import") for _c, _l, marker in records), records
     # One save policy for every importer (fork issue 52): the clear-save is
     # enqueued, not inline, and still queued under the lock.
     after_import = records[records.index((True, True, "import")) + 1]
     assert after_import == (False, True, None)
+
+
+@pytest.mark.asyncio
+async def test_ten_polls_make_no_durable_store_write():
+    """The hourly poll import makes no inline durable save (fork issue 52, step 5).
+
+    Measured with the counting save below: before the change, 10 polls made
+    10 critical saves (the pre-import marker) and 20 enqueued ones; now 0
+    critical and 30 enqueued (the tip is now enqueued before the import),
+    which the debounced writer coalesces.
+    """
+    coord = _make_coordinator()
+
+    async def fake_usage(start, end, resolution=UsageResolution.HOURLY):
+        day = start.astimezone(local_day_bounds(today_local())[0].tzinfo).date()
+        return UsageResponse(
+            resolution=UsageResolution.HOURLY,
+            intervals=_full_day_intervals(day) if day != today_local() else [],
+            total_kwh=None,
+            total_cost=None,
+            is_tod=None,
+            acct_type=None,
+        )
+
+    coord.async_get_usage_with_auth_retry = AsyncMock(side_effect=fake_usage)
+    saves: list[bool] = []
+
+    async def _count_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
+        saves.append(critical)
+
+    with (
+        patch(
+            "custom_components.pge_energy.coordinator.async_import_with_baseline",
+            AsyncMock(return_value=ImportBaselineResult(1)),
+        ),
+        patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock(side_effect=_count_save)),
+        patch("custom_components.pge_energy.coordinator.async_run_billing_sync", AsyncMock()),
+    ):
+        for _ in range(10):
+            data = await _poll(coord)
+            assert not data.get("stale")
+
+    assert coord._import_store.completed_local_dates
+    # (critical, enqueued)
+    assert (saves.count(True), saves.count(False)) == (0, 30)
 
 
 @pytest.mark.asyncio
