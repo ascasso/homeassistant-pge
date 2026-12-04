@@ -194,6 +194,7 @@ async def async_download_bill_pdf(
                         continue
                     raise PGEAuthenticationError("Token expired or invalid")
                 if resp.status == 403:
+                    # Stops the PDF sync, which tries again next sync (fork issue 125).
                     raise PGEAuthorizationError("Access forbidden")
                 if resp.status == 429:
                     # Stops the PDF sync, which tries again next sync (fork issue 113).

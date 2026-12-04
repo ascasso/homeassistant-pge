@@ -22,12 +22,23 @@ class PGEAuthorizationError(PGEError):
     pass
 
 
-class PGERateLimitError(PGEError):
-    """PGE API HTTP 429 (GraphQL, token exchange, bill PDF) or Cognito throttle / password-attempt lockout."""
+# ``PGERateLimitError.service`` for a login rate limit: the service that sent it.
+RATE_LIMIT_COGNITO = "Cognito"
+RATE_LIMIT_PGE_API = "PGE API"
 
-    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+
+class PGERateLimitError(PGEError):
+    """PGE API HTTP 429 (GraphQL, token exchange, bill PDF) or Cognito throttle / password-attempt lockout.
+
+    ``service`` names the service of a login rate limit (``RATE_LIMIT_COGNITO``
+    or ``RATE_LIMIT_PGE_API``), so a log line does not guess it; ``None`` when
+    unknown, for example while a login cooldown is running.
+    """
+
+    def __init__(self, message: str, *, retry_after: float | None = None, service: str | None = None) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+        self.service = service
 
 
 class PGEConnectionError(PGEError):

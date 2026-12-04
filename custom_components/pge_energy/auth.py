@@ -452,8 +452,12 @@ class PGEAuthManager:
         remaining = (until - datetime.now(UTC)).total_seconds()
         return max(0.0, remaining)
 
-    def mark_cognito_rate_limited(self, retry_after: float | None = None) -> datetime:
-        """Record a Cognito throttle/lockout cooldown (manager + shared email)."""
+    def mark_cognito_rate_limited(self, retry_after: float | None = None, *, service: str | None = None) -> datetime:
+        """Record a login cooldown (manager + shared email) after a login rate limit.
+
+        ``service`` is the service that sent it (``PGERateLimitError.service``):
+        Cognito, or the PGE API since fork issue 113. Only the log line uses it.
+        """
         delay = _cap_retry_after(retry_after)
         until = datetime.now(UTC) + timedelta(seconds=delay)
         current = self.cognito_rate_limit_until()
@@ -462,9 +466,10 @@ class PGEAuthManager:
         self._cognito_rate_limit_until = until
         set_shared_cognito_rate_limit_until(self._hass, self._email, until)
         _LOGGER.warning(
-            "PGE Cognito rate-limit cooldown until %s (%.0fs)",
+            "PGE login cooldown until %s (%.0fs) after a %s",
             until.isoformat(),
             delay,
+            f"{service} rate limit" if service else "rate limit",
         )
         callback = self.on_cognito_rate_limited
         if callback is not None:
@@ -554,7 +559,7 @@ class PGEAuthManager:
             return
         until = self.cognito_rate_limit_until()
         raise PGERateLimitError(
-            f"PGE Cognito rate-limited until {until.isoformat() if until else 'unknown'}",
+            f"PGE login cooldown until {until.isoformat() if until else 'unknown'}",
             retry_after=remaining,
         )
 
@@ -659,7 +664,7 @@ class PGEAuthManager:
                 on_password_rejected=self._remember_password_rejected,
             )
         except PGERateLimitError as exc:
-            self.mark_cognito_rate_limited(exc.retry_after)
+            self.mark_cognito_rate_limited(exc.retry_after, service=exc.service)
             raise
         except PGEPasswordRejectedError:
             self._remember_password_rejected()

@@ -41,7 +41,7 @@ from .const import (
     DEFAULT_INCLUDE_BILLING,
     SYNC_PHASE_DOWNLOADING_PDFS,
 )
-from .exceptions import PGEAuthenticationError, PGERateLimitError
+from .exceptions import PGEAuthenticationError, PGEAuthorizationError, PGERateLimitError
 from .options import get_entry_option
 from .store import ImportStoreData
 
@@ -144,11 +144,18 @@ async def async_sync_bill_pdfs(
         _set_phase(coordinator, SYNC_PHASE_DOWNLOADING_PDFS, f"PDFs {index}/{total} — downloading statement")
         try:
             pdf_bytes = await async_download_bill_pdf(hass, auth, bill_entry.encrypted_bill_id, configured_form)
-        except (PGEAuthenticationError, PGERateLimitError) as exc:
+        except (PGEAuthenticationError, PGERateLimitError, PGEAuthorizationError) as exc:
             # Not this bill's fault: no retry wait for it, and no further
-            # bill would get through this sync either.
+            # bill would get through this sync either. A 403 is a firewall or
+            # gateway refusal: requests differ only in the encrypted bill id,
+            # so the next bill would meet it too (fork issue 125).
             _LOGGER.debug("Bill PDF downloads stopped for this sync: %s", exc.__class__.__name__)
-            last_failure = "rate_limited" if isinstance(exc, PGERateLimitError) else "auth_failed"
+            if isinstance(exc, PGERateLimitError):
+                last_failure = "rate_limited"
+            elif isinstance(exc, PGEAuthorizationError):
+                last_failure = "forbidden"
+            else:
+                last_failure = "auth_failed"
             stats["failed"] += 1
             break
         except Exception as exc:  # noqa: BLE001

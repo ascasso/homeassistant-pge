@@ -410,6 +410,12 @@ class ApiHostResolver:
             health.consecutive_failures = 0
         if self._sticky == origin:
             self._sticky = None
+        if self.origins and origin == self.origins[0]:
+            # The 24-hour recheck counts from the preferred host's last
+            # failure. Counted from 0 it ran at the next request, and a probe
+            # that passes while discovery fails undid the failover (fork
+            # issue 125).
+            self._last_preferred_check = self.now()
 
     def mark_success(self, origin: str, *, reason: str) -> None:
         self._health[origin] = _HostHealth()

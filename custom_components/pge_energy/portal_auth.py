@@ -35,6 +35,8 @@ from .const import (
     PGE_PORTAL_REFERER,
 )
 from .exceptions import (
+    RATE_LIMIT_COGNITO,
+    RATE_LIMIT_PGE_API,
     PGEAuthenticationError,
     PGECaptchaUnsupportedError,
     PGEConnectionError,
@@ -170,6 +172,17 @@ class _CognitoServerError(PGEConnectionError):
     """
 
 
+class _CognitoForbiddenError(PGEConnectionError):
+    """Cognito, or a firewall in front of it, answered HTTP 403 (fork issue 125).
+
+    Read by status, whatever the body: an AWS WAF block (Cognito's
+    ``ForbiddenException`` or a text page), not a judgment on the password. So
+    it opens no reauth and is no password reject. Not retried in the same
+    login, and the refresh credential is not tried either: both would go to
+    the same firewall.
+    """
+
+
 def _classify_cognito_error(payload: dict[str, Any], *, auth_flow: str, status: int | None = None) -> None:
     """Map observed Cognito error/challenge payloads to typed exceptions.
 
@@ -201,11 +214,13 @@ def _classify_cognito_error(payload: dict[str, Any], *, auth_flow: str, status: 
         raise PGERateLimitError(
             "PGE identity provider locked password attempts",
             retry_after=COGNITO_RATE_LIMIT_LOCKOUT_SECONDS,
+            service=RATE_LIMIT_COGNITO,
         )
     if "toomanyrequests" in combined or "limitexceeded" in combined:
         raise PGERateLimitError(
             "PGE identity provider rate-limited the login",
             retry_after=COGNITO_RATE_LIMIT_DEFAULT_SECONDS,
+            service=RATE_LIMIT_COGNITO,
         )
     if (status is not None and status >= 500) or "internalerror" in err_type.lower():
         raise _CognitoServerError(host_detail(f"PGE Cognito login failed (HTTP {status})", COGNITO_URL))
@@ -223,10 +238,11 @@ def _classify_cognito_error(payload: dict[str, Any], *, auth_flow: str, status: 
         raise PGEAuthenticationError("PGE login not authorized")
 
 
-# Answers whose meaning does not depend on the body. Apigee adds 403 and 429
-# (fork issue 113); Cognito keeps a non-JSON 403 or 429 a connection error.
+# Answers whose meaning does not depend on the body. A 429 from either
+# service and a Cognito 403 are read by status before these (fork issues 113
+# and 125); Apigee adds 403.
 _BODY_OPTIONAL = frozenset({401})
-_APIGEE_BODY_OPTIONAL = frozenset({401, 403, 429})
+_APIGEE_BODY_OPTIONAL = frozenset({401, 403})
 
 
 async def _post_json(
@@ -240,9 +256,10 @@ async def _post_json(
     """POST and return the status and the JSON object.
 
     A non-JSON answer is a connection error, except a 401, and for an Apigee
-    call (``apigee=True``) also a 403 and a 429: those are returned with an
-    empty payload when the body is not JSON. An Apigee 429 raises
-    ``PGERateLimitError`` here, so no caller fails over on it.
+    call (``apigee=True``) also a 403: those are returned with an empty
+    payload when the body is not JSON. Whatever the body, a 429 raises
+    ``PGERateLimitError`` here, so no caller fails over on it or retries it,
+    and a Cognito 403 (``apigee=False``) raises ``_CognitoForbiddenError``.
     """
     body_optional = _APIGEE_BODY_OPTIONAL if apigee else _BODY_OPTIONAL
     try:
@@ -254,12 +271,17 @@ async def _post_json(
         async with session.post(url, **request_kwargs) as resp:
             if is_redirect(resp.status):
                 raise redirect_failure(resp, url)
-            if apigee and resp.status == 429:
+            if resp.status == 429:
                 delay = _parse_retry_after(resp.headers.get("Retry-After"))
+                service = RATE_LIMIT_PGE_API if apigee else RATE_LIMIT_COGNITO
+                label = service if apigee else f"PGE {service}"
                 raise PGERateLimitError(
-                    host_detail(f"PGE API rate-limited the login (HTTP 429, retry after {delay:.0f}s)", url),
+                    host_detail(f"{label} rate-limited the login (HTTP 429, retry after {delay:.0f}s)", url),
                     retry_after=delay,
+                    service=service,
                 )
+            if resp.status == 403 and not apigee:
+                raise _CognitoForbiddenError(host_detail("PGE Cognito refused the login (HTTP 403)", url))
             if resp.status in body_optional:
                 # Return the body so Cognito can still map MFA, CAPTCHA, and lockout.
                 try:
@@ -674,9 +696,9 @@ async def _cognito_password_auth(
             # each extra attempt counts toward Cognito's password lockout.
             # The caller logs a refusal once, so it is not logged here.
             raise
-        except (PGERedirectError, _CognitoServerError):
+        except (PGERedirectError, _CognitoServerError, _CognitoForbiddenError):
             # The same request gets the same redirect, and a Cognito server
-            # failure was an answer; retrying only resends the password.
+            # failure or 403 was an answer; retrying only resends the password.
             raise
         except PGEConnectionError as exc:
             last_connection_error = exc
@@ -769,7 +791,8 @@ async def async_login_or_refresh(
     - MFA/CAPTCHA (fail closed) and throttle or lockout (must not be amplified):
       propagate without a second Cognito call.
     - A Cognito outage (HTTP 5xx, ``InternalErrorException``, a non-JSON
-      answer) is a ``PGEConnectionError`` and propagates without a refresh.
+      answer) or an HTTP 403 is a ``PGEConnectionError`` and propagates
+      without a refresh; an HTTP 429 is a throttle (fork issue 125).
     - Any other refusal by the Cognito password step (a locked or disabled
       account, an unclassified Cognito error): log one warning and use the
       refresh credential, which such a refusal does not necessarily block. The
