@@ -24,6 +24,7 @@ from custom_components.pge_energy.billing_sync import _async_page_ledger, async_
 from custom_components.pge_energy.const import CONF_INCLUDE_BILLING
 from custom_components.pge_energy.exceptions import PGEGraphQLError
 from custom_components.pge_energy.store import ImportStoreData
+from tests.save_store import bind_save
 
 
 def _coordinator(*, include_billing: bool = True) -> MagicMock:
@@ -45,6 +46,7 @@ def _coordinator(*, include_billing: bool = True) -> MagicMock:
     coord.auth_manager = auth
     coord.import_store = ImportStoreData(account_key="keykeykeykeykeyk")
     coord.persist_auth_to_entry = MagicMock()
+    coord.async_save_store = AsyncMock(return_value=True)
     coord.sync_job_in_progress = False
     coord.update_sync_progress = MagicMock()
     coord.billing_freshness = BillingFreshness()
@@ -134,10 +136,6 @@ async def test_happy_path_persists_ids_and_checkpoints():
             "custom_components.pge_energy.billing_sync.async_refresh_billing_lifetime_totals",
             new=AsyncMock(return_value=(100.0, 200.0)),
         ),
-        patch(
-            "custom_components.pge_energy.billing_sync.async_save_import_state",
-            new=AsyncMock(),
-        ),
     ):
         await async_run_billing_sync(hass, coord)
 
@@ -198,10 +196,6 @@ async def test_tracker_failure_keeps_previous_and_continues():
             "custom_components.pge_energy.billing_sync.async_refresh_billing_lifetime_totals",
             new=AsyncMock(return_value=(1.0, 2.0)),
         ),
-        patch(
-            "custom_components.pge_energy.billing_sync.async_save_import_state",
-            new=AsyncMock(),
-        ),
     ):
         await async_run_billing_sync(hass, coord)
 
@@ -259,10 +253,6 @@ async def test_empty_net_metering_payload_keeps_previous_snapshot():
             "custom_components.pge_energy.billing_sync.async_refresh_billing_lifetime_totals",
             new=AsyncMock(return_value=(1.0, 2.0)),
         ),
-        patch(
-            "custom_components.pge_energy.billing_sync.async_save_import_state",
-            new=AsyncMock(),
-        ),
     ):
         await async_run_billing_sync(hass, coord)
 
@@ -317,10 +307,6 @@ async def test_empty_rate_compare_payload_keeps_previous_snapshot():
             "custom_components.pge_energy.billing_sync.async_refresh_billing_lifetime_totals",
             new=AsyncMock(return_value=(1.0, 2.0)),
         ),
-        patch(
-            "custom_components.pge_energy.billing_sync.async_save_import_state",
-            new=AsyncMock(),
-        ),
     ):
         await async_run_billing_sync(hass, coord)
 
@@ -339,10 +325,6 @@ async def test_soft_fail_does_not_raise():
         patch(
             "custom_components.pge_energy.billing_sync.PGEBillingApiClient",
             side_effect=RuntimeError("boom"),
-        ),
-        patch(
-            "custom_components.pge_energy.billing_sync.async_save_import_state",
-            new=AsyncMock(),
         ),
     ):
         await async_run_billing_sync(hass, coord)
@@ -401,10 +383,6 @@ async def test_all_null_rate_compare_payload_keeps_previous_snapshot():
             "custom_components.pge_energy.billing_sync.async_refresh_billing_lifetime_totals",
             new=AsyncMock(return_value=(1.0, 2.0)),
         ),
-        patch(
-            "custom_components.pge_energy.billing_sync.async_save_import_state",
-            new=AsyncMock(),
-        ),
     ):
         await async_run_billing_sync(hass, coord)
 
@@ -462,10 +440,6 @@ async def test_all_null_net_metering_payload_keeps_previous_snapshot():
             "custom_components.pge_energy.billing_sync.async_refresh_billing_lifetime_totals",
             new=AsyncMock(return_value=(1.0, 2.0)),
         ),
-        patch(
-            "custom_components.pge_energy.billing_sync.async_save_import_state",
-            new=AsyncMock(),
-        ),
     ):
         await async_run_billing_sync(hass, coord)
 
@@ -506,10 +480,6 @@ async def test_soft_fail_after_account_fetch_persists_warm_snapshots():
             "custom_components.pge_energy.billing_sync.async_import_billing_snapshot",
             new=AsyncMock(),
         ),
-        patch(
-            "custom_components.pge_energy.billing_sync.async_save_import_state",
-            new=AsyncMock(),
-        ),
     ):
         await async_run_billing_sync(hass, coord)
 
@@ -546,7 +516,7 @@ async def test_ledger_retry_resumes_after_imported_events():
         imported.extend(queued)
         queued.clear()
 
-    async def save(hass, entry_id, store):
+    async def save(hass, entry_id, store, *, critical=True):
         nonlocal saved_store
         saved_store = store.to_dict()
         checkpoints.append((store.billing_history_offset, list(imported)))
@@ -569,14 +539,15 @@ async def test_ledger_retry_resumes_after_imported_events():
             side_effect=lambda hass, key, account, page: queued.extend(page),
         ),
         patch("custom_components.pge_energy.billing_sync.async_wait_recorder_queue", side_effect=drain),
-        patch("custom_components.pge_energy.billing_sync.async_save_import_state", side_effect=save),
     ):
+        bind_save(coord, save)
         with pytest.raises(PGEGraphQLError, match="page unavailable"):
             await walk()
         # Each page stops before its last hour, which the next request re-reads.
         assert checkpoints == [(1, events[:1]), (2, events[:2])]
         coord = _coordinator()
         coord.import_store = ImportStoreData.from_dict(saved_store)
+        bind_save(coord, save)
         assert not coord.import_store.billing_history_complete
         await walk()
 
@@ -605,7 +576,6 @@ async def test_ledger_keeps_same_hour_payments_in_one_import():
     with (
         patch("custom_components.pge_energy.billing_sync.async_import_ledger_events") as import_page,
         patch("custom_components.pge_energy.billing_sync.async_wait_recorder_queue"),
-        patch("custom_components.pge_energy.billing_sync.async_save_import_state"),
     ):
         for _ in range(len(events)):
             await _async_page_ledger(
@@ -649,11 +619,11 @@ async def test_billing_graphql_soft_failure_keeps_server_details_private(caplog,
     response.json = AsyncMock(return_value={"errors": [error]})
     with (
         patch("custom_components.pge_energy.billing_sync.aiohttp_client.async_get_clientsession", return_value=session),
-        patch("custom_components.pge_energy.billing_sync.async_save_import_state") as save,
     ):
         await async_run_billing_sync(MagicMock(), coord)
 
-    assert save.await_args.args[2].billing_last_error == expected
+    coord.async_save_store.assert_awaited()
+    assert coord.import_store.billing_last_error == expected
     assert coord.billing_freshness.last_error == expected
     assert expected in caplog.text
     for value in private_values:
@@ -757,13 +727,14 @@ class _LedgerHarness:
         self.saved_empty_runs = self.store.billing_history_empty_runs
         self.calls_per_run: list[int] = []
 
-    async def _save(self, hass, entry_id, store):
+    async def _save(self, hass, entry_id, store, *, critical=True):
         self.saved.append((store.billing_history_offset, store.billing_history_complete))
         self.saved_empty_runs = store.billing_history_empty_runs
 
     async def run(self, *, page_limit=15, max_pages=50):
         coord = _coordinator()
         coord.import_store = ImportStoreData.from_dict(self.store.to_dict())
+        bind_save(coord, self._save)
         before = len(self.server.calls)
         try:
             with (
@@ -772,7 +743,6 @@ class _LedgerHarness:
                     side_effect=self.recorder.import_events,
                 ),
                 patch("custom_components.pge_energy.billing_sync.async_wait_recorder_queue"),
-                patch("custom_components.pge_energy.billing_sync.async_save_import_state", side_effect=self._save),
             ):
                 await _async_page_ledger(
                     MagicMock(),

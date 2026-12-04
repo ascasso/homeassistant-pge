@@ -39,7 +39,7 @@ from .options import (
     iter_month_windows,
 )
 from .statistics import async_import_with_baseline
-from .store import ImportStoreData, async_save_import_state
+from .store import ImportStoreData
 from .time_util import PGE_TZ, iter_local_days, local_day_bounds, today_local
 from .usage_direction import explicit_gap_intervals, importable_energy_intervals
 
@@ -187,18 +187,14 @@ def _mark_failed(store: ImportStoreData, iso: str) -> None:
         store.failed_local_dates.append(iso)
 
 
-async def _async_save_checkpoint(
-    hass: HomeAssistant,
-    entry_id: str,
-    store: ImportStoreData,
-) -> None:
+async def _async_save_checkpoint(coordinator: PGECoordinator) -> None:
     """Progress and tier saves: enqueued through the debounced writer.
 
     Losing one only narrows crash-recovery coverage until the next batch's
     durable pre-import save absorbs it (recorder overwrite semantics).
     """
     with contextlib.suppress(TimeoutError):
-        await async_save_import_state(hass, entry_id, store, critical=False)
+        await coordinator.async_save_store(critical=False)
 
 
 async def _async_note_completed(
@@ -257,7 +253,6 @@ async def _async_import_batch(
         coordinator,
         intervals,
         include_cost=_include_cost(coordinator),
-        save_state=async_save_import_state,
         import_statistics=async_import_with_baseline,
         complete_days=complete_days,
         skip_completed_days=skip_completed_days,
@@ -364,7 +359,7 @@ async def _async_flush_chunk(
             if iso not in store.completed_local_dates:
                 await _async_note_failed(coordinator, iso, f"{chunk.resolution.value.capitalize()} import failed")
     await coordinator.async_persist_sync_progress()
-    await _async_save_checkpoint(hass, entry_id, store)
+    await _async_save_checkpoint(coordinator)
     return result
 
 
@@ -550,7 +545,7 @@ async def _async_backfill_daily(
                 _LOGGER.warning("Daily backfill fetch failed for %s..%s: %s", need_start, need_end, exc)
                 for day in month_incomplete:
                     await _async_note_failed(coordinator, day.isoformat(), f"Daily fetch failed: {exc}")
-                await _async_save_checkpoint(hass, entry_id, store)
+                await _async_save_checkpoint(coordinator)
                 continue
 
             needed = {d.isoformat() for d in month_incomplete}
@@ -572,7 +567,7 @@ async def _async_backfill_daily(
             else:
                 for day in month_incomplete:
                     await _async_note_failed(coordinator, day.isoformat(), "Daily response empty")
-                await _async_save_checkpoint(hass, entry_id, store)
+                await _async_save_checkpoint(coordinator)
             if (
                 chunk.windows >= DAILY_CHUNK_MONTHS
                 and await _async_flush_chunk(hass, entry_id, coordinator, chunk) == BATCH_FATAL
@@ -637,13 +632,13 @@ async def _async_backfill_monthly(
         _LOGGER.warning("Monthly backfill fetch failed for %s..%s: %s", incomplete[0], fetch_end_day, exc)
         for day in incomplete:
             await _async_note_failed(coordinator, day.isoformat(), f"Monthly fetch failed: {exc}")
-        await _async_save_checkpoint(hass, entry_id, store)
+        await _async_save_checkpoint(coordinator)
         return False
 
     if not response.intervals:
         for day in incomplete:
             await _async_note_failed(coordinator, day.isoformat(), "Monthly response empty")
-        await _async_save_checkpoint(hass, entry_id, store)
+        await _async_save_checkpoint(coordinator)
         return False
 
     needed_days = set(incomplete)
@@ -697,7 +692,7 @@ async def _async_backfill_monthly(
                 "Monthly statistics deferred (reason logged above); leaving %s covered day(s) incomplete for retry",
                 len(set(covered_days)),
             )
-            await _async_save_checkpoint(hass, entry_id, store)
+            await _async_save_checkpoint(coordinator)
             return False
         if result == BATCH_FATAL:
             # Marker retained on disk for boot repair: stop the monthly tier so
@@ -721,7 +716,7 @@ async def _async_backfill_monthly(
         # The response had periods, just none covering these days (mid-service gap).
         for day in sorted(needed_days):
             await _async_note_failed(coordinator, day.isoformat(), "No monthly period covers this day")
-    await _async_save_checkpoint(hass, entry_id, store)
+    await _async_save_checkpoint(coordinator)
     return False
 
 
@@ -790,7 +785,7 @@ async def async_backfill_range(
         await coordinator.async_persist_sync_progress()
         store.target_start = None
         store.target_end = None
-        await async_save_import_state(hass, entry_id, store)
+        await coordinator.async_save_store()
         return
 
     range_start, range_end = days[0], days[-1]
@@ -895,13 +890,13 @@ async def async_backfill_range(
     in_job = {d.isoformat() for d in days}
     completed = set(store.completed_local_dates)
     store.failed_local_dates = [iso for iso in store.failed_local_dates if iso not in completed]
-    await async_save_import_state(hass, entry_id, store)
+    await coordinator.async_save_store()
 
     if not remaining:
         # Every in-job day is completed, so the filter above already cleared their failures.
         store.target_start = None
         store.target_end = None
-        await async_save_import_state(hass, entry_id, store)
+        await coordinator.async_save_store()
         coordinator.complete_sync_job(message="Backfill done")
         await coordinator.async_persist_sync_progress()
     else:

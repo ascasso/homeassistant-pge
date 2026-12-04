@@ -10,17 +10,21 @@ Covers the slow-storage resilience layer in ``store.py``:
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import gc
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.core import HomeAssistant
 
 from custom_components.pge_energy import backfill
 from custom_components.pge_energy import store as store_mod
+from custom_components.pge_energy.coordinator import PGECoordinator
 from custom_components.pge_energy.models import SyncProgressSnapshot, UsageInterval, UsageResolution
 from custom_components.pge_energy.statistics import ImportBaselineResult
 from custom_components.pge_energy.store import (
@@ -31,6 +35,7 @@ from custom_components.pge_energy.store import (
     discard_store_cache,
     reset_import_progress,
 )
+from tests.save_store import bind_save
 
 
 def _hourly_interval(start: datetime) -> UsageInterval:
@@ -97,7 +102,6 @@ def _reset_registry():
             follow.cancel()
     store_mod._SAVE_STATES.clear()
     store_mod._STORES.clear()
-    store_mod._RETIRED_OBJECTS.clear()
 
 
 @pytest.fixture
@@ -169,7 +173,7 @@ async def test_dirty_checkpoint_persisted_before_recorder_import(monkeypatch):
         order.append("import")
         return ImportBaselineResult(1)
 
-    monkeypatch.setattr(backfill, "async_save_import_state", _record_save)
+    bind_save(coord, _record_save)
     monkeypatch.setattr(backfill, "async_import_with_baseline", _record_import)
 
     ok = await backfill._async_import_batch(_FakeHass(), "entry1", coord, [interval])
@@ -195,7 +199,7 @@ async def test_batch_deferred_when_preimport_checkpoint_times_out(monkeypatch):
         raise TimeoutError
 
     record_import = AsyncMock(return_value=SimpleNamespace(cost_failed_days=[]))
-    monkeypatch.setattr(backfill, "async_save_import_state", _timeout_save)
+    bind_save(coord, _timeout_save)
     monkeypatch.setattr(backfill, "async_import_with_baseline", record_import)
 
     ok = await backfill._async_import_batch(_FakeHass(), "entry1", coord, [interval])
@@ -234,7 +238,7 @@ async def test_deferred_batch_progress_save_does_not_persist_phantom_dirty(monke
             )
         )
 
-    monkeypatch.setattr(backfill, "async_save_import_state", _timeout_then_record)
+    bind_save(coord, _timeout_then_record)
     monkeypatch.setattr(
         backfill,
         "async_import_with_baseline",
@@ -247,7 +251,7 @@ async def test_deferred_batch_progress_save_does_not_persist_phantom_dirty(monke
 
     # Mimic the hourly caller after DEFERRED: progress save only, days stay
     # incomplete and are not classified as failed.
-    await backfill._async_save_checkpoint(_FakeHass(), "entry1", store)
+    await backfill._async_save_checkpoint(coord)
     assert saved_payloads, "expected a debounced progress save after DEFERRED"
     assert all(payload.dirty_from is None for payload in saved_payloads)
     assert store.failed_local_dates == []
@@ -292,7 +296,7 @@ async def test_hourly_deferred_does_not_mark_days_failed(monkeypatch):
     monkeypatch.setattr(backfill, "explicit_gap_intervals", lambda _clipped: [])
     monkeypatch.setattr(backfill, "is_invalid_closed_day", lambda *_a, **_k: False)
     monkeypatch.setattr(backfill, "_async_import_batch", AsyncMock(return_value=backfill.BATCH_DEFERRED))
-    monkeypatch.setattr(backfill, "async_save_import_state", AsyncMock())
+    bind_save(coord, AsyncMock())
 
     await backfill._async_backfill_hourly(_FakeHass(), "entry1", coord, day, day)
     assert store.failed_local_dates == []
@@ -321,7 +325,7 @@ async def test_hourly_failed_still_marks_days_failed(monkeypatch):
     monkeypatch.setattr(backfill, "explicit_gap_intervals", lambda _clipped: [])
     monkeypatch.setattr(backfill, "is_invalid_closed_day", lambda *_a, **_k: False)
     monkeypatch.setattr(backfill, "_async_import_batch", AsyncMock(return_value=backfill.BATCH_FAILED))
-    monkeypatch.setattr(backfill, "async_save_import_state", AsyncMock())
+    bind_save(coord, AsyncMock())
 
     await backfill._async_backfill_hourly(_FakeHass(), "entry1", coord, day, day)
     assert day.isoformat() in store.failed_local_dates
@@ -362,7 +366,7 @@ async def test_daily_deferred_does_not_mark_days_failed(monkeypatch):
     )
     monkeypatch.setattr(backfill, "BACKFILL_DELAY_BETWEEN_CHUNKS", 0)
     monkeypatch.setattr(backfill, "_async_import_batch", AsyncMock(return_value=backfill.BATCH_DEFERRED))
-    monkeypatch.setattr(backfill, "async_save_import_state", AsyncMock())
+    bind_save(coord, AsyncMock())
 
     await backfill._async_backfill_daily(_FakeHass(), "entry1", coord, day, day)
     assert store.failed_local_dates == []
@@ -394,7 +398,7 @@ async def test_postimport_checkpoint_is_enqueued_not_inline(monkeypatch):
     async def _record_import(*args, **kwargs):  # noqa: ARG002, ARG001
         return ImportBaselineResult(1)
 
-    monkeypatch.setattr(backfill, "async_save_import_state", _record_save)
+    bind_save(coord, _record_save)
     monkeypatch.setattr(backfill, "async_import_with_baseline", _record_import)
 
     ok = await backfill._async_import_batch(_FakeHass(), "entry1", coord, [interval])
@@ -1123,7 +1127,7 @@ async def test_unload_flush_lands_pending_save_of_retiring_object(patched_store)
     assert patched_store.calls == 0  # still inside the debounce window
 
     # Same order as async_unload_entry: retire before the first await, flush later.
-    store_mod.invalidate_import_state_object("entry1", data)
+    data.retired = True
     assert await async_flush_import_state(hass, "entry1", retiring=data) is True
     assert patched_store.calls == 1
     assert patched_store.saves[-1]["completed_local_dates"] == ["2026-01-01"]
@@ -1144,7 +1148,7 @@ async def test_flush_naming_another_object_does_not_bypass_retirement(patched_st
     data = ImportStoreData(account_key="k")
     data.completed_local_dates.append("2026-01-01")
     await async_save_import_state(hass, "entry1", data, critical=False)
-    store_mod.invalidate_import_state_object("entry1", data)
+    data.retired = True
 
     other = ImportStoreData(account_key="k")
     assert await async_flush_import_state(hass, "entry1", retiring=other) is False
@@ -1160,7 +1164,7 @@ async def test_retired_marker_does_not_reject_a_later_store_object(patched_store
     """
     hass = _FakeHass()
     old = ImportStoreData(account_key="k")
-    store_mod.invalidate_import_state_object("entry1", old)
+    old.retired = True
     discard_store_cache("entry1")
     del old
     gc.collect()
@@ -1183,8 +1187,8 @@ async def test_every_retired_generation_stays_rejected(patched_store):
     gen_a = ImportStoreData(account_key="k")
     gen_b = ImportStoreData(account_key="k")
     gen_c = ImportStoreData(account_key="k")
-    store_mod.invalidate_import_state_object("entry1", gen_a)
-    store_mod.invalidate_import_state_object("entry1", gen_b)
+    gen_a.retired = True
+    gen_b.retired = True
 
     gen_a.completed_local_dates.append("stale-a")
     gen_b.completed_local_dates.append("stale-b")
@@ -1193,7 +1197,7 @@ async def test_every_retired_generation_stays_rejected(patched_store):
     assert await async_save_import_state(hass, "entry1", gen_c, critical=True) is True
     assert patched_store.calls == 1
 
-    store_mod.restore_import_state_object("entry1", gen_b)
+    gen_b.retired = False
     assert await async_save_import_state(hass, "entry1", gen_a, critical=True) is False
     assert await async_save_import_state(hass, "entry1", gen_b, critical=True) is True
     assert patched_store.calls == 2
@@ -1203,10 +1207,162 @@ async def test_failed_unload_restores_the_retired_object(patched_store):
     """A failed platform unload puts the same live object back in service."""
     hass = _FakeHass()
     data = ImportStoreData(account_key="k")
-    store_mod.invalidate_import_state_object("entry1", data)
+    data.retired = True
     assert await async_save_import_state(hass, "entry1", data, critical=True) is False
 
-    store_mod.restore_import_state_object("entry1", data)
+    data.retired = False
     data.completed_local_dates.append("2026-01-01")
     assert await async_save_import_state(hass, "entry1", data, critical=True) is True
     assert patched_store.calls == 1
+
+
+# --- Saves go through the coordinator (fork issue 52) ---------------------------
+
+
+def _coordinator(entry_id: str = "entry1") -> PGECoordinator:
+    """A coordinator after load: its own Store object, a hass that runs tasks."""
+    hass = MagicMock(spec=HomeAssistant)
+    hass.data = {}
+    entry = MagicMock()
+    entry.entry_id = entry_id
+    entry.data = {"account_id": "acct", "account_key": "keykeykeykeykeyk"}
+    coord = PGECoordinator(hass, entry, MagicMock(account_key="keykeykeykeykeyk"), MagicMock())
+    coord.hass = _FakeHass()
+    coord._import_store = ImportStoreData(account_key="keykeykeykeykeyk")
+    return coord
+
+
+async def test_a_service_call_across_two_reloads_cannot_save_an_old_generation(patched_store):
+    """A ``download_bill_pdf`` call still holding coordinator A after two reloads.
+
+    A and B were unloaded; only the live C writes.
+    """
+    gen_a, gen_b, gen_c = _coordinator(), _coordinator(), _coordinator()
+    gen_a.retire()
+    gen_b.retire()
+
+    gen_a.import_store.completed_local_dates.append("stale-a")
+    gen_b.import_store.completed_local_dates.append("stale-b")
+    assert await gen_a.async_save_store() is False
+    assert await gen_b.async_save_store(critical=False) is False
+    assert await gen_c.async_save_store() is True
+    assert patched_store.calls == 1
+    assert patched_store.saves[-1]["completed_local_dates"] == []
+
+
+async def test_a_save_waiting_for_the_store_lock_at_unload_is_discarded(patched_store):
+    """The save passed the coordinator's check before unload retired it."""
+    coord = _coordinator()
+    patched_store.delay = 0.05
+    coord.import_store.sync_done = 1
+    first = asyncio.create_task(coord.async_save_store())
+    while patched_store.calls == 0:
+        await asyncio.sleep(0)
+    coord.import_store.sync_done = 2
+    waiting = asyncio.create_task(coord.async_save_store())
+    await asyncio.sleep(0)
+    assert store_mod._SAVE_STATES["entry1"].lock.locked()
+
+    coord.retire()
+    assert await first is True
+    assert await waiting is False
+    assert patched_store.calls == 1
+    assert patched_store.saves[-1]["sync_done"] == 1
+
+
+async def test_a_debounced_save_queued_before_unload_lands_only_through_the_unload_flush(patched_store):
+    """The writer that wakes after retire writes nothing; unload's flush lands the state."""
+    coord = _coordinator()
+    coord.import_store.completed_local_dates.append("2026-01-01")
+    assert await coord.async_save_store(critical=False) is None
+
+    coord.retire()
+    await asyncio.sleep(store_mod.IMPORT_STATE_SAVE_DEBOUNCE_SECONDS * 3)
+    assert patched_store.calls == 0
+
+    assert await async_flush_import_state(coord.hass, "entry1", retiring=coord.import_store) is True
+    assert patched_store.calls == 1
+    assert patched_store.saves[-1]["completed_local_dates"] == ["2026-01-01"]
+
+    coord.import_store.completed_local_dates.append("2026-01-02")
+    assert await coord.async_save_store(critical=False) is False
+    discard_store_cache("entry1")
+    await asyncio.sleep(store_mod.IMPORT_STATE_SAVE_DEBOUNCE_SECONDS * 3)
+    assert patched_store.calls == 1
+
+
+async def test_a_deferred_save_of_an_unloaded_coordinator_is_not_written_by_the_follower(monkeypatch):
+    """A critical save parked behind a stalled write; unload retires before it drains."""
+    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 0.05)
+    release = asyncio.Event()
+
+    class _Held(_FakeStore):
+        async def async_save(self, payload):
+            self.calls += 1
+            await release.wait()
+            self.saves.append(payload)
+
+    held = _Held()
+    with patch.object(store_mod, "_store_for_entry", return_value=held):
+        coord = _coordinator()
+        coord.import_store.sync_done = 1
+        with pytest.raises(TimeoutError):
+            await coord.async_save_store()
+        coord.import_store.sync_done = 2
+        with pytest.raises(TimeoutError):
+            await coord.async_save_store()
+        state = store_mod._SAVE_STATES["entry1"]
+        assert state.deferred_obj is coord.import_store
+
+        coord.retire()
+        release.set()
+        follow = state.follow_task
+        assert follow is not None
+        await follow
+        assert held.calls == 1
+        assert held.saves[-1]["sync_done"] == 1
+
+
+async def test_a_failed_unload_puts_the_coordinator_back_in_service(patched_store):
+    coord = _coordinator()
+    coord.retire()
+    assert await coord.async_save_store() is False
+
+    coord.unretire()
+    coord.import_store.completed_local_dates.append("2026-01-01")
+    assert await coord.async_save_store() is True
+    assert patched_store.calls == 1
+
+
+def _save_references(tree: ast.AST) -> list[str]:
+    """Where a module names ``async_save_import_state``: "import" or the enclosing function."""
+    found: list[str] = []
+
+    def visit(node: ast.AST, function: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ImportFrom) and any(a.name == "async_save_import_state" for a in child.names):
+                found.append("import")
+            if (isinstance(child, ast.Name) and child.id == "async_save_import_state") or (
+                isinstance(child, ast.Attribute) and child.attr == "async_save_import_state"
+            ):
+                found.append(function)
+            inner = child.name if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef) else function
+            visit(child, inner)
+
+    visit(tree, "<module>")
+    return found
+
+
+def test_only_the_coordinator_saves_the_import_store():
+    """Every production save goes through ``PGECoordinator.async_save_store``.
+
+    That method refuses a save from an unloaded coordinator. A module that
+    called ``async_save_import_state`` itself would bypass it.
+    """
+    package = Path(store_mod.__file__).parent
+    found = {
+        path.name: refs
+        for path in sorted(package.rglob("*.py"))
+        if path.name != "store.py" and (refs := _save_references(ast.parse(path.read_text())))
+    }
+    assert found == {"coordinator.py": ["import", "async_save_store"]}
