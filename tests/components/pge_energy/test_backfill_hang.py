@@ -1163,7 +1163,7 @@ async def test_gapped_hourly_frontier_skips_coarse_tiers(monkeypatch):
 
     imported: list[UsageInterval] = []
 
-    async def capture_batch(_hass, _entry_id, _coordinator, intervals):
+    async def capture_batch(_hass, _entry_id, _coordinator, intervals, **_kwargs):
         imported.extend(intervals)
         return backfill.BATCH_OK
 
