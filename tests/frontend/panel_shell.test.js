@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { before, it } from "node:test";
+import { invalidateStatsCache } from "../../custom_components/pge_energy/frontend/data.js";
+import { galleryRecordCurrent, openChartDialog } from "../../custom_components/pge_energy/frontend/chart-gallery.js";
 
 let Panel;
 before(async () => {
@@ -111,7 +113,7 @@ function dialogRoot(chartHost, extraIds = {}) {
 function refreshPanel(root, registerChart) {
   const panel = Object.assign(Object.create(Panel.prototype), {
     shadowRoot: root, _galleryRenderGen: 1, _activeEntryId: "a",
-    _chartFactories: new Map(), _pendingMounts: new Map(),
+    _chartFactories: new Map(), _pendingMounts: new Map(), _fetchCache: new Map(),
     _renderKpis: async () => {},
     _softGallery: (fn) => fn(),
   });
@@ -158,4 +160,130 @@ it("a sync refresh keeps an expanded chart it does not rebuild", async () => {
   assert.equal(oldDestroyed, false);
   assert.equal(panel._dialogChart, old);
   assert.equal(dialog.open, true);
+});
+
+// Issue 96: the refresh replaced the factory map and rebuilt only the
+// FACTORY_RENDERERS charts, so a Billing chart lost its record.
+function sourceHost(extra = {}) {
+  return { isConnected: true, closest: () => null, ...extra };
+}
+function record(panel, id, host, factory) {
+  return { id, factory, sourceHost: host, promise: null, stamp: { entryId: "a", gen: panel._galleryRenderGen } };
+}
+
+it("a sync refresh keeps the expand button of a chart it does not rebuild", async () => {
+  const billingHost = sourceHost();
+  const { root } = dialogRoot(sourceHost(), { "chart-billing": billingHost });
+  const panel = refreshPanel(root, null);
+  const drawn = [];
+  panel._chartFactories.set(
+    "chart-billing",
+    record(panel, "chart-billing", billingHost, async (target) => { drawn.push(target); return { destroy() {} }; }),
+  );
+  await panel._refreshGalleriesAfterSync();
+  await openChartDialog(panel, "chart-billing", null);
+  assert.equal(drawn.length, 1);
+});
+
+it("a sync refresh does not redraw an open expanded carried chart", async () => {
+  const billingHost = sourceHost();
+  const { root } = dialogRoot(sourceHost(), { "chart-billing": billingHost });
+  const panel = refreshPanel(root, null);
+  let drawn = 0;
+  panel._chartFactories.set(
+    "chart-billing",
+    record(panel, "chart-billing", billingHost, async () => { drawn += 1; return { destroy() {} }; }),
+  );
+  let destroyed = false;
+  const open = { destroy() { destroyed = true; } };
+  panel._dialogChartId = "chart-billing";
+  panel._dialogChart = open;
+  await panel._refreshGalleriesAfterSync();
+  assert.equal(drawn, 0);
+  assert.equal(destroyed, false);
+  assert.equal(panel._dialogChart, open);
+});
+
+it("a sync refresh opens a rebuilt chart from its new factory only", async () => {
+  const heroHost = sourceHost();
+  const { root } = dialogRoot(sourceHost(), { "chart-x": heroHost });
+  const calls = [];
+  const panel = refreshPanel(root, (p) => {
+    p._chartFactories.set("chart-x", record(p, "chart-x", heroHost, async () => { calls.push("new"); return { destroy() {} }; }));
+  });
+  panel._chartFactories.set("chart-x", record(panel, "chart-x", heroHost, async () => { calls.push("old"); return { destroy() {} }; }));
+  await panel._refreshGalleriesAfterSync();
+  await openChartDialog(panel, "chart-x", null);
+  assert.deepEqual(calls, ["new"]);
+});
+
+it("a sync refresh keeps a lazy mount of a chart it does not rebuild", async () => {
+  const lateHost = sourceHost();
+  const { root } = dialogRoot(sourceHost(), { "chart-late": lateHost });
+  const panel = refreshPanel(root, null);
+  const late = record(panel, "chart-late", lateHost, async () => ({ destroy() {} }));
+  panel._chartFactories.set("chart-late", late);
+  panel._pendingMounts.set(lateHost, late);
+  await panel._refreshGalleriesAfterSync();
+  assert.equal(panel._pendingMounts.get(lateHost), late);
+  assert.equal(galleryRecordCurrent(panel, late), true);
+});
+
+it("a sync refresh drops records of a gone host, a stale record and a hidden figure", async () => {
+  const goneHost = sourceHost();
+  const hiddenHost = sourceHost({ closest: () => ({ hidden: true }) });
+  const staleHost = sourceHost();
+  const { root } = dialogRoot(sourceHost(), { "chart-hidden": hiddenHost, "chart-stale": staleHost });
+  const panel = refreshPanel(root, null);
+  panel._chartFactories.set("chart-gone", record(panel, "chart-gone", goneHost, async () => null));
+  panel._chartFactories.set("chart-hidden", record(panel, "chart-hidden", hiddenHost, async () => null));
+  const stale = record(panel, "chart-stale", staleHost, async () => null);
+  stale.stamp.gen = 0;
+  panel._chartFactories.set("chart-stale", stale);
+  await panel._refreshGalleriesAfterSync();
+  assert.deepEqual([...panel._chartFactories.keys()], []);
+});
+
+function readPanel(root, source) {
+  const panel = refreshPanel(root, null);
+  panel._fetchCache = new Map();
+  panel._hass = { callWS: (msg) => source(msg) };
+  return panel;
+}
+const READ = { start: "2026-12-01T00:00:00Z", end: "2026-12-02T00:00:00Z", period: "hour" };
+const rows = (change) => ({ s: [{ start: Date.parse("2026-12-01T00:00:00Z"), change }] });
+
+it("a panel read after a sync refresh returns the new data", async () => {
+  invalidateStatsCache();
+  const { root } = dialogRoot(sourceHost());
+  let value = 1;
+  const panel = readPanel(root, async () => rows(value));
+  assert.deepEqual((await panel._fetchCached("s", READ)).values, [1]);
+  value = 2;
+  invalidateStatsCache();
+  await panel._refreshGalleriesAfterSync();
+  assert.deepEqual((await panel._fetchCached("s", READ)).values, [2]);
+});
+
+it("a read started before the sync refresh does not put old data back", async () => {
+  invalidateStatsCache();
+  const { root } = dialogRoot(sourceHost());
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let value = 1;
+  const panel = readPanel(root, async () => {
+    const sent = value;
+    if (sent === 1) await gate;
+    return rows(sent);
+  });
+  const early = panel._fetchCached("s", READ);
+  value = 2;
+  invalidateStatsCache();
+  await panel._refreshGalleriesAfterSync();
+  // Released late, so a read that waited on the old request would see 1.
+  setTimeout(release, 20);
+  assert.deepEqual((await panel._fetchCached("s", READ)).values, [2]);
+  release();
+  assert.deepEqual((await early).values, [1]);
+  assert.deepEqual((await panel._fetchCached("s", READ)).values, [2]);
 });

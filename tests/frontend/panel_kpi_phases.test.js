@@ -189,6 +189,8 @@ it("a completed sync reads the recorder tiles again", async () => {
     panel[name] = async () => {};
   }
   panel._softGallery = (fn) => fn();
+  panel._chartFactories = new Map();
+  panel._pendingMounts = new Map();
   panel.shadowRoot.querySelectorAll = () => [];
   await panel._renderKpis();
   await panel._refreshGalleriesAfterSync();
