@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from freezegun.api import FrozenDateTimeFactory
@@ -76,6 +77,7 @@ from custom_components.pge_energy.auth import generate_stable_account_key
 from custom_components.pge_energy.const import DOMAIN, VERSION
 from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
 from custom_components.pge_energy.diagnostics import async_get_config_entry_diagnostics
+from custom_components.pge_energy.websocket import websocket_sync_subscribe
 from tests.recorder.pge_fake_backend import (
     API_HOST,
     BIG_MIDNIGHT,
@@ -799,6 +801,42 @@ async def test_unload_and_reload_from_stored_state(e2e: EndToEnd, caplog: pytest
     assert after == before
     # Pytest stops capturing output for a moment between the test and its
     # teardown; a busy recorder thread would log straight to the terminal.
+    await async_wait_recording_done(hass)
+
+
+async def test_open_panel_subscription_follows_an_entry_reload(e2e: EndToEnd) -> None:
+    """Fork issue 107: the subscription moves to the coordinator of a reloaded entry."""
+    hass, entry = e2e.hass, e2e.entry
+    old = e2e.coordinator
+    connection = MagicMock()
+    connection.subscriptions = {}
+    entity_listeners = len(old._listeners)
+    websocket_sync_subscribe(hass, connection, {"id": 5, "type": f"{DOMAIN}/sync/subscribe"})
+    assert len(old._listeners) == entity_listeners + 1
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert old._listeners == {}
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await _settle(hass)
+    new = e2e.coordinator
+    assert new is not old
+    # The new entities listen too; the subscription added one more.
+    assert old._listeners == {}
+    entity_listeners = len(new._listeners) - 1
+    assert entity_listeners > 0
+
+    # The reload sent a snapshot of the new coordinator, and a sync event on it
+    # reaches the panel.
+    pushed = [call.args[0] for call in connection.send_message.call_args_list]
+    assert pushed[-1]["id"] == 5
+    assert [row["entry_id"] for row in pushed[-1]["event"]["entries"]] == [entry.entry_id]
+    connection.send_message.reset_mock()
+    new.async_update_listeners()
+    assert connection.send_message.call_count == 1
+
+    connection.subscriptions[5]()
+    assert len(new._listeners) == entity_listeners
     await async_wait_recording_done(hass)
 
 
