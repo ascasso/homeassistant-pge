@@ -21,6 +21,8 @@ from .api_host import (
     get_resolver,
     graphql_url,
     host_detail,
+    is_redirect,
+    redirect_failure,
     token_exchange_url,
 )
 from .billing_api import account_detail_list_params
@@ -37,6 +39,7 @@ from .exceptions import (
     PGEMfaUnsupportedError,
     PGEPasswordRejectedError,
     PGERateLimitError,
+    PGERedirectError,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -215,10 +218,14 @@ async def _post_json(
     body: dict[str, Any] | None,
 ) -> tuple[int, dict[str, Any]]:
     try:
-        request_kwargs: dict[str, Any] = {"headers": headers}
+        # Never follow a redirect: aiohttp would resend the body and the
+        # ``idp_access_token`` header to whatever host ``Location`` names.
+        request_kwargs: dict[str, Any] = {"headers": headers, "allow_redirects": False}
         if body is not None:
             request_kwargs["json"] = body
         async with session.post(url, **request_kwargs) as resp:
+            if is_redirect(resp.status):
+                raise redirect_failure(resp, url)
             if resp.status == 401:
                 # Return the body so Cognito can still map MFA, CAPTCHA, and lockout.
                 # Token exchange decides whether this 401 is auth or a guessed-host miss.
@@ -547,6 +554,9 @@ async def _cognito_password_auth(
             # Never retry a challenge, a throttle or lockout, or a refusal:
             # each extra attempt counts toward Cognito's password lockout.
             # The caller logs a refusal once, so it is not logged here.
+            raise
+        except PGERedirectError:
+            # The same request gets the same redirect; retrying only resends the password.
             raise
         except PGEConnectionError as exc:
             last_connection_error = exc

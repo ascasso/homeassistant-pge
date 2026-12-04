@@ -16,6 +16,10 @@
 - Passwords
 - MFA codes (not supported; still never log if observed)
 
+## Outbound requests
+
+Requests to PGE and Cognito never follow redirects (`allow_redirects=False`), so a password, refresh token, ID token, or bearer token never goes to a host named in a `Location` header. A 3xx answer is a host failure. The log names only the status and the target hostname.
+
 ## Storage
 
 | Data                                 | Location         | Notes                                                                      |
