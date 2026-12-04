@@ -29,6 +29,7 @@ from .const import (
 from .coordinator import PGECoordinator
 from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
 from .exceptions import PGEAuthenticationError, PGERateLimitError
+from .import_transaction import async_import_locked
 from .models import UsageInterval, UsageResolution
 from .options import (
     compute_hourly_date_range,
@@ -36,8 +37,8 @@ from .options import (
     get_entry_option,
     iter_month_windows,
 )
-from .statistics import async_import_with_baseline, stage_coarse_totals
-from .store import ImportStoreData, async_save_import_state, import_state_backoff_remaining
+from .statistics import async_import_with_baseline
+from .store import ImportStoreData, async_save_import_state
 from .time_util import PGE_TZ, iter_local_days, local_day_bounds, today_local
 from .usage_direction import explicit_gap_intervals, importable_energy_intervals
 
@@ -176,45 +177,18 @@ def _mark_failed(store: ImportStoreData, iso: str) -> None:
         store.failed_local_dates.append(iso)
 
 
-_CHECKPOINT_SAVE_ATTEMPTS = 2
-
-
 async def _async_save_checkpoint(
     hass: HomeAssistant,
     entry_id: str,
     store: ImportStoreData,
-    *,
-    durable: bool = False,
-) -> bool:
-    """Save backfill checkpoints with an explicit durability mode.
+) -> None:
+    """Progress and tier saves: enqueued through the debounced writer.
 
-    ``durable=True`` (pre-import ``dirty_from`` markers): inline write retried
-    once so a crash mid-import can still find its recovery marker. Returns
-    False when the marker could not be landed; callers must then keep the
-    batch's days incomplete instead of touching recorder data.
-
-    ``durable=False`` (post-import / progress / tier saves): enqueue through the
-    debounced writer — losing one only narrows crash-recovery coverage until the
-    next batch's durable checkpoint absorbs it (recorder overwrite semantics).
+    Losing one only narrows crash-recovery coverage until the next batch's
+    durable pre-import save absorbs it (recorder overwrite semantics).
     """
-    if not durable:
-        with contextlib.suppress(TimeoutError):
-            await async_save_import_state(hass, entry_id, store, critical=False)
-        return True
-    for _attempt in range(_CHECKPOINT_SAVE_ATTEMPTS):
-        try:
-            result = await async_save_import_state(hass, entry_id, store)
-        except TimeoutError:
-            # A known-stalled write already parked this payload or queued one
-            # follower. A second attempt would only reopen the same window.
-            if import_state_backoff_remaining(entry_id) > 0:
-                return False
-            continue
-        # A discarded-as-stale save returns False: the store was replaced by a
-        # reset/reload and retrying with the same obsolete object cannot
-        # succeed, so the caller defers the batch.
-        return result is not False
-    return False
+    with contextlib.suppress(TimeoutError):
+        await async_save_import_state(hass, entry_id, store, critical=False)
 
 
 async def _async_note_completed(
@@ -264,129 +238,29 @@ async def _async_import_batch(
 ) -> str:
     if not intervals:
         return BATCH_OK
-    store = coordinator.import_store
-    fatal_exc: BaseException | None = None
-    async with coordinator.import_lock:
-        # A hard-released orphaned run carries a revoked generation (its task
-        # context captured the old run generation). Defer before touching
-        # checkpoint or recorder state so a successor job owns the store.
-        stale_check = getattr(coordinator, "_is_stale_backfill_generation", None)
-        if callable(stale_check) and stale_check():
-            _LOGGER.warning(
-                "Backfill batch stale after hard release; deferring %s interval(s)",
-                len(intervals),
-            )
-            return BATCH_DEFERRED
-        # Rebind to the CURRENT store: a hard-released/orphaned run can wait
-        # here while a checkpoint reset or reload replaces and rebinds it.
-        # Adopting the live object keeps the durable marker on the store the
-        # rest of the integration reads — otherwise this critical save would
-        # be discarded as stale yet report success, and the import would run
-        # without crash recovery.
-        store = coordinator.import_store
-        # A prior importer whose recorder import raised left its recovery
-        # marker retained (memory + disk). Overwriting dirty_from here would
-        # destroy the earliest repair boundary — defer until repair clears it.
-        if store.dirty_from is not None:
-            _LOGGER.warning(
-                "Backfill batch deferred: recovery marker %s awaiting repair",
-                store.dirty_from,
-            )
-            return BATCH_DEFERRED
-        # Without the record of parked DAILY/MONTHLY totals (its migration
-        # read failed), partial hours would be added on top of a stored
-        # total. Retry the migration; defer before staging or marking.
-        if not store.coarse_provenance_migration_done and not await coordinator.async_coarse_record_ready_locked():
-            _LOGGER.warning(
-                "Backfill batch deferred: coarse-total record not built yet (recorder read failed); "
-                "leaving %s interval(s) for retry",
-                len(intervals),
-            )
-            return BATCH_DEFERRED
-        # Crash-recovery transaction under import_lock: set the recovery
-        # marker, land it durably, run the recorder import, then clear it.
-        # Correction polling / failed-range retries share this lock and the
-        # dirty_from field, so holding it end-to-end stops another importer
-        # from overwriting or erasing this batch's marker mid-import (a crash
-        # would then have no valid repair boundary). The durable gate still
-        # defers the whole batch when slow storage will not land the marker.
-        include_cost = _include_cost(coordinator)
-        # Write-ahead: the days this batch parks a DAILY/MONTHLY total on go
-        # into the Store record in the same durable save as the marker, so a
-        # crash mid-import cannot leave a total the record does not name.
-        staged = stage_coarse_totals(store, intervals, include_cost=include_cost)
-        store.dirty_from = min(iv.start for iv in intervals).isoformat()
-        if not await _async_save_checkpoint(hass, entry_id, store, durable=True):
-            _LOGGER.warning(
-                "Pre-import checkpoint timed out after %s attempt(s); deferring %s interval(s)",
-                _CHECKPOINT_SAVE_ATTEMPTS,
-                len(intervals),
-            )
-            # Marker never reached disk — clear the in-memory value so a later
-            # debounced progress save cannot persist a phantom dirty_from and
-            # trigger a spurious boot repair. The staged record entries go
-            # with it: nothing was imported.
-            store.dirty_from = None
-            staged.undo(store)
-            return BATCH_DEFERRED
-        try:
-            import_result = await async_import_with_baseline(
-                hass,
-                coordinator.account_key,
-                intervals,
-                include_cost=include_cost,
-                account_id=coordinator.account_id,
-                coarse_record=store,
-            )
-        except Exception as exc:
-            # Keep the marker (memory + disk): a partial recorder write may
-            # exist. The staged record entries stay too. An entry for a day
-            # that did not get its total is dropped at the next import of that
-            # day, unless the stored day happens to have a total's shape (one
-            # non-zero midnight row). Then it is dropped once an import carries
-            # that midnight value plus another hour with energy, or a complete
-            # hourly day, and until then incoming partial hours of that day
-            # are deferred. Handle outside the lock — runtime repair takes
-            # import_lock itself, and any waiter that grabs the lock first now
-            # hits the gate above and defers instead of replacing this
-            # boundary.
-            fatal_exc = exc
-        else:
-            # A MONTHLY total kept out of a month that already holds energy
-            # left the stored rows of its day unchanged. They may be a parked
-            # DAILY total, so the entry the write-ahead replaced comes back.
-            # A series whose write was not confirmed reports nothing here and
-            # keeps its write-ahead entries.
-            staged.restore(
-                store,
-                kwh_days=import_result.coarse_kwh.kept,
-                cost_days=import_result.coarse_cost.kept,
-            )
-            # Soft cost/temperature ack failures still clear dirty_from; mark days for retry.
-            for iso in import_result.cost_failed_days:
-                _mark_failed(store, iso)
-                if iso in store.completed_local_dates:
-                    store.completed_local_dates.remove(iso)
-            store.dirty_from = None
-            store.last_imported_start = min(iv.start for iv in intervals).isoformat()
-            store.last_imported_end = max(iv.end for iv in intervals).isoformat()
-            # Clear-save enqueued while still holding the lock so no other importer
-            # can interleave before the cleared state is queued for disk.
-            await _async_save_checkpoint(hass, entry_id, store)
-    if fatal_exc is not None:
-        _LOGGER.warning("Backfill import failed: %s", fatal_exc)
-        # Best-effort immediate repair of the dirty suffix so later batches are
-        # not blocked on the retained marker; if repair itself fails the marker
-        # persists and the gate above defers later batches until boot or a
-        # correction poll heals it.
-        await coordinator.async_repair_dirty_if_needed()
+    attempt = await async_import_locked(
+        hass,
+        entry_id,
+        coordinator,
+        intervals,
+        include_cost=_include_cost(coordinator),
+        save_state=async_save_import_state,
+        import_statistics=async_import_with_baseline,
+    )
+    if attempt.error is not None:
+        _LOGGER.warning("Backfill import failed: %s", attempt.error)
         return BATCH_FATAL
+    if attempt.result is None:
+        _LOGGER.warning(
+            "Backfill batch deferred (%s); leaving %s interval(s) for retry", attempt.outcome, len(intervals)
+        )
+        return BATCH_DEFERRED
     try:
         await coordinator.async_refresh_lifetime_totals()
     except Exception as exc:
         _LOGGER.warning("Backfill import failed: %s", exc)
         return BATCH_FAILED
-    return BATCH_OK if not import_result.cost_failed_days else BATCH_FAILED
+    return BATCH_OK if not attempt.result.cost_failed_days else BATCH_FAILED
 
 
 async def async_fetch_hourly_day(

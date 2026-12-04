@@ -159,6 +159,8 @@ class _FakeHass:
 
 def _batch_coordinator(store: ImportStoreData) -> SimpleNamespace:
     return SimpleNamespace(
+        retired=False,
+        _is_stale_backfill_generation=lambda: False,
         import_store=store,
         import_lock=asyncio.Lock(),
         account_key="acct",

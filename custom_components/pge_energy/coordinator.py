@@ -56,6 +56,7 @@ from .exceptions import (
     PGESchemaError,
     PGETokenRejectedError,
 )
+from .import_transaction import ImportOutcome, async_import_locked
 from .models import (
     DataFreshness,
     ImportCheckpoint,
@@ -112,30 +113,14 @@ def _format_statistics_import_error(hass: HomeAssistant, exc: BaseException) -> 
     return f"Statistics import failed: {exc}"
 
 
-class _CorrectionImportError(Exception):
-    """Internal control flow: correction import raised with the marker retained.
-
-    Escapes the ``import_lock`` transaction so the handler can run runtime
-    repair AFTER the lock releases (repair takes the lock itself) and before
-    any waiting importer can replace the retained recovery boundary.
-    """
-
-    def __init__(self, message: str, cause: BaseException) -> None:
-        super().__init__(message)
-        self.cause = cause
-
-
-class _RecoveryPendingError(Exception):
-    """Internal control flow: a retained dirty_from blocks a new import."""
-
-
-class _CoarseRecordPendingError(Exception):
-    """Internal control flow: the record of parked totals is not built yet."""
-
-
-_COARSE_RECORD_PENDING_MESSAGE = (
-    "Statistics import deferred: coarse-total record not built yet (recorder read failed); will retry"
-)
+# Poll soft-fail messages for a transaction that did not import.
+_IMPORT_NOT_RUN_MESSAGES = {
+    ImportOutcome.DEFERRED: "correction import deferred: checkpoint not saved, or the entry is unloading",
+    ImportOutcome.RECOVERY_PENDING: "correction import skipped: retained recovery marker awaiting repair",
+    ImportOutcome.RECORD_PENDING: (
+        "Statistics import deferred: coarse-total record not built yet (recorder read failed); will retry"
+    ),
+}
 
 
 # Per-entry monotonic deadline for the next admitted network refresh.
@@ -782,20 +767,6 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             self._import_store.sync_started_at = datetime.now(UTC).isoformat()
         self._import_store.api_host = resolver_from_client(self.client).snapshot()
-
-    async def _async_save_import_store_resilient(self) -> bool:
-        """Checkpoint save that survives timeouts instead of failing the poll.
-
-        Returns False when the state could not be landed durably; callers that
-        need a crash-recovery marker must not mutate recorder data afterwards.
-        """
-        if self._retired:
-            return False
-        try:
-            result = await async_save_import_state(self.hass, self.entry.entry_id, self._import_store)
-        except TimeoutError:
-            return False
-        return result is not False
 
     async def async_persist_sync_progress(self) -> None:
         if self._retired or self._is_stale_backfill_generation():
@@ -1568,122 +1539,39 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self._newest_interval is None or newest > self._newest_interval:
                 self._newest_interval = newest
 
-            dirty_from = min(iv.start for iv in all_intervals).isoformat()
             # Persist tip before recorder import so a soft-fail still survives restart.
             self._apply_sensor_snapshots_to_store()
-            try:
-                async with self.import_lock:
-                    # Gate: a prior importer's hard failure left its recovery
-                    # marker unrepaired. Overwriting dirty_from here would
-                    # destroy the earliest repair boundary — bail out and let
-                    # the post-transaction handler repair instead.
-                    if self._import_store.dirty_from is not None:
-                        raise _RecoveryPendingError
-                    # Gate: without the record of parked DAILY/MONTHLY totals
-                    # (its migration read failed), partial hours would be added
-                    # on top of a stored total. Retry the migration; defer the
-                    # import while it still fails.
-                    if not await self.async_coarse_record_ready_locked():
-                        raise _CoarseRecordPendingError
-                    # Crash-recovery transaction under import_lock: land the
-                    # marker durably, import, then clear it — backfill batches and
-                    # failed-range retries share this lock and dirty_from, so
-                    # holding it end-to-end stops them from overwriting or erasing
-                    # this marker mid-import (a crash would lose boot repair).
-                    # Assign INSIDE the lock: a prior lock owner clears the shared
-                    # field as part of its own transaction, so a pre-lock
-                    # assignment could be erased before we ever save it.
-                    self._import_store.dirty_from = dirty_from
-                    if not await self._async_save_import_store_resilient():
-                        # The durable dirty_from marker did not land: a crash during the
-                        # recorder import would lose boot repair. Soft-fail this cycle —
-                        # days stay incomplete and the next poll retries; the tip merge
-                        # above remains valid in memory and Store keeps last-good data.
-                        # Clear the in-memory marker so terminal soft-fail persistence
-                        # cannot write a phantom dirty_from that never reached disk.
-                        self._import_store.dirty_from = None
-                        err = "import-state checkpoint save timed out before correction import"
-                        self._last_api_error = err
-                        return await self._async_soft_fail_poll(err, tracking=tracking)
-                    try:
-                        # Correction polls import HOURLY rows only, so there is
-                        # no coarse total to write ahead; the import still reads
-                        # and settles the Store record of parked totals.
-                        import_result = await async_import_with_baseline(
-                            self.hass,
-                            self.account_key,
-                            all_intervals,
-                            include_cost=self.include_cost,
-                            account_id=self.account_id,
-                            coarse_record=self._import_store,
-                        )
-                    except Exception as exc:
-                        # Marker stays retained (memory + disk): a partial recorder
-                        # write may exist. Escape the transaction so the handler
-                        # below can run runtime repair AFTER import_lock releases —
-                        # repairing under the lock would deadlock, and releasing
-                        # without repair would let a waiting importer replace this
-                        # boundary before it is rebuilt.
-                        raise _CorrectionImportError(
-                            _format_statistics_import_error(self.hass, exc),
-                            exc,
-                        ) from exc
-
-                    # Cost/temperature ack soft-fails still clear dirty_from so the
-                    # correction window is not stranded; mark those days for retry.
-                    soft_failed = set(import_result.cost_failed_days)
-                    for iso in soft_failed:
-                        if iso not in failed_days:
-                            failed_days.append(iso)
-                        if iso in verified_days:
-                            verified_days.remove(iso)
-                        if iso not in self._import_store.failed_local_dates:
-                            self._import_store.failed_local_dates.append(iso)
-                        if iso in self._import_store.completed_local_dates:
-                            self._import_store.completed_local_dates.remove(iso)
-
-                    self._import_store.dirty_from = None
-                    self._import_store.last_imported_start = min(iv.start for iv in all_intervals).isoformat()
-                    self._import_store.last_imported_end = max(iv.end for iv in all_intervals).isoformat()
-                    for iso in verified_days:
-                        if iso not in self._import_store.completed_local_dates:
-                            self._import_store.completed_local_dates.append(iso)
-                        if iso in self._import_store.failed_local_dates:
-                            self._import_store.failed_local_dates.remove(iso)
-                    # Clear the durable pre-import marker (and land completions) while
-                    # still holding the lock. Retry once so a single slow-storage stall
-                    # does not leave dirty_from on disk after a successful import.
-                    post_saved = False
-                    for _attempt in range(2):
-                        if await self._async_save_import_store_resilient():
-                            post_saved = True
-                            break
-                    if not post_saved:
-                        _LOGGER.warning(
-                            "Post-import checkpoint save timed out after retry; "
-                            "dirty_from/completions may lag on disk until the next durable save"
-                        )
-            except _CorrectionImportError as exc:
-                # Best-effort immediate repair of the dirty suffix so the next
-                # importer is not gated on the retained marker; if repair fails
-                # the marker persists for boot repair and the gates in the
-                # backfill/retry/correction paths defer until it heals.
-                await self.async_repair_dirty_if_needed()
+            attempt = await async_import_locked(
+                self.hass,
+                self.entry.entry_id,
+                self,
+                all_intervals,
+                include_cost=self.include_cost,
+                save_state=async_save_import_state,
+                import_statistics=async_import_with_baseline,
+                complete_days=verified_days,
+            )
+            if attempt.error is not None:
+                # FATAL: the marker stays and the repair already ran; if it
+                # failed, boot or the next poll repairs before anything imports.
                 return await self._async_soft_fail_poll(
-                    str(exc),
+                    _format_statistics_import_error(self.hass, attempt.error),
                     tracking=tracking,
-                    hard_exc=exc.cause,
+                    hard_exc=attempt.error,
                 )
-            except _RecoveryPendingError:
-                await self.async_repair_dirty_if_needed()
-                err = "correction import skipped: retained recovery marker awaiting repair"
-                self._last_api_error = err
-                return await self._async_soft_fail_poll(err, tracking=tracking)
-            except _CoarseRecordPendingError:
+            if attempt.result is None:
+                if attempt.outcome is ImportOutcome.RECOVERY_PENDING:
+                    await self.async_repair_dirty_if_needed()
                 # Nothing was written and no day is marked complete; the tip
                 # merged above keeps the sensors current. The next poll retries.
-                self._last_api_error = _COARSE_RECORD_PENDING_MESSAGE
-                return await self._async_soft_fail_poll(_COARSE_RECORD_PENDING_MESSAGE, tracking=tracking)
+                err = _IMPORT_NOT_RUN_MESSAGES[attempt.outcome]
+                self._last_api_error = err
+                return await self._async_soft_fail_poll(err, tracking=tracking)
+            for iso in attempt.result.cost_failed_days:
+                if iso not in failed_days:
+                    failed_days.append(iso)
+                if iso in verified_days:
+                    verified_days.remove(iso)
             try:
                 await self.async_refresh_lifetime_totals()
             except Exception as exc:
