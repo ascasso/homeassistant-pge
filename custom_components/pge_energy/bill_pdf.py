@@ -22,7 +22,10 @@ from homeassistant.helpers import aiohttp_client
 
 from .api_host import (
     MAX_AUTH_ATTEMPTS,
+    FailureClass,
     bill_pdf_url,
+    classify_http,
+    content_type_of,
     host_detail,
     is_redirect,
     redirect_failure,
@@ -153,7 +156,8 @@ async def async_download_bill_pdf(
         try:
             origin = await hosts.acquire(session, exclude=exclude)
         except PGEConnectionError as exc:
-            last_error = exc
+            # No host left. A failure a host gave says more than the empty sweep.
+            last_error = last_error or exc
             if _attempt + 1 >= MAX_AUTH_ATTEMPTS:
                 break
             await asyncio.sleep(min(2**_attempt, 8))
@@ -190,11 +194,6 @@ async def async_download_bill_pdf(
                     raise PGEAuthenticationError("Token expired or invalid")
                 if resp.status == 403:
                     raise PGEAuthorizationError("Access forbidden")
-                if resp.status in (502, 503, 504):
-                    exclude.add(origin)
-                    hosts.mark_failure(origin, status=resp.status)
-                    last_error = PGEConnectionError(host_detail(f"HTTP {resp.status}", url))
-                    continue
                 if resp.status != 200:
                     body = await resp.text()
                     _LOGGER.debug(
@@ -202,6 +201,12 @@ async def async_download_bill_pdf(
                         resp.status,
                         len(body),
                     )
+                    kind = classify_http(resp.status, content_type=content_type_of(resp), body=body)
+                    if kind is FailureClass.HOST:
+                        exclude.add(origin)
+                        hosts.mark_failure(origin, status=resp.status)
+                        last_error = PGEConnectionError(host_detail(f"HTTP {resp.status}", url))
+                        continue
                     raise PGEConnectionError(host_detail(f"HTTP {resp.status}", url))
 
                 data = await resp.read()
