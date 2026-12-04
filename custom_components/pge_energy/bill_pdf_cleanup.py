@@ -20,7 +20,7 @@ from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN, LEGACY_BILL_PDF_ENTITY_UNIQUE_SUFFIXES, LEGACY_BILL_PDF_STATISTIC_SUFFIXES
 from .statistics import _get_statistic_id
-from .store import ImportStoreData, async_save_import_state
+from .store import ImportStoreData, SaveStore
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -40,7 +40,7 @@ def legacy_bill_pdf_statistic_ids(account_key: str) -> list[str]:
 async def async_remove_bill_pdf_parse_artifacts(
     hass: HomeAssistant,
     *,
-    entry_id: str,
+    save_store: SaveStore,
     account_key: str,
     store: ImportStoreData,
 ) -> bool:
@@ -94,5 +94,5 @@ async def async_remove_bill_pdf_parse_artifacts(
         "y" if len(removed) == 1 else "ies",
     )
     store.bill_pdf_parse_cleanup_done = True
-    await async_save_import_state(hass, entry_id, store)
+    await save_store()
     return True

@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import time
-import weakref
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -33,6 +33,11 @@ _STORES: dict[str, ImportStateStore] = {}
 
 # Per-entry debounced-write coordination (dirty flag + pending writer task).
 _SAVE_STATES: dict[str, _SaveState] = {}
+
+# A bound save of one coordinator's Store (``PGECoordinator.async_save_store``).
+# Modules other than the coordinator receive this instead of saving a Store
+# object themselves.
+SaveStore = Callable[..., Awaitable[bool | None]]
 
 
 @dataclass
@@ -179,6 +184,14 @@ class ImportStoreData:
     ptr_detected_event: dict[str, Any] | None = None
     # Distinguishes "detection has never run" from "ran when history was empty".
     ptr_detection_initialized: bool = False
+
+    # Not a field: never saved, and False on every loaded object. The one
+    # coordinator that owns this object sets it on unload (``retire``) and
+    # clears it when the unload fails. The store discards every save of a
+    # retired object, including one queued before the unload (debounced
+    # writer, deferred follower) or waiting for the per-entry lock. Unload's
+    # own final flush is the one exception (``retiring=``).
+    retired = False
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -374,44 +387,8 @@ def _save_state(entry_id: str) -> _SaveState:
     return state
 
 
-# Every store object retired by an unloaded coordinator of the entry, for as
-# long as it is alive. Survives ``discard_store_cache`` so a
-# cancellation-delayed writer cannot persist after the Store cache is gone.
-# Every generation is kept, not only the newest: a service call still running
-# across two reloads holds the store from two generations back, and its save
-# must not overwrite the live one. Held as weak references, not as ``id()``:
-# an id is reused once the object is freed, and a later live store object that
-# got the same id would have every save discarded. Dead references are pruned
-# on each retire and restore.
-_RETIRED_OBJECTS: dict[str, list[weakref.ReferenceType[ImportStoreData]]] = {}
-
-
-def _live_retired(
-    entry_id: str, *, without: ImportStoreData | None = None
-) -> list[weakref.ReferenceType[ImportStoreData]]:
-    return [ref for ref in _RETIRED_OBJECTS.get(entry_id, ()) if (obj := ref()) is not None and obj is not without]
-
-
-def invalidate_import_state_object(entry_id: str, obj: ImportStoreData) -> None:
-    """Reject further saves of ``obj`` until ``restore_import_state_object``."""
-    _RETIRED_OBJECTS[entry_id] = [*_live_retired(entry_id, without=obj), weakref.ref(obj)]
-
-
-def restore_import_state_object(entry_id: str, obj: ImportStoreData) -> None:
-    """Undo a retire when platform unload failed and this object is still live."""
-    refs = _live_retired(entry_id, without=obj)
-    if refs:
-        _RETIRED_OBJECTS[entry_id] = refs
-    else:
-        _RETIRED_OBJECTS.pop(entry_id, None)
-
-
-def clear_retired_import_object(entry_id: str) -> None:
-    _RETIRED_OBJECTS.pop(entry_id, None)
-
-
-def _retired_object(entry_id: str, data: ImportStoreData) -> bool:
-    return data is not None and any(ref() is data for ref in _RETIRED_OBJECTS.get(entry_id, ()))
+def _retired_object(data: ImportStoreData | None) -> bool:
+    return data is not None and data.retired
 
 
 def _stall_remaining(state: _SaveState) -> float:
@@ -592,7 +569,7 @@ async def _write_payload_locked(
     # callers pass the ORIGINATING object as ``identity_obj`` so a retired
     # coordinator's save cannot ride in behind the cached ``state.data``.
     identity_target = identity_obj if identity_obj is not None else data
-    if not identity_exempt and _retired_object(entry_id, identity_target):
+    if not identity_exempt and _retired_object(identity_target):
         _LOGGER.info(
             "Discarding import state save from a retired coordinator for %s",
             entry_id[:8],
@@ -726,7 +703,7 @@ async def async_flush_import_state(
     rejected.
     """
     state = _save_state(entry_id)
-    if data is not None and not _retired_object(entry_id, data):
+    if data is not None and not _retired_object(data):
         # A retired coordinator's object must not become the next flush target.
         state.data = data
     task = state.task
@@ -843,7 +820,7 @@ async def async_save_import_state(
         # writes (the write lock spans the full Store.async_save wait, so
         # taking it here would stall progress saves — including ones made
         # while holding import_lock — for up to the 60s window).
-        if _retired_object(entry_id, data):
+        if _retired_object(data):
             _LOGGER.debug("Dropping import state save from a retired coordinator (%s)", entry_id[:8])
             return None
         state.data = data

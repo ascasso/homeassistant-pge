@@ -43,7 +43,7 @@ from .const import (
 )
 from .exceptions import PGEAuthenticationError, PGERateLimitError
 from .options import get_entry_option
-from .store import ImportStoreData, async_save_import_state
+from .store import ImportStoreData
 
 if TYPE_CHECKING:
     from .coordinator import PGECoordinator
@@ -201,7 +201,7 @@ async def async_sync_bill_pdfs(
         store.bill_pdf_last_error = last_failure
     elif stats["waiting"] == 0:
         store.bill_pdf_last_error = None
-    await async_save_import_state(hass, entry.entry_id, store)
+    await coordinator.async_save_store()
 
     coordinator.bill_pdf_summary = build_bill_pdf_summary(store, form, entry_id=entry.entry_id)
     return stats

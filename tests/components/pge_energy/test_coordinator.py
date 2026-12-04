@@ -817,6 +817,9 @@ async def test_correction_checkpoint_saves_hold_import_lock():
             "custom_components.pge_energy.coordinator.async_save_import_state",
             AsyncMock(side_effect=_rec_save),
         ),
+        # Billing saves through the coordinator too, after the import and
+        # outside the import lock; it is not part of this transaction.
+        patch("custom_components.pge_energy.coordinator.async_run_billing_sync", AsyncMock()),
     ):
         await coord._async_update_data()
 
