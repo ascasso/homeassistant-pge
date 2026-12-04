@@ -190,8 +190,8 @@ def _mark_failed(store: ImportStoreData, iso: str) -> None:
 async def _async_save_checkpoint(coordinator: PGECoordinator) -> None:
     """Progress and tier saves: enqueued through the debounced writer.
 
-    Losing one only narrows crash-recovery coverage until the next batch's
-    durable pre-import save absorbs it (recorder overwrite semantics).
+    Losing one in a crash only means its days are fetched and imported again
+    (recorder overwrite semantics).
     """
     with contextlib.suppress(TimeoutError):
         await coordinator.async_save_store(critical=False)
@@ -230,9 +230,10 @@ async def _async_note_failed(coordinator: PGECoordinator, iso: str, error: str) 
 BATCH_OK = "ok"
 BATCH_FAILED = "failed"
 BATCH_DEFERRED = "deferred"
-# Import raised with the recovery marker retained on disk: callers must STOP
-# scheduling further imports so later batches cannot overwrite the earliest
-# repair boundary (the next batch would otherwise replace dirty_from).
+# Import raised: callers must STOP scheduling further imports. A coarse batch
+# retains the recovery marker on disk, and the next batch would otherwise
+# replace that earliest repair boundary; after an hourly batch the recorder
+# write failed and the later tiers would hit the same failure.
 BATCH_FATAL = "fatal"
 
 
@@ -281,7 +282,8 @@ class _Chunk:
     and the stall watchdog move while the chunk collects; ``unwind`` takes them
     back when the chunk is dropped unimported (cancel, stall abort, timeout).
     They stay listed while the chunk's import runs, so a cancel that lands
-    while it waits for ``import_lock`` or the marker save still takes them back.
+    while it waits for ``import_lock`` (or a coarse chunk's marker save) still
+    takes them back.
     """
 
     resolution: UsageResolution
@@ -474,8 +476,7 @@ async def _async_backfill_hourly(
                 len(chunk.days) >= HOURLY_CHUNK_DAYS
                 and await _async_flush_chunk(hass, entry_id, coordinator, chunk) == BATCH_FATAL
             ):
-                # Marker retained for boot repair: stop scheduling further
-                # imports so later batches cannot replace the boundary.
+                # The recorder write failed: stop scheduling further imports.
                 _LOGGER.error("Hourly statistics stopping after fatal batch failure")
                 return True
             await asyncio.sleep(BACKFILL_DELAY_BETWEEN_CHUNKS)
@@ -792,8 +793,9 @@ async def async_backfill_range(
     hourly_days = _hourly_days(coordinator)
     hourly_range = compute_hourly_date_range(range_start, range_end, hourly_days)
 
-    # A fatal batch retains the recovery marker for repair; running later
-    # tiers would replace that earliest repair boundary with a newer batch.
+    # A fatal batch stops the later tiers: a coarse batch retains the recovery
+    # marker for repair, which a newer batch would replace; after a fatal
+    # hourly batch the recorder write failed.
     # Subsequent tiers are skipped while the marker is retained — this covers
     # fatal batches AND interrupted/cancelled transactions alike.
     fatal_stop = False
@@ -806,8 +808,7 @@ async def async_backfill_range(
         )
         try:
             # Timeout only fires if the tier is at a cancellable await; hard release
-            # covers non-cancellable hangs. A cancelled tier may leave dirty_from set
-            # for async_repair_dirty_if_needed on the next boot.
+            # covers non-cancellable hangs. The hourly tier sets no dirty_from.
             fatal_stop = bool(
                 await asyncio.wait_for(
                     _async_backfill_hourly(hass, entry_id, coordinator, hourly_range[0], hourly_range[1]),

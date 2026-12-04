@@ -704,8 +704,17 @@ async def test_backfill_exit_requests_tip_refresh():
 
 
 @pytest.mark.asyncio
-async def test_batch_checkpoint_transaction_holds_import_lock(monkeypatch):
-    """Marker save, import, and clear-save all run inside the import_lock."""
+@pytest.mark.parametrize(
+    ("resolution", "expected"),
+    [
+        # Coarse write-ahead: durable marker save, import, enqueued clear-save.
+        (UsageResolution.DAILY, [("save", True), ("import", True), ("save", True)]),
+        # An hourly batch makes no durable save before the import (fork issue 52).
+        (UsageResolution.HOURLY, [("import", True), ("save", True)]),
+    ],
+)
+async def test_batch_checkpoint_transaction_holds_import_lock(monkeypatch, resolution, expected):
+    """Every save and the import of the transaction run inside the import_lock."""
     coord = SimpleNamespace(
         retired=False,
         _is_stale_backfill_generation=lambda: False,
@@ -716,7 +725,7 @@ async def test_batch_checkpoint_transaction_holds_import_lock(monkeypatch):
         entry=SimpleNamespace(options={}, data={}),
         async_refresh_lifetime_totals=AsyncMock(),
     )
-    interval = _retry_interval(datetime(2024, 1, 1, tzinfo=UTC))
+    interval = _retry_interval(datetime(2024, 1, 1, tzinfo=UTC), resolution)
     events = []
 
     async def _rec_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
@@ -733,7 +742,7 @@ async def test_batch_checkpoint_transaction_holds_import_lock(monkeypatch):
     assert ok == backfill.BATCH_OK
     assert coord.import_store.dirty_from is None
     # Every step of the crash-recovery transaction holds the lock.
-    assert events == [("save", True), ("import", True), ("save", True)]
+    assert events == expected
 
 
 @pytest.mark.asyncio
@@ -754,7 +763,7 @@ async def test_retry_rebinds_store_replaced_by_reset_during_fetch(monkeypatch):
     old_store.failed_local_dates = ["2024-01-01"]
     new_store = ImportStoreData(account_key="k", coarse_provenance_migration_done=True)
     saved_ids: list[int] = []
-    import_markers: list[str | None] = []
+    import_stores: list[ImportStoreData] = []
 
     async def _fetch(coordinator, day):  # noqa: ARG001
         # The reset replaces the store while this network fetch is running.
@@ -778,7 +787,7 @@ async def test_retry_rebinds_store_replaced_by_reset_during_fetch(monkeypatch):
         saved_ids.append(id(data))
 
     async def _rec_import(hass, account_key, intervals, **kwargs):  # noqa: ARG002, ARG001
-        import_markers.append(coord.import_store.dirty_from)
+        import_stores.append(kwargs["coarse_record"])
         return SimpleNamespace(cost_failed_days=[])
 
     monkeypatch.setattr(pge_root, "async_fetch_hourly_day", _fetch)
@@ -792,14 +801,16 @@ async def test_retry_rebinds_store_replaced_by_reset_during_fetch(monkeypatch):
 
     # The transaction mutated and persisted the CURRENT store object.
     assert saved_ids and all(sid == id(new_store) for sid in saved_ids)
-    assert import_markers == ["2024-01-01T00:00:00+00:00"]  # marker on live store
-    assert new_store.dirty_from is None  # cleared after successful import
-    assert old_store.dirty_from is None  # obsolete capture untouched
+    assert import_stores == [new_store]  # the import got the live store
+    assert new_store.completed_local_dates == ["2024-01-01"]
+    assert new_store.dirty_from is None
+    assert old_store.completed_local_dates == []  # obsolete capture untouched
+    assert old_store.dirty_from is None
 
 
 @pytest.mark.asyncio
 async def test_batch_defers_when_store_discards_stale_critical_save(monkeypatch):
-    """An orphaned batch whose checkpoint is stale-deferred never imports."""
+    """An orphaned coarse batch whose checkpoint is stale-deferred never imports."""
     coord = SimpleNamespace(
         retired=False,
         _is_stale_backfill_generation=lambda: False,
@@ -809,7 +820,7 @@ async def test_batch_defers_when_store_discards_stale_critical_save(monkeypatch)
         account_id="aid",
         entry=SimpleNamespace(options={}, data={}),
     )
-    interval = _retry_interval(datetime(2024, 1, 1, tzinfo=UTC))
+    interval = _retry_interval(datetime(2024, 1, 1, tzinfo=UTC), UsageResolution.DAILY)
     record_import = AsyncMock(return_value=SimpleNamespace(cost_failed_days=[]))
 
     async def _rec_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
@@ -825,8 +836,9 @@ async def test_batch_defers_when_store_discards_stale_critical_save(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_batch_fatal_on_import_error_retains_marker(monkeypatch):
-    """Import exception keeps dirty_from, repairs best-effort, returns FATAL."""
+@pytest.mark.parametrize("resolution", [UsageResolution.DAILY, UsageResolution.HOURLY])
+async def test_batch_fatal_on_import_error_retains_marker(monkeypatch, resolution):
+    """Import exception returns FATAL; a coarse batch keeps dirty_from, an hourly one sets none."""
     coord = SimpleNamespace(
         retired=False,
         _is_stale_backfill_generation=lambda: False,
@@ -837,7 +849,7 @@ async def test_batch_fatal_on_import_error_retains_marker(monkeypatch):
         entry=SimpleNamespace(options={}, data={}),
         async_repair_dirty_if_needed=AsyncMock(),
     )
-    interval = _retry_interval(datetime(2024, 1, 1, tzinfo=UTC))
+    interval = _retry_interval(datetime(2024, 1, 1, tzinfo=UTC), resolution)
 
     async def _rec_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
         return None
@@ -848,11 +860,14 @@ async def test_batch_fatal_on_import_error_retains_marker(monkeypatch):
     bind_save(coord, _rec_save)
     monkeypatch.setattr(backfill, "async_import_with_baseline", _boom)
 
-    ok = await backfill._async_import_batch(MagicMock(), "entry1", coord, [interval])
+    ok = await backfill._async_import_batch(MagicMock(), "entry1", coord, [interval], complete_days=["2024-01-01"])
     assert ok == backfill.BATCH_FATAL
-    assert coord.import_store.dirty_from == "2024-01-01T00:00:00+00:00"
+    coarse = resolution is not UsageResolution.HOURLY
+    assert coord.import_store.dirty_from == ("2024-01-01T00:00:00+00:00" if coarse else None)
+    assert coord.import_store.completed_local_dates == []
     # Best-effort runtime repair runs after the lock releases so waiters are
-    # gated on a repaired marker instead of replacing the boundary.
+    # gated on a repaired marker instead of replacing the boundary (a no-op
+    # without a marker).
     coord.async_repair_dirty_if_needed.assert_awaited_once()
 
 
@@ -886,7 +901,7 @@ async def test_batch_defers_when_recovery_marker_retained(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_hourly_fatal_stops_daily_and_monthly_tiers(monkeypatch):
-    """A fatal hourly batch stops the job before daily/monthly replace the marker."""
+    """A fatal hourly batch stops the job before daily/monthly run."""
     coord = _make_coordinator()
     coord.async_repair_dirty_if_needed = AsyncMock()
     day = today_local() - timedelta(days=2)
@@ -931,8 +946,9 @@ async def test_hourly_fatal_stops_daily_and_monthly_tiers(monkeypatch):
 
     daily.assert_not_awaited()
     monthly.assert_not_awaited()
-    # Marker retained for repair; repair was attempted at the source.
-    assert coord.import_store.dirty_from == start.isoformat()
+    # An hourly batch sets no marker; the day stays incomplete for a new fetch.
+    assert coord.import_store.dirty_from is None
+    assert day.isoformat() not in coord.import_store.completed_local_dates
     coord.async_repair_dirty_if_needed.assert_awaited_once()
 
 
@@ -962,12 +978,12 @@ async def test_batch_defers_when_generation_stale(monkeypatch):
     assert coord.import_store.dirty_from is None
 
 
-def _retry_interval(day_start: datetime) -> UsageInterval:
+def _retry_interval(day_start: datetime, resolution: UsageResolution = UsageResolution.HOURLY) -> UsageInterval:
     return UsageInterval(
         account_key="acct",
-        resolution=UsageResolution.HOURLY,
+        resolution=resolution,
         start=day_start,
-        end=day_start + timedelta(hours=1),
+        end=day_start + (timedelta(hours=1) if resolution is UsageResolution.HOURLY else timedelta(days=1)),
         kwh=Decimal("1.0"),
         amount=Decimal("0.1"),
         temperature=None,
@@ -979,7 +995,7 @@ def _retry_interval(day_start: datetime) -> UsageInterval:
 
 @pytest.mark.asyncio
 async def test_retry_stops_after_import_failure_keeping_marker(monkeypatch):
-    """An import failure stops the retry loop so later days cannot replace the marker."""
+    """An import failure stops the retry loop; the day stays failed and sets no marker."""
     import custom_components.pge_energy as pge_root
 
     coord = SimpleNamespace(
@@ -1014,12 +1030,12 @@ async def test_retry_stops_after_import_failure_keeping_marker(monkeypatch):
 
     await pge_root._async_retry_failed_ranges(MagicMock(), coord)
 
-    # The second day was never attempted: its transaction would have replaced
-    # the first day's retained repair boundary.
+    # The second day was never attempted: the recorder write just failed.
     assert fetched == ["2024-01-01"]
     assert imported == ["2024-01-01"]
-    assert coord.import_store.dirty_from == "2024-01-01T00:00:00+00:00"
+    assert coord.import_store.dirty_from is None
     assert coord.import_store.completed_local_dates == []
+    assert coord.import_store.failed_local_dates == ["2024-01-01", "2024-01-02"]
     coord.async_repair_dirty_if_needed.assert_awaited_once()
 
 

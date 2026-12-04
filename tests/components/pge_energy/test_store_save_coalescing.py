@@ -38,13 +38,13 @@ from custom_components.pge_energy.store import (
 from tests.save_store import bind_save
 
 
-def _hourly_interval(start: datetime) -> UsageInterval:
+def _hourly_interval(start: datetime, resolution: UsageResolution = UsageResolution.HOURLY) -> UsageInterval:
     """A real interval: the batch reads resolution and kWh to stage coarse totals."""
     return UsageInterval(
         account_key="acct",
-        resolution=UsageResolution.HOURLY,
+        resolution=resolution,
         start=start,
-        end=start + timedelta(hours=1),
+        end=start + (timedelta(hours=1) if resolution is UsageResolution.HOURLY else timedelta(days=1)),
         kwh=Decimal("1.0"),
         amount=Decimal("0.1"),
         temperature=None,
@@ -151,8 +151,16 @@ async def test_critical_save_is_durable_before_caller_proceeds(patched_store):
     assert patched_store.saves[0]["dirty_from"] == "2024-01-01T00:00:00-08:00"
 
 
-async def test_dirty_checkpoint_persisted_before_recorder_import(monkeypatch):
-    """Backfill batch order: checkpoint save → recorder import → completion save."""
+@pytest.mark.parametrize(
+    ("resolution", "expected"),
+    [
+        (UsageResolution.DAILY, ["save", "import", "save"]),
+        # An all-HOURLY batch has no pre-import save (fork issue 52).
+        (UsageResolution.HOURLY, ["import", "save"]),
+    ],
+)
+async def test_dirty_checkpoint_persisted_before_recorder_import(monkeypatch, resolution, expected):
+    """Coarse batch order: checkpoint save → recorder import → completion save."""
     order: list[str] = []
     coord = SimpleNamespace(
         retired=False,
@@ -164,7 +172,7 @@ async def test_dirty_checkpoint_persisted_before_recorder_import(monkeypatch):
         entry=SimpleNamespace(options={}, data={}),
         async_refresh_lifetime_totals=AsyncMock(),
     )
-    interval = _hourly_interval(datetime(2024, 1, 1, tzinfo=UTC))
+    interval = _hourly_interval(datetime(2024, 1, 1, tzinfo=UTC), resolution)
 
     async def _record_save(hass, entry_id, data, **kwargs):  # noqa: ARG001
         order.append("save")
@@ -178,11 +186,11 @@ async def test_dirty_checkpoint_persisted_before_recorder_import(monkeypatch):
 
     ok = await backfill._async_import_batch(_FakeHass(), "entry1", coord, [interval])
     assert ok == backfill.BATCH_OK
-    assert order == ["save", "import", "save"]
+    assert order == expected
 
 
 async def test_batch_deferred_when_preimport_checkpoint_times_out(monkeypatch):
-    """A timed-out pre-import checkpoint defers the batch — recorder untouched."""
+    """A timed-out pre-import checkpoint defers a coarse batch — recorder untouched."""
     coord = SimpleNamespace(
         retired=False,
         _is_stale_backfill_generation=lambda: False,
@@ -193,7 +201,7 @@ async def test_batch_deferred_when_preimport_checkpoint_times_out(monkeypatch):
         entry=SimpleNamespace(options={}, data={}),
         async_refresh_lifetime_totals=AsyncMock(),
     )
-    interval = _hourly_interval(datetime(2024, 1, 1, tzinfo=UTC))
+    interval = _hourly_interval(datetime(2024, 1, 1, tzinfo=UTC), UsageResolution.DAILY)
 
     async def _timeout_save(*args, **kwargs):  # noqa: ARG001
         raise TimeoutError
@@ -211,7 +219,7 @@ async def test_batch_deferred_when_preimport_checkpoint_times_out(monkeypatch):
 
 
 async def test_deferred_batch_progress_save_does_not_persist_phantom_dirty(monkeypatch):
-    """Hourly caller progress save after DEFERRED must not write dirty_from."""
+    """A progress save after a deferred coarse batch must not write dirty_from."""
     store = ImportStoreData(account_key="k", coarse_provenance_migration_done=True)
     coord = SimpleNamespace(
         retired=False,
@@ -223,7 +231,7 @@ async def test_deferred_batch_progress_save_does_not_persist_phantom_dirty(monke
         entry=SimpleNamespace(options={}, data={}),
         async_refresh_lifetime_totals=AsyncMock(),
     )
-    interval = _hourly_interval(datetime(2024, 1, 1, tzinfo=UTC))
+    interval = _hourly_interval(datetime(2024, 1, 1, tzinfo=UTC), UsageResolution.DAILY)
     saved_payloads: list[ImportStoreData] = []
 
     async def _timeout_then_record(hass, entry_id, data, *, critical=True):  # noqa: ARG001
@@ -373,7 +381,8 @@ async def test_daily_deferred_does_not_mark_days_failed(monkeypatch):
     assert day.isoformat() not in store.completed_local_dates
 
 
-async def test_postimport_checkpoint_is_enqueued_not_inline(monkeypatch):
+@pytest.mark.parametrize("resolution", [UsageResolution.DAILY, UsageResolution.HOURLY])
+async def test_postimport_checkpoint_is_enqueued_not_inline(monkeypatch, resolution):
     """Post-import saves ride the debounced writer instead of blocking the tier."""
     calls: list[str] = []
     coord = SimpleNamespace(
@@ -386,7 +395,7 @@ async def test_postimport_checkpoint_is_enqueued_not_inline(monkeypatch):
         entry=SimpleNamespace(options={}, data={}),
         async_refresh_lifetime_totals=AsyncMock(),
     )
-    interval = _hourly_interval(datetime(2024, 1, 1, tzinfo=UTC))
+    interval = _hourly_interval(datetime(2024, 1, 1, tzinfo=UTC), resolution)
     criticals: list[bool] = []
 
     async def _record_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
@@ -403,8 +412,12 @@ async def test_postimport_checkpoint_is_enqueued_not_inline(monkeypatch):
 
     ok = await backfill._async_import_batch(_FakeHass(), "entry1", coord, [interval])
     assert ok == backfill.BATCH_OK
-    assert calls == ["durable"]  # exactly one inline durable write: pre-import
-    assert criticals == [True, False]  # post-import save enqueued debounced
+    if resolution is UsageResolution.HOURLY:
+        assert calls == []  # no inline durable write at all (fork issue 52)
+        assert criticals == [False]
+    else:
+        assert calls == ["durable"]  # exactly one inline durable write: pre-import
+        assert criticals == [True, False]  # post-import save enqueued debounced
 
 
 async def test_timeout_matrix_critical_raises_noncritical_swallows(monkeypatch, patched_store):

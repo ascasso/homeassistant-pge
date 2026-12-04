@@ -857,7 +857,7 @@ async def _async_retry_failed_ranges(
                 # Another importer's marker: repair it (outside the lock).
                 await coordinator.async_repair_dirty_if_needed()
             elif attempt.outcome is ImportOutcome.FATAL:
-                _LOGGER.warning("Retry import failed for %s: %s; kept the recovery marker", iso, attempt.error)
+                _LOGGER.warning("Retry import failed for %s: %s; the day stays failed", iso, attempt.error)
             else:
                 _LOGGER.warning("Retry of failed days deferred at %s (%s); will retry", iso, attempt.outcome)
             return

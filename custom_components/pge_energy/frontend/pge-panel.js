@@ -15,14 +15,12 @@ import {
   TOD_PERIOD_LABELS,
   TOD_PERIODS,
   accountingPlan,
-  aggregateEstimatedCostSeries,
   basicRateAt,
   bucketTodByPeriod,
   clampToPublishedEnd,
   computeTodPlanCompare,
   detectFlatPortalRates,
   estimatePlanCostSeries,
-  formatSignedKwh,
   todEnrollmentVerdict,
   reconcilePlanComparison,
   computeUsageAccounting,
@@ -102,7 +100,7 @@ import {
   duckMonthBars,
   hasExport,
 } from "./chart-series.js?v=0.14.0";
-import { FACTORY_RENDERERS, galleryRecordCurrent, openChartDialog, renderBaseloadHistory, renderBillExplainer, renderBillingCharts, renderInsights, renderLoadShape, renderShiftSimulator, renderSolarCharts, renderTodCharts, renderWeatherMoney, rerenderFactoryHosts, runGalleryFactory, suspendChartDialog } from "./chart-gallery.js?v=0.14.0";
+import { galleryRecordCurrent, openChartDialog, renderBaseloadHistory, renderBillExplainer, renderBillingCharts, renderInsights, renderLoadShape, renderShiftSimulator, renderSolarCharts, renderTodCharts, renderWeatherMoney, rerenderFactoryHosts, runGalleryFactory, suspendChartDialog } from "./chart-gallery.js?v=0.14.0";
 import {
   createBarChart,
   createLineChart,
@@ -1912,6 +1910,8 @@ class PgeEnergyPanel extends HTMLElement {
             }
           }
           invalidateStatsCache();
+          // The panel's own read cache holds data from before this sync too.
+          this._clearFetchCache();
           this._renderSync();
           this._renderDiagnostics();
           if (this._primaryReady) void this._renderDataGaps();
@@ -4143,20 +4143,45 @@ class PgeEnergyPanel extends HTMLElement {
 
   /** One gallery pass after the active entry's sync reaches complete. */
   async _refreshGalleriesAfterSync() {
+    // Charts this pass does not rebuild (Billing, bill explainer, solar,
+    // load-shift simulator) keep a working expand button: carry their live
+    // records over, re-stamped for the new generation, with any lazy mount.
+    const carried = new Map();
+    for (const [id, record] of this._chartFactories) {
+      if (galleryRecordCurrent(this, record)) carried.set(id, record);
+    }
+    const pending = this._pendingMounts;
     const gen = ++this._galleryRenderGen;
     const entryId = this._activeEntryId;
     const stale = () => this._galleryRenderGen !== gen || this._activeEntryId !== entryId;
     this._pendingMounts = new Map();
     this._chartFactories = new Map();
-    // New statistics: read the At a glance recorder tiles again.
+    const kept = new Set();
+    for (const [id, record] of carried) {
+      // The same object, so a mount already running for it stays current.
+      record.stamp = { ...record.stamp, gen };
+      this._chartFactories.set(id, record);
+      kept.add(record);
+      if (pending.get(record.sourceHost) === record) this._pendingMounts.set(record.sourceHost, record);
+    }
+    // New statistics: drop reads cached from before the sync, then read the
+    // At a glance recorder tiles again.
+    this._clearFetchCache();
     this._kpiRecorder = null;
     void this._renderKpis();
     if (!(await rerenderFactoryHosts(this, stale))) return;
+    // A carried record whose figure the pass hid has nothing to expand.
+    for (const [id, record] of this._chartFactories) {
+      if (kept.has(record) && record.sourceHost.closest?.("figure")?.hidden) {
+        this._chartFactories.delete(id);
+      }
+    }
     // An open expanded chart still draws the data from before the sync. Redraw
     // it from its new factory; a chart this pass does not rebuild keeps its drawing.
     const id = this._dialogChartId;
     if (!id || !this.shadowRoot.getElementById("chart-dialog")?.open) return;
-    if (!galleryRecordCurrent(this, this._chartFactories.get(id))) return;
+    const record = this._chartFactories.get(id);
+    if (!galleryRecordCurrent(this, record) || kept.has(record)) return;
     const opener = [...this.shadowRoot.querySelectorAll("[data-expand]")]
       .find((button) => button.dataset.expand === id) || this._dialogOpener;
     await openChartDialog(this, id, opener, { reuseOpen: true });
