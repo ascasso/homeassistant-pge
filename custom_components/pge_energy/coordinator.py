@@ -148,6 +148,12 @@ _REFRESH_NEXT_MONOTONIC: dict[str, float] = {}
 # the claim. The dict keeps the token alive, so an identity check cannot match
 # a different coordinator the way a reused ``id()`` could.
 _REFRESH_CLAIMER: dict[str, object] = {}
+# Per-entry (count, token of the last coordinator counted) of reloads whose
+# refresh was suppressed in a row. One reload is not a loop (fork issue 39), so
+# the ERROR waits for ``RELOAD_LOOP_ERROR_THRESHOLD`` of them. Module level so
+# it survives the reload; reset when a refresh is admitted.
+_RELOAD_SUPPRESSIONS: dict[str, tuple[int, object]] = {}
+RELOAD_LOOP_ERROR_THRESHOLD = 3
 
 
 def _monotonic() -> float:
@@ -170,6 +176,7 @@ def claim_refresh_admission(entry_id: str, claimer: object | None = None) -> boo
     if refresh_admission_remaining(entry_id) > 0:
         return False
     _REFRESH_NEXT_MONOTONIC[entry_id] = _monotonic() + RELOAD_REFRESH_COOLDOWN_SECONDS
+    _RELOAD_SUPPRESSIONS.pop(entry_id, None)
     if claimer is None:
         _REFRESH_CLAIMER.pop(entry_id, None)
     else:
@@ -182,14 +189,28 @@ def refresh_admission_claimed_by(entry_id: str, claimer: object) -> bool:
     return _REFRESH_CLAIMER.get(entry_id) is claimer
 
 
+def note_reload_suppression(entry_id: str, coordinator_token: object) -> int:
+    """Count a refresh suppressed by an earlier coordinator's window; return the count.
+
+    Each replacement coordinator counts once, however often it is suppressed.
+    """
+    count, last = _RELOAD_SUPPRESSIONS.get(entry_id, (0, None))
+    if last is not coordinator_token:
+        count += 1
+        _RELOAD_SUPPRESSIONS[entry_id] = (count, coordinator_token)
+    return count
+
+
 def clear_refresh_admission(entry_id: str | None = None) -> None:
     """Drop admission state for one entry, or every entry on HA shutdown."""
     if entry_id is None:
         _REFRESH_NEXT_MONOTONIC.clear()
         _REFRESH_CLAIMER.clear()
+        _RELOAD_SUPPRESSIONS.clear()
         return
     _REFRESH_NEXT_MONOTONIC.pop(entry_id, None)
     _REFRESH_CLAIMER.pop(entry_id, None)
+    _RELOAD_SUPPRESSIONS.pop(entry_id, None)
 
 
 def _parse_store_dt(raw: str | None) -> datetime | None:
@@ -436,8 +457,10 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def note_refresh_suppressed(self) -> float:
         """Log a suppressed refresh and return how many seconds to wait.
 
-        The reload-loop ERROR is logged only when an earlier coordinator for
-        this entry claimed the window, which means the entry was set up again.
+        A refresh suppressed because an earlier coordinator for this entry
+        claimed the window means the entry was set up again. One such reload
+        logs at DEBUG; the reload-loop ERROR starts at the
+        ``RELOAD_LOOP_ERROR_THRESHOLD``-th in a row.
         A later poll of this same coordinator inside its own window (for
         example the refresh asked for when a short backfill ends) is only
         deferred, and logs at DEBUG.
@@ -456,11 +479,18 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 delay,
             )
         elif reload_blocked:
-            _LOGGER.error(
-                "PGE reload loop detected for %s; next refresh in %.0fs",
-                entry_id[:8],
-                delay,
-            )
+            if note_reload_suppression(self.entry.entry_id, self._admission_token) >= RELOAD_LOOP_ERROR_THRESHOLD:
+                _LOGGER.error(
+                    "PGE reload loop detected for %s; next refresh in %.0fs",
+                    entry_id[:8],
+                    delay,
+                )
+            else:
+                _LOGGER.debug(
+                    "PGE refresh for %s deferred after a reload; next refresh in %.0fs",
+                    entry_id[:8],
+                    delay,
+                )
         elif import_state_backoff_remaining(self.entry.entry_id) > 0:
             _LOGGER.warning(
                 "PGE import state save still stalled for %s; next refresh in %.0fs",
