@@ -748,6 +748,7 @@ def _is_pge_handle(handle: asyncio.TimerHandle) -> bool:
 
 async def test_unload_and_reload_from_stored_state(e2e: EndToEnd, caplog: pytest.LogCaptureFixture) -> None:
     hass, entry, backend = e2e.hass, e2e.entry, e2e.backend
+    caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy.coordinator")
     watched = {
         "sensor": ("energy", "cost", "latest_interval", "sync_status", "yesterday_energy", "amount_due"),
         "binary_sensor": ("ptr_event_active",),
@@ -771,14 +772,35 @@ async def test_unload_and_reload_from_stored_state(e2e: EndToEnd, caplog: pytest
     await _settle(hass)
     assert entry.state is ConfigEntryState.LOADED
     assert len(backend.requests) == requests_before
-    # A real reload inside the window: the new coordinator finds the window
-    # claimed by the one it replaced, which is the reload-loop ERROR.
-    assert "PGE reload loop detected" in caplog.text
-    e2e.expected_errors.append(f"PGE reload loop detected for {entry.entry_id[:8]}; next refresh in ")
+    # One reload inside the window is not a loop (fork issue 39): the new
+    # coordinator finds the window claimed by the one it replaced and defers
+    # at DEBUG, with no ERROR.
+    assert "PGE reload loop detected" not in caplog.text
+    assert "deferred after a reload" in caplog.text
     after = {(p, s): e2e.state(p, s).state for p, suffixes in watched.items() for s in suffixes}
     assert after == before
     # Pytest stops capturing output for a moment between the test and its
     # teardown; a busy recorder thread would log straight to the terminal.
+    await async_wait_recording_done(hass)
+
+
+async def test_three_reloads_in_a_row_log_one_reload_loop_error(
+    e2e: EndToEnd, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fork issue 39: reloads one and two defer at DEBUG, the third logs the ERROR."""
+    hass, entry, backend = e2e.hass, e2e.entry, e2e.backend
+    caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy.coordinator")
+    requests_before = len(backend.requests)
+    for reload_number in (1, 2, 3):
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await _settle(hass)
+        assert entry.state is ConfigEntryState.LOADED
+        assert caplog.text.count("PGE reload loop detected") == (1 if reload_number == 3 else 0)
+    assert caplog.text.count("deferred after a reload") == 2
+    assert len(backend.requests) == requests_before
+    e2e.expected_errors.append(f"PGE reload loop detected for {entry.entry_id[:8]}; next refresh in ")
     await async_wait_recording_done(hass)
 
 
