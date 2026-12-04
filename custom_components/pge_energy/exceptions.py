@@ -52,14 +52,6 @@ class PGESchemaError(PGEError):
     pass
 
 
-class PGENoDataError(PGEError):
-    pass
-
-
-class PGEAccountNotFoundError(PGEError):
-    pass
-
-
 class PGEMfaUnsupportedError(PGEAuthenticationError):
     """Account requires MFA — unsupported by this integration."""
 
@@ -77,7 +69,3 @@ class PGEPasswordRejectedError(PGEAuthenticationError):
     counts toward Cognito's lockout, so it must not be retried until the user
     enters new credentials.
     """
-
-
-class PGEDiscoveryIncompleteError(PGEError):
-    """Credential HTTP chain not yet discovered / fixture-backed."""

@@ -10,7 +10,6 @@ import pytest
 from custom_components.pge_energy import cli, portal_auth
 from custom_components.pge_energy.exceptions import (
     PGEAuthenticationError,
-    PGEDiscoveryIncompleteError,
     PGESchemaError,
 )
 from custom_components.pge_energy.models import UsageInterval, UsageResolution, UsageResponse
@@ -250,16 +249,6 @@ class TestCliFetch:
 
 
 class TestCliLogin:
-    def test_discovery_incomplete(self, monkeypatch):
-        monkeypatch.setenv("PGE_EMAIL", "user@example.com")
-        monkeypatch.setenv("PGE_PASSWORD", "secret")
-        with patch(
-            "custom_components.pge_energy.cli.portal_auth.async_login_or_refresh",
-            AsyncMock(side_effect=PGEDiscoveryIncompleteError("nope")),
-        ):
-            code = cli.main(["login"])
-        assert code == cli.EXIT_DISCOVERY
-
     def test_login_ok(self, monkeypatch, capsys):
         monkeypatch.setenv("PGE_EMAIL", "user@example.com")
         monkeypatch.setenv("PGE_PASSWORD", "secret")

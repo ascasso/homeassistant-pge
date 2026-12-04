@@ -115,7 +115,6 @@ function newPayload() {
     savings_total: null,
     savings_source: null,
     rate_compare: null,
-    portal_fetched_at: null,
     enrolled: false,
     catalogs: newCatalogs(),
     basic_comparison_rate: 0.16908,

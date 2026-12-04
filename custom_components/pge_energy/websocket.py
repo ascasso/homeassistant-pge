@@ -309,9 +309,8 @@ def _tod_payload(coordinator: PGECoordinator) -> dict[str, Any]:
     """Effective E-TOU period/rates/sources + savings + the bundled rate catalog for the panel."""
     tod = coordinator.tod
     rate_card = tod.rate_card
-    snapshot = coordinator.tod_snapshot
-    savings_total = snapshot.savings_total if snapshot is not None else None
-    savings_source: str | None = "pricing_plan" if savings_total is not None else None
+    savings_total: float | None = None
+    savings_source: str | None = None
     rate_compare = coordinator.rate_compare_snapshot
     rate_compare_payload: dict[str, Any] | None = None
     if rate_compare is not None and rate_compare.has_data:
@@ -322,7 +321,7 @@ def _tod_payload(coordinator: PGECoordinator) -> dict[str, Any]:
             "comparison_period": rate_compare.comparison_period,
             "fetched_at": rate_compare.fetched_at.isoformat() if rate_compare.fetched_at else None,
         }
-        if savings_total is None and rate_compare.savings is not None:
+        if rate_compare.savings is not None:
             savings_total = rate_compare.savings
             savings_source = "rate_compare"
 
@@ -352,9 +351,6 @@ def _tod_payload(coordinator: PGECoordinator) -> dict[str, Any]:
         "savings_total": savings_total,
         "savings_source": savings_source,
         "rate_compare": rate_compare_payload,
-        "portal_fetched_at": (
-            snapshot.fetched_at.isoformat() if snapshot is not None and snapshot.fetched_at else None
-        ),
         # New fields for v0.10.0
         "enrolled": enrolled,
         "catalogs": catalogs_payload,

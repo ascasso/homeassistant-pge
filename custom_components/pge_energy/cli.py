@@ -40,7 +40,6 @@ from .exceptions import (
     PGEAuthenticationError,
     PGECaptchaUnsupportedError,
     PGEConnectionError,
-    PGEDiscoveryIncompleteError,
     PGEGraphQLError,
     PGEMfaUnsupportedError,
     PGERateLimitError,
@@ -55,7 +54,6 @@ EXIT_OK = 0
 EXIT_AUTH = 2
 EXIT_CONNECTION = 3
 EXIT_SCHEMA = 4
-EXIT_DISCOVERY = 5
 EXIT_UNSUPPORTED = 6
 EXIT_USAGE = 64
 
@@ -111,8 +109,6 @@ async def _resolve_auth_manager(*, ask: bool) -> PGEAuthManager:
             password=password,
             refresh_credential=_env("PGE_REFRESH_CREDENTIAL"),
         )
-    except PGEDiscoveryIncompleteError as exc:
-        raise SystemExit(f"DISCOVERY_INCOMPLETE: {exc}") from exc
     except PGEMfaUnsupportedError as exc:
         raise SystemExit(f"MFA_UNSUPPORTED: {exc}") from exc
     except PGECaptchaUnsupportedError as exc:
@@ -147,9 +143,6 @@ async def _cmd_validate(args: argparse.Namespace) -> int:
         auth = await _resolve_auth_manager(ask=args.ask)
     except SystemExit as exc:
         msg = str(exc) if exc.code is None or not isinstance(exc.code, int) else (exc.args[0] if exc.args else "")
-        if isinstance(msg, str) and msg.startswith("DISCOVERY_INCOMPLETE"):
-            print(msg)
-            return EXIT_DISCOVERY
         if isinstance(msg, str) and msg.startswith(("MFA_UNSUPPORTED", "CAPTCHA_UNSUPPORTED")):
             print(msg)
             return EXIT_UNSUPPORTED
@@ -192,9 +185,6 @@ async def _cmd_fetch(args: argparse.Namespace) -> int:
         auth = await _resolve_auth_manager(ask=args.ask)
     except SystemExit as exc:
         msg = str(exc) if exc.args else str(exc)
-        if isinstance(msg, str) and msg.startswith("DISCOVERY_INCOMPLETE"):
-            print(msg)
-            return EXIT_DISCOVERY
         if isinstance(msg, str) and msg.startswith(("MFA_UNSUPPORTED", "CAPTCHA_UNSUPPORTED")):
             print(msg)
             return EXIT_UNSUPPORTED
@@ -308,9 +298,6 @@ async def _cmd_login(args: argparse.Namespace) -> int:
             password=password,
             refresh_credential=_env("PGE_REFRESH_CREDENTIAL"),
         )
-    except PGEDiscoveryIncompleteError as exc:
-        print(f"DISCOVERY_INCOMPLETE: {exc}")
-        return EXIT_DISCOVERY
     except PGEMfaUnsupportedError as exc:
         print(f"MFA_UNSUPPORTED: {exc}")
         return EXIT_UNSUPPORTED
@@ -422,9 +409,6 @@ async def _cmd_renew(args: argparse.Namespace) -> int:
     try:
         first = await auth.ensure_valid_token()
         second = await auth.ensure_valid_token()
-    except PGEDiscoveryIncompleteError as exc:
-        print(f"DISCOVERY_INCOMPLETE: {exc}")
-        return EXIT_DISCOVERY
     except PGEAuthenticationError as exc:
         print(f"AUTH_FAILED: {exc}")
         return EXIT_AUTH

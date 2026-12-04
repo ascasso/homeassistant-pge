@@ -13,7 +13,6 @@ from custom_components.pge_energy.billing_models import (
     NetMeteringSnapshot,
     ProgramsSnapshot,
     RateCompareSnapshot,
-    TodSnapshot,
 )
 from custom_components.pge_energy.binary_sensor import (
     PGEAutopayBinarySensor,
@@ -237,15 +236,8 @@ class TestPtrAndNetMeteringSensors:
 
 
 class TestTodVsBasicSavingsSensor:
-    def test_prefers_legacy_snapshot_savings_total(self):
-        coord = _coord()
-        coord.tod.tod_snapshot = TodSnapshot(savings_total=12.5)
-        coord.rate_compare_snapshot = RateCompareSnapshot(attributes={"savings": 25.0})
-        assert PGETodVsBasicSavingsSensor(coord, "key").native_value == 12.5
-
     def test_falls_back_to_rate_compare_savings(self):
         coord = _coord()
-        coord.tod.tod_snapshot = None
         coord.rate_compare_snapshot = RateCompareSnapshot(
             fetched_at=datetime(2026, 8, 10, 16, tzinfo=UTC),
             attributes={
@@ -268,13 +260,11 @@ class TestTodVsBasicSavingsSensor:
 
     def test_no_portal_data_returns_none(self):
         coord = _coord()
-        coord.tod.tod_snapshot = None
         coord.rate_compare_snapshot = None
         assert PGETodVsBasicSavingsSensor(coord, "key").native_value is None
 
     def test_empty_rate_compare_snapshot_returns_none(self):
         coord = _coord()
-        coord.tod.tod_snapshot = None
         coord.rate_compare_snapshot = RateCompareSnapshot()
         assert PGETodVsBasicSavingsSensor(coord, "key").native_value is None
 
@@ -313,7 +303,6 @@ class TestTodRateAttributes:
         coord.tod.rate_card = resolve_rate_card(None, datetime(2026, 8, 3, 19, tzinfo=UTC))
         coord.tod.current_rate_source = "catalog"
         coord.tod.next_transition_at = None
-        coord.tod.tod_snapshot = None
         attrs = PGETodPriceSensor(coord, "key").extra_state_attributes
         assert attrs["rate_source"] == "catalog"
         assert attrs["rate_effective_from"] == "2026-07-08"

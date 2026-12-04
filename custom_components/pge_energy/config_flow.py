@@ -96,7 +96,6 @@ from .exceptions import (
     PGEAuthenticationError,
     PGECaptchaUnsupportedError,
     PGEConnectionError,
-    PGEDiscoveryIncompleteError,
     PGEMfaUnsupportedError,
 )
 from .models import UsageResolution
@@ -301,8 +300,6 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "mfa_unsupported"
             except PGECaptchaUnsupportedError:
                 errors["base"] = "captcha_unsupported"
-            except PGEDiscoveryIncompleteError:
-                errors["base"] = "discovery_incomplete"
             except PGEAuthenticationError:
                 errors["base"] = "invalid_auth"
             except PGEConnectionError:
@@ -359,8 +356,6 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "mfa_unsupported"
             except PGECaptchaUnsupportedError:
                 errors["base"] = "captcha_unsupported"
-            except PGEDiscoveryIncompleteError:
-                errors["base"] = "discovery_incomplete"
             except PGEAuthenticationError:
                 errors["base"] = "invalid_auth"
             except PGEConnectionError:
@@ -931,8 +926,6 @@ class PGEOptionsFlow(config_entries.OptionsFlow):
                 errors["base"] = "mfa_unsupported"
             except PGECaptchaUnsupportedError:
                 errors["base"] = "captcha_unsupported"
-            except PGEDiscoveryIncompleteError:
-                errors["base"] = "discovery_incomplete"
             except PGEAuthenticationError:
                 errors["base"] = "invalid_auth"
             except PGEConnectionError:
