@@ -22,7 +22,7 @@ from homeassistant.helpers.service import async_register_admin_service
 from .api import PGEApiClient
 from .api_host import apply_configured_host, forget_resolver
 from .auth import PGEAuthManager
-from .backfill import async_backfill_range, async_fetch_hourly_day
+from .backfill import BACKFILL_STOP_ERRORS, async_backfill_range, async_fetch_hourly_day
 from .bill_pdf import async_migrate_legacy_bill_pdfs
 from .bill_pdf_cleanup import async_remove_bill_pdf_parse_artifacts
 from .bill_pdf_view import async_setup_bill_pdf_view
@@ -70,7 +70,6 @@ from .coordinator import (
 )
 from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
 from .device_lookup import async_device_for_entry
-from .exceptions import PGEAuthenticationError, PGERateLimitError
 from .import_transaction import ImportOutcome, async_import_locked
 from .options import (
     get_entry_option,
@@ -829,9 +828,10 @@ async def _async_retry_failed_ranges(
         try:
             try:
                 _, intervals = await async_fetch_hourly_day(coordinator, day)
-            except (PGEAuthenticationError, PGERateLimitError) as exc:
-                # Every later day would hit the same rejection and ask for
-                # another login. Stop; the days stay failed for the next retry.
+            except BACKFILL_STOP_ERRORS as exc:
+                # Every later day would hit the same rejection (or the same
+                # failed login) and ask for another login. Stop; the days stay
+                # failed for the next retry.
                 _LOGGER.warning("Retry of failed days stopped at %s: %s", iso, exc)
                 return
             clipped = clip_hourly_to_local_day(day, intervals or [])

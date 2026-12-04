@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.core import HomeAssistant
 
 import custom_components.pge_energy as pge_integration
 from custom_components.pge_energy.auth import PGEAuthManager
@@ -325,7 +326,9 @@ async def test_wrong_password_in_a_flow_is_invalid_auth(kind):
 
 
 def _coordinator(mgr: PGEAuthManager, *, data: dict | None = None) -> PGECoordinator:
-    hass = MagicMock()
+    # Spec the double so a read of an attribute Home Assistant does not have
+    # fails here as it would on a real instance (fork issues 61 and 130).
+    hass = MagicMock(spec=HomeAssistant)
     entry = MagicMock()
     entry.entry_id = "entry1abcdef"
     entry.title = f"PGE {ACCOUNT_ID}"

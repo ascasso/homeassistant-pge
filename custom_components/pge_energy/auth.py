@@ -31,7 +31,14 @@ from .const import (
     TOKEN_RENEWAL_MAX_UNACCEPTED,
     TOKEN_UNKNOWN_EXPIRY_LIFETIME_SECONDS,
 )
-from .exceptions import PGEAuthenticationError, PGEPasswordRejectedError, PGERateLimitError, PGETokenRejectedError
+from .exceptions import (
+    PGEAuthenticationError,
+    PGEConnectionError,
+    PGELoginConnectionError,
+    PGEPasswordRejectedError,
+    PGERateLimitError,
+    PGETokenRejectedError,
+)
 from .models import PGEAccount, PGEIdentity, PGEToken
 
 _LOGGER = logging.getLogger(__name__)
@@ -669,6 +676,10 @@ class PGEAuthManager:
         except PGEPasswordRejectedError:
             self._remember_password_rejected()
             raise
+        except PGEConnectionError as exc:
+            # Marked as a login failure, so a caller walking many requests can
+            # tell it from a failure of its own request and stop (fork issue 130).
+            raise PGELoginConnectionError(str(exc)) from exc
 
         if result.password_rejected:
             self._remember_password_rejected()
