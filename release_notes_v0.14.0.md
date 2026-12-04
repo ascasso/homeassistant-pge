@@ -29,6 +29,7 @@
 - The integration no longer writes rows into the `sensor.pge_*` long-term statistics (Lifetime import, export, cost, compensation, outdoor temperature, and lifetime billed and payments). Home Assistant compiles them on its own from the sensors' states. They now move when a sync lands, not per PGE hour. State classes, statistic ids and entity ids do not change.
 - After an interrupted import, the repair at start now also fixes the return and compensation sums. Before, it fixed only consumption and cost.
 - Each import checks the sums it wrote, not only the values.
+- The Current day and Yesterday sensors (energy, cost, return and compensation) now report `last_reset`, the start of the Pacific day their value describes. Without it, Home Assistant added the drop at each day change (30 kWh, then 25 kWh) to their long-term sum as a decrease of 5 instead of starting a new day at 25 (#99).
 - Imports do less work. Outdoor temperature writes only the new hours instead of every stored hour after them. A sync no longer reads all stored history to find where to continue.
 - `pge_energy.reset_import_checkpoint` now forgets only usage import progress: imported and failed days, the backfill range and the sync status. It keeps the bill PDF index, the manual Peak Time Rebate schedule and detection state, the snapshots used at start, the login cooldown, the API host, the one-time clean-ups and the billing history progress. Before, it dropped them too: indexed bill PDFs answered 404 and were downloaded again, and a manual Peak Time Rebate schedule was lost (#87).
 
@@ -90,4 +91,4 @@
   - `test_redirects.py` and `test_host_server_errors.py` run against local servers that stand in for PGE and Cognito.
 - The mypy baseline is down to 51 known errors.
 
-Tracked as #4, #6, #7, #8, #9, #20, #35, #38, #39, #50, #53, #57, #87 and #102, and steps of #52.
+Tracked as #4, #6, #7, #8, #9, #20, #35, #38, #39, #50, #53, #57, #87, #99 and #102, and steps of #52.

@@ -698,7 +698,7 @@ Every usage series is available in **both** forms:
 | Lifetime import / Lifetime cost            | Lifetime cumulative kWh / USD; hourly history is on the `pge_energy:*` statistic |
 | Outdoor temperature                        | Latest °F; hourly history is on `pge_energy:<account_key>_temperature` |
 | Hourly energy / cost                       | Latest closed interval values                             |
-| Current day / Yesterday energy & cost      | Pacific-local day totals                                  |
+| Current day / Yesterday energy & cost      | Pacific-local day totals; `last_reset` is that day's midnight |
 | Last successful update / Data age          | Sync freshness                                            |
 | Latest available interval                  | Newest PGE interval end                                   |
 | Time of Day period / rate                  | Current E-TOU period (`off_peak`/`mid_peak`/`on_peak`) + ¢/kWh rate (v0.9.0+) |
