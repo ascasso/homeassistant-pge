@@ -58,8 +58,10 @@ def generate_stable_account_key(account_id: str) -> str:
     """Opaque key stable for the same PGE account number across delete/re-add.
 
     Statistic ids are ``pge_energy:<account_key>_*``. Deriving the key from the
-    account number (not person id / tokens) keeps Energy dashboard sources and
-    recorder history attached when an entry is removed and set up again.
+    account number (not person id / tokens) keeps the Energy dashboard sources
+    pointing at the right ids when an entry is removed and set up again.
+    Removal clears those statistics, so the history itself is downloaded
+    again by the new entry, as far back as its sync settings ask.
     Credential renewal still leaves the persisted key untouched.
     """
     normalized = str(account_id or "").strip()
