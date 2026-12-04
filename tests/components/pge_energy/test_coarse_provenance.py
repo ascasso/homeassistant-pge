@@ -32,6 +32,7 @@ from custom_components.pge_energy.statistics import (
 )
 from custom_components.pge_energy.store import ImportStoreData
 from custom_components.pge_energy.time_util import local_day_bounds, today_local
+from tests.loaded_entries import add_loaded_entry
 
 ACCOUNT_KEY = "keykeykeykeykeyk"
 TODAY = date(2026, 12, 3)
@@ -428,7 +429,7 @@ async def test_migration_read_failure_retries_at_the_next_start(migration_env, m
 
 def _make_coordinator(entry_id: str = "entry1") -> PGECoordinator:
     hass = MagicMock()
-    hass.data = {DOMAIN: {}}
+    hass.data = {}
     entry = MagicMock()
     entry.entry_id = entry_id
     entry.data = {CONF_ACCOUNT_ID: "acct", CONF_ACCOUNT_KEY: ACCOUNT_KEY, "correction_window": 1}
@@ -491,7 +492,7 @@ async def test_checkpoint_reset_keeps_the_record():
 async def test_setup_builds_the_record_before_the_first_poll_and_the_auto_backfill():
     order: list[str] = []
     hass = MagicMock()
-    hass.data = {DOMAIN: {}}
+    hass.data = {}
     coord = _make_coordinator("entry-order")
     coord.hass = hass
 
@@ -504,9 +505,9 @@ async def test_setup_builds_the_record_before_the_first_poll_and_the_auto_backfi
     coord.async_refresh = _step("first_refresh")
     coord.async_repair_dirty_if_needed = AsyncMock()
     coord.async_refresh_lifetime_totals = AsyncMock()
-    hass.data[DOMAIN]["entry-order"] = coord
     entry = MagicMock()
     entry.entry_id = "entry-order"
+    add_loaded_entry(hass, coord, entry=entry)
     with (
         patch("custom_components.pge_energy.async_cleanup_orphaned_billing_entity_mirrors", AsyncMock()),
         patch("custom_components.pge_energy.async_clear_bill_avg_temp_entity_statistics", AsyncMock()),

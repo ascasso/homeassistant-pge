@@ -11,7 +11,7 @@ from custom_components.pge_energy.auth import (
     generate_stable_account_key,
     set_shared_cognito_rate_limit_until,
 )
-from custom_components.pge_energy.const import DOMAIN, LOGIN_BUDGET_DATA_KEY
+from custom_components.pge_energy.const import LOGIN_BUDGET_DATA_KEY
 from custom_components.pge_energy.exceptions import PGEAuthenticationError, PGERateLimitError
 
 
@@ -231,7 +231,7 @@ class TestAuthManager:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         hass = MagicMock()
-        hass.data = {DOMAIN: {}}
+        hass.data = {}
         mgr = PGEAuthManager(
             "tok",
             "enc",
@@ -257,7 +257,7 @@ class TestAuthManager:
         from unittest.mock import MagicMock
 
         hass = MagicMock()
-        hass.data = {DOMAIN: {}}
+        hass.data = {}
         until = datetime.now(UTC) + timedelta(seconds=300)
         set_shared_cognito_rate_limit_until(hass, "a@example.com", until)
         other = PGEAuthManager(
@@ -271,7 +271,7 @@ class TestAuthManager:
             token_expires_at=datetime.now(UTC) + timedelta(hours=1),
         )
         assert other.cognito_rate_limit_remaining_seconds() > 0
-        # Kept outside hass.data[DOMAIN], which unloading the last entry drops.
+        # Kept under its own hass.data key, which entry unload never drops.
         assert "a@example.com" in hass.data[LOGIN_BUDGET_DATA_KEY]
 
     @pytest.mark.asyncio

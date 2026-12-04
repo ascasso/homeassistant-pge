@@ -775,8 +775,12 @@ class PGEOptionsFlow(config_entries.OptionsFlow):
         # Imported here only to break package↔config_flow import cycles at module load.
         import custom_components.pge_energy as pge_pkg
 
+        from .coordinator import loaded_coordinator
+
         entry = self.config_entry
-        coordinator = self.hass.data.get(DOMAIN, {}).get(entry.entry_id)
+        # The options flow can open for an entry that is not loaded: only a
+        # loaded entry's coordinator is live.
+        coordinator = loaded_coordinator(self.hass, entry.entry_id)
         path = None
         if coordinator is not None:
             path = pge_pkg.async_device_progress_path(self.hass, entry.entry_id, coordinator.account_key)

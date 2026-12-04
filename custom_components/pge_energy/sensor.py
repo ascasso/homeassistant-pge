@@ -12,7 +12,6 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     PERCENTAGE,
     EntityCategory,
@@ -30,7 +29,6 @@ from .const import (
     CONF_INCLUDE_DIAGNOSTICS,
     DEFAULT_INCLUDE_BILLING,
     DEFAULT_INCLUDE_DIAGNOSTICS,
-    DOMAIN,
     E_TOU_PERIODS,
     ENABLE_TOD_SENSORS,
     ENTITY_NAME_LIFETIME_COMPENSATION,
@@ -98,7 +96,7 @@ from .const import (
     STATISTIC_ID_SUFFIX_TEMPERATURE,
     STATISTIC_ID_SUFFIX_YTD_PROGRAM_SAVINGS,
 )
-from .coordinator import PGECoordinator
+from .coordinator import PGEConfigEntry, PGECoordinator
 from .entity import PGEBaseEntity
 from .models import UsageInterval
 from .options import get_entry_option
@@ -185,10 +183,10 @@ def _sum_compensation(intervals: list[UsageInterval]) -> float | None:
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: PGEConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    coordinator: PGECoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     account_key = coordinator.account_key
 
     entities: list[PGEBaseEntity] = [

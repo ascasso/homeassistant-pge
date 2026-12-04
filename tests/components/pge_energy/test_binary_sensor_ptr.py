@@ -11,7 +11,7 @@ from custom_components.pge_energy.binary_sensor import (
     PGEPtrEventDetectedBinarySensor,
     async_setup_entry,
 )
-from custom_components.pge_energy.const import CONF_INCLUDE_BILLING, DOMAIN
+from custom_components.pge_energy.const import CONF_INCLUDE_BILLING
 from custom_components.pge_energy.store import ImportStoreData
 
 
@@ -27,7 +27,7 @@ def _hass(entry: MagicMock) -> MagicMock:
     hass = MagicMock()
     coordinator = MagicMock()
     coordinator.account_key = "abc"
-    hass.data = {DOMAIN: {entry.entry_id: coordinator}}
+    entry.runtime_data = coordinator
     return hass
 
 

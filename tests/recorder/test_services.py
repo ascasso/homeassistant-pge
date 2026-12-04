@@ -21,17 +21,20 @@ from zoneinfo import ZoneInfo
 
 import pytest
 import voluptuous as vol
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 
 import custom_components.pge_energy as pge
 from custom_components.pge_energy.const import DOMAIN
-from custom_components.pge_energy.coordinator import PGECoordinator
-from custom_components.pge_energy.store import ImportStoreData
+from custom_components.pge_energy.coordinator import PGECoordinator, loaded_coordinators
+from custom_components.pge_energy.store import ImportStoreData, clear_retired_import_object
 from custom_components.pge_energy.time_util import PGE_TZ, iter_local_days, parse_pacific_bound
+from tests.loaded_entries import add_config_entry
 
 ENTRY_A = "01ENTRYAAAAAAAAAAAAAAAAAAA"
 ENTRY_B = "01ENTRYBBBBBBBBBBBBBBBBBBB"
+ENTRY_STALE = "01ENTRYSTALESTALESTALESTAL"
 UNKNOWN = "01NOSUCHENTRYAAAAAAAAAAAA"
 
 # Every service with data that passes its schema. The entry id names no entry,
@@ -103,7 +106,6 @@ def started(monkeypatch) -> list[tuple[datetime, datetime]]:
 
 @pytest.fixture
 def services(hass: HomeAssistant) -> None:
-    hass.data.setdefault(DOMAIN, {})
     pge._async_setup_services(hass)
 
 
@@ -156,7 +158,7 @@ async def test_download_bill_pdf_no_longer_takes_a_form(hass: HomeAssistant, ser
 
 async def test_non_admin_call_changes_nothing(hass: HomeAssistant, hass_read_only_user, services) -> None:
     coordinator = FakeCoordinator(hass, ENTRY_A)
-    hass.data[DOMAIN][ENTRY_A] = coordinator
+    add_config_entry(hass, ENTRY_A, coordinator)
     with pytest.raises(Unauthorized):
         await _call(hass, "reset_import_checkpoint", {"entry_id": ENTRY_A}, hass_read_only_user.id)
     coordinator.async_reset_checkpoint.assert_not_awaited()
@@ -170,14 +172,12 @@ async def test_non_admin_call_changes_nothing(hass: HomeAssistant, hass_read_onl
 @pytest.fixture
 def two_accounts(hass: HomeAssistant, services, started) -> tuple[FakeCoordinator, FakeCoordinator]:
     a, b = FakeCoordinator(hass, ENTRY_A), FakeCoordinator(hass, ENTRY_B)
-    domain = hass.data[DOMAIN]
-    # Before the login budget got its own hass.data key, the Cognito cooldown
-    # bucket was here, and up to fork issue 50 the tariff updater was too.
-    # Keep one such entry between the accounts, so any value that is not a
-    # coordinator is covered.
-    domain[ENTRY_A] = a
-    domain["cognito_rate_limit_until"] = {"someone@example.com": 0.0}
-    domain[ENTRY_B] = b
+    add_config_entry(hass, ENTRY_A, a)
+    # An entry that is not loaded (here a set-up waiting to retry, which keeps
+    # the coordinator it stored) sits between the accounts: no service may
+    # reach it.
+    add_config_entry(hass, ENTRY_STALE, FakeCoordinator(hass, ENTRY_STALE), state=ConfigEntryState.SETUP_RETRY)
+    add_config_entry(hass, ENTRY_B, b)
     return a, b
 
 
@@ -185,6 +185,7 @@ async def test_refresh_without_entry_id_refreshes_every_account(hass: HomeAssist
     a, b = two_accounts
     await _call(hass, "refresh", {})
     assert (a.refresh_jobs, b.refresh_jobs) == (1, 1)
+    assert hass.config_entries.async_get_entry(ENTRY_STALE).runtime_data.refresh_jobs == 0
 
 
 async def test_refresh_skips_a_busy_account_and_does_the_rest(hass: HomeAssistant, two_accounts) -> None:
@@ -218,6 +219,89 @@ async def test_refresh_with_one_entry_id_refreshes_only_that_one(hass: HomeAssis
     a, b = two_accounts
     await _call(hass, "refresh", {"entry_id": ENTRY_B})
     assert (a.refresh_jobs, b.refresh_jobs) == (0, 1)
+    await _call(hass, "refresh", {"entry_id": ENTRY_STALE})
+    assert hass.config_entries.async_get_entry(ENTRY_STALE).runtime_data.refresh_jobs == 0
+
+
+async def test_each_entry_resolves_to_its_own_coordinator(hass: HomeAssistant, two_accounts) -> None:
+    a, b = two_accounts
+    assert pge._coordinator_for_entry(hass, ENTRY_A) is a
+    assert pge._coordinator_for_entry(hass, ENTRY_B) is b
+    assert pge._coordinator_for_entry(hass, ENTRY_STALE) is None
+    assert loaded_coordinators(hass) == {ENTRY_A: a, ENTRY_B: b}
+
+    await _call(hass, "reset_import_checkpoint", {"entry_id": ENTRY_B})
+    a.async_reset_checkpoint.assert_not_awaited()
+    b.async_reset_checkpoint.assert_awaited_once()
+    await _call(hass, "reset_import_checkpoint", {"entry_id": ENTRY_A})
+    a.async_reset_checkpoint.assert_awaited_once()
+    b.async_reset_checkpoint.assert_awaited_once()
+
+
+# --- entry lifecycle (fork issue 12): unload hides the coordinator ------------
+
+
+async def test_service_call_during_unload_does_not_reach_the_retired_coordinator(
+    hass: HomeAssistant, services, started
+) -> None:
+    coordinator = FakeCoordinator(hass, ENTRY_A)
+    coordinator._post_setup_task = None
+    coordinator.async_stop_tod = AsyncMock()
+    coordinator.async_stop_ptr = AsyncMock()
+    coordinator.async_cancel_backfill = AsyncMock()
+    entry = add_config_entry(hass, ENTRY_A, coordinator)
+    seen: dict[str, bool] = {}
+
+    async def unload_platforms(_entry, _platforms) -> bool:
+        # Runs inside async_unload_entry, after the coordinator was retired and
+        # while the entry still holds it in runtime_data.
+        seen["retired"] = coordinator.retired
+        seen["runtime_data"] = entry.runtime_data is coordinator
+        await _call(hass, "refresh", {"entry_id": ENTRY_A})
+        await _call(hass, "refresh", {})
+        await _call(hass, "backfill", {"entry_id": ENTRY_A, "start_date": "2026-11-01", "end_date": "2026-11-25"})
+        await _call(hass, "reset_import_checkpoint", {"entry_id": ENTRY_A})
+        with pytest.raises(HomeAssistantError, match="Config entry not found"):
+            await _call(hass, "clear_ptr_event", {"entry_id": ENTRY_A})
+        seen["called"] = True
+        return True
+
+    # Home Assistant marks the entry before it calls the integration's unload.
+    entry.mock_state(hass, ConfigEntryState.UNLOAD_IN_PROGRESS)
+    with (
+        patch.object(hass.config_entries, "async_unload_platforms", unload_platforms),
+        patch.object(pge, "async_flush_import_state", AsyncMock()),
+    ):
+        assert await pge.async_unload_entry(hass, entry) is True
+    await _settle()
+
+    assert seen == {"retired": True, "runtime_data": True, "called": True}
+    assert coordinator.refresh_jobs == 0
+    assert started == []
+    assert not coordinator._backfill_reserved
+    coordinator.async_reset_checkpoint.assert_not_awaited()
+    assert pge._coordinator_for_entry(hass, ENTRY_A) is None
+    clear_retired_import_object(ENTRY_A)
+
+
+async def test_unload_keeps_services_while_another_entry_is_loaded(hass: HomeAssistant, two_accounts) -> None:
+    a, b = two_accounts
+    a._post_setup_task = None
+    a.async_stop_tod = AsyncMock()
+    a.async_stop_ptr = AsyncMock()
+    a.async_cancel_backfill = AsyncMock()
+    entry = hass.config_entries.async_get_entry(ENTRY_A)
+    entry.mock_state(hass, ConfigEntryState.UNLOAD_IN_PROGRESS)
+    with (
+        patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)),
+        patch.object(pge, "async_flush_import_state", AsyncMock()),
+    ):
+        assert await pge.async_unload_entry(hass, entry) is True
+
+    assert hass.services.has_service(DOMAIN, "refresh")
+    await _call(hass, "refresh", {})
+    assert (a.refresh_jobs, b.refresh_jobs) == (0, 1)
+    clear_retired_import_object(ENTRY_A)
 
 
 # --- fork issue 15: backfill input and the reservation -----------------------
@@ -241,7 +325,7 @@ BAD_BACKFILL_DATES = [
 @pytest.fixture
 def one_account(hass: HomeAssistant, services, started) -> FakeCoordinator:
     coordinator = FakeCoordinator(hass, ENTRY_A)
-    hass.data[DOMAIN][ENTRY_A] = coordinator
+    add_config_entry(hass, ENTRY_A, coordinator)
     return coordinator
 
 

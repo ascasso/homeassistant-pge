@@ -3,7 +3,9 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
+import pytest
 from freezegun import freeze_time
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 
 from custom_components.pge_energy.billing_models import ProgramsSnapshot, RateCompareSnapshot, TodSnapshot
@@ -23,6 +25,7 @@ from custom_components.pge_energy.websocket import (
     websocket_accounts,
     websocket_sync_subscribe,
 )
+from tests.loaded_entries import add_loaded_entry
 
 
 def _make_coordinator(hass, entry_id: str = "entry1") -> PGECoordinator:
@@ -69,7 +72,8 @@ def test_async_setup_websocket_idempotent():
 def test_websocket_accounts_payload_has_no_credentials():
     hass = MagicMock()
     coord = _make_coordinator(hass)
-    hass.data = {DOMAIN: {"entry1": coord}}
+    hass.data = {}
+    add_loaded_entry(hass, coord)
 
     connection = MagicMock()
     device = MagicMock()
@@ -122,7 +126,8 @@ def test_websocket_sync_subscribe_pushes_and_tears_down():
         return MagicMock(name="unsub")
 
     coord.async_add_listener = add_listener  # type: ignore[method-assign]
-    hass.data = {DOMAIN: {"entry1": coord}}
+    hass.data = {}
+    add_loaded_entry(hass, coord)
 
     connection = MagicMock()
     connection.subscriptions = {}
@@ -149,6 +154,33 @@ def test_websocket_sync_subscribe_pushes_and_tears_down():
 
     # Teardown
     connection.subscriptions[9]()
+
+
+@pytest.mark.parametrize(
+    "state",
+    [ConfigEntryState.UNLOAD_IN_PROGRESS, ConfigEntryState.NOT_LOADED, ConfigEntryState.SETUP_RETRY],
+)
+def test_websocket_lists_only_loaded_entries(state: ConfigEntryState):
+    """An entry that is not loaded keeps its coordinator in runtime_data; the panel must not see it."""
+    hass = MagicMock()
+    hass.data = {}
+    live = _make_coordinator(hass, "entry1")
+    gone = _make_coordinator(hass, "entry2")
+    gone.retire()
+    add_loaded_entry(hass, live)
+    add_loaded_entry(hass, gone, state=state)
+    gone.async_add_listener = MagicMock()  # type: ignore[method-assign]
+    connection = MagicMock()
+    connection.subscriptions = {}
+
+    with patch("custom_components.pge_energy.websocket._account_payload", lambda _h, eid, _c: {"entry_id": eid}):
+        websocket_accounts(hass, connection, {"id": 7, "type": f"{DOMAIN}/accounts"})
+    websocket_sync_subscribe(hass, connection, {"id": 9, "type": f"{DOMAIN}/sync/subscribe"})
+
+    assert connection.send_result.call_args_list[0].args == (7, {"accounts": [{"entry_id": "entry1"}]})
+    event = connection.send_message.call_args.args[0]
+    assert [row["entry_id"] for row in event["event"]["entries"]] == ["entry1"]
+    gone.async_add_listener.assert_not_called()
 
 
 def test_tod_payload_prefers_legacy_savings_total():
@@ -220,7 +252,8 @@ def test_websocket_accounts_with_programs_snapshot():
     hass = MagicMock()
     coord = _make_coordinator(hass)
     coord.programs_snapshot = ProgramsSnapshot(time_of_day_enrolled=False)
-    hass.data = {DOMAIN: {"entry1": coord}}
+    hass.data = {}
+    add_loaded_entry(hass, coord)
 
     connection = MagicMock()
     device = MagicMock()

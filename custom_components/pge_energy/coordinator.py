@@ -1796,3 +1796,27 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._backfill_reserved = False
         self._backfill_oldest = oldest
         self._backfill_newest = newest
+
+
+type PGEConfigEntry = ConfigEntry[PGECoordinator]
+
+
+def loaded_coordinators(hass: HomeAssistant) -> dict[str, PGECoordinator]:
+    """Return the coordinator of every loaded PGE entry, keyed by entry id.
+
+    Only an entry in the LOADED state counts. An entry that is being set up,
+    unloading, failed, or not loaded is left out, so a service call,
+    websocket command, or bill PDF request cannot reach a retired coordinator
+    or one left on ``runtime_data`` by a failed setup.
+    """
+    coordinators: dict[str, PGECoordinator] = {}
+    for entry in hass.config_entries.async_loaded_entries(DOMAIN):
+        coordinator = getattr(entry, "runtime_data", None)
+        if isinstance(coordinator, PGECoordinator):
+            coordinators[entry.entry_id] = coordinator
+    return coordinators
+
+
+def loaded_coordinator(hass: HomeAssistant, entry_id: str) -> PGECoordinator | None:
+    """Return the coordinator of one loaded PGE entry, or None."""
+    return loaded_coordinators(hass).get(entry_id)

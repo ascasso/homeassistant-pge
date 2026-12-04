@@ -22,7 +22,6 @@ from custom_components.pge_energy import (
 )
 from custom_components.pge_energy.backfill import _async_backfill_hourly, async_backfill_range
 from custom_components.pge_energy.const import (
-    DOMAIN,
     SYNC_STATUS_BACKFILLING,
     SYNC_STATUS_FAILED,
 )
@@ -31,6 +30,7 @@ from custom_components.pge_energy.models import UsageInterval, UsageResolution, 
 from custom_components.pge_energy.statistics import ImportBaselineResult, async_wait_recorder_queue
 from custom_components.pge_energy.store import ImportStoreData, async_save_import_state
 from custom_components.pge_energy.time_util import PGE_TZ, local_day_bounds, today_local
+from tests.loaded_entries import add_loaded_entry
 
 
 def _make_coordinator() -> PGECoordinator:
@@ -43,7 +43,7 @@ def _make_coordinator() -> PGECoordinator:
     hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
     hass.services.async_remove = MagicMock()
     hass.services.has_service = MagicMock(return_value=True)
-    hass.data = {DOMAIN: {}}
+    hass.data = {}
     entry = MagicMock()
     entry.entry_id = "entry1"
     entry.data = {
@@ -62,7 +62,7 @@ def _make_coordinator() -> PGECoordinator:
     coord._import_store = ImportStoreData(account_key="keykeykeykeykeyk", coarse_provenance_migration_done=True)
     coord.async_update_listeners = MagicMock()
     coord.async_request_refresh = AsyncMock()
-    hass.data[DOMAIN][entry.entry_id] = coord
+    add_loaded_entry(hass, coord)
     return coord
 
 
