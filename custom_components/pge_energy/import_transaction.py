@@ -2,10 +2,21 @@
 
 The correction poll, a backfill batch and a failed-day retry each write
 recorder statistics through ``async_import_locked``. Under ``import_lock`` it
-sets the ``dirty_from`` recovery marker, saves it durably, imports, then clears
-the marker and settles the days in one post-import save. An import that raises
-keeps the marker on disk and is repaired after the lock is released (the repair
-takes the lock itself). Callers keep only their own reporting.
+imports, then settles the days in one enqueued post-import save. Callers keep
+only their own reporting.
+
+An import that carries DAILY or MONTHLY rows first sets the ``dirty_from``
+recovery marker and saves it durably together with the staged coarse record
+(write-ahead). If that import raises, the marker stays on disk and is repaired
+after the lock is released (the repair takes the lock itself).
+
+An all-HOURLY import sets no marker and makes no durable save before the
+recorder write. Each series is one recorder commit that rewrites its own sum
+suffix, so a crash leaves every series consistent, and the days stay
+incomplete until the next import of them rewrites the values
+(tests/recorder/test_import_crash_injection.py). A marker left on disk by a
+coarse import or an older version still blocks every import until it is
+repaired.
 """
 
 from __future__ import annotations
@@ -40,13 +51,15 @@ class ImportOutcome(StrEnum):
     """How one transaction ended. Only ``OK`` and ``FATAL`` touched the recorder."""
 
     OK = "ok"
-    # Stale backfill run, retired coordinator, or the marker did not reach disk.
+    # Stale backfill run, retired coordinator, or a coarse import's marker did
+    # not reach disk.
     DEFERRED = "deferred"
     # Another importer's marker is still on disk, awaiting repair.
     RECOVERY_PENDING = "recovery_pending"
     # The record of parked DAILY/MONTHLY totals is not built yet.
     RECORD_PENDING = "record_pending"
-    # The import raised: the marker stays and the repair has been attempted.
+    # The import raised: a coarse import's marker stays and the repair has
+    # been attempted; the days are not settled.
     FATAL = "fatal"
 
 
@@ -89,6 +102,7 @@ async def async_import_locked(
     if attempt.outcome is ImportOutcome.FATAL:
         # Outside the lock: the repair takes import_lock itself, and any
         # importer that got the lock first hit the retained-marker gate.
+        # After an hourly import no marker is set and this returns at once.
         await coordinator.async_repair_dirty_if_needed()
     return attempt
 
@@ -124,24 +138,24 @@ async def _async_transaction(
         # Without the record, partial hours would land on top of a stored total.
         if not store.coarse_provenance_migration_done and not await coordinator.async_coarse_record_ready_locked():
             return ImportAttempt(ImportOutcome.RECORD_PENDING)
-        # Write-ahead: days that get a DAILY/MONTHLY total go into the Store
-        # record in the same durable save as the marker.
+        # Write-ahead, coarse imports only: days that get a DAILY/MONTHLY
+        # total go into the Store record in the same durable save as the
+        # marker. An all-HOURLY import needs neither (module docstring).
         staged: CoarseRecordStage | None = None
         if any(iv.resolution is not UsageResolution.HOURLY for iv in intervals):
             staged = stage_coarse_totals(store, intervals, include_cost=include_cost)
-        store.dirty_from = min(iv.start for iv in intervals).isoformat()
-        if not await _async_save_marker(entry_id, coordinator):
-            # Not on disk: drop it from memory too, so a later save cannot
-            # write a marker no import stands behind.
-            store.dirty_from = None
-            if staged is not None:
+            store.dirty_from = min(iv.start for iv in intervals).isoformat()
+            if not await _async_save_marker(entry_id, coordinator):
+                # Not on disk: drop it from memory too, so a later save cannot
+                # write a marker no import stands behind.
+                store.dirty_from = None
                 staged.undo(store)
-            _LOGGER.warning(
-                "Pre-import checkpoint not saved after %s attempt(s); deferring %s interval(s)",
-                PRE_IMPORT_SAVE_ATTEMPTS,
-                len(intervals),
-            )
-            return ImportAttempt(ImportOutcome.DEFERRED)
+                _LOGGER.warning(
+                    "Pre-import checkpoint not saved after %s attempt(s); deferring %s interval(s)",
+                    PRE_IMPORT_SAVE_ATTEMPTS,
+                    len(intervals),
+                )
+                return ImportAttempt(ImportOutcome.DEFERRED)
         try:
             result = await import_statistics(
                 hass,
@@ -152,8 +166,9 @@ async def _async_transaction(
                 coarse_record=store,
             )
         except Exception as exc:
-            # A partial recorder write may exist: the marker (and any staged
-            # record entry) stays in memory and on disk. An entry for a day
+            # A partial recorder write may exist: a coarse import's marker (and
+            # staged record entry) stays in memory and on disk; an hourly
+            # import's days stay incomplete. An entry for a day
             # that did not get its total is dropped at the next import of that
             # day, unless the stored day has a total's shape (one non-zero
             # midnight row); then it is dropped once an import carries that
@@ -168,8 +183,8 @@ async def _async_transaction(
         store.dirty_from = None
         store.last_imported_start = min(iv.start for iv in intervals).isoformat()
         store.last_imported_end = max(iv.end for iv in intervals).isoformat()
-        # Queued while still holding the lock. Until it lands, disk keeps the
-        # marker and the next start repeats a harmless repair.
+        # Queued while still holding the lock. Until it lands, disk keeps a
+        # coarse import's marker and the next start repeats a harmless repair.
         with contextlib.suppress(TimeoutError):
             await coordinator.async_save_store(critical=False)
         return ImportAttempt(ImportOutcome.OK, result=result)

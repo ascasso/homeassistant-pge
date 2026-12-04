@@ -169,7 +169,7 @@ async def test_import_exception_keeps_the_marker_and_repairs_after_the_lock() ->
     error = RuntimeError("recorder exploded mid-import")
     recorder = _Recorder(import_error=error)
 
-    attempt = await _run(coord, recorder, [_interval(START)], (DAY,))
+    attempt = await _run(coord, recorder, [_interval(START, UsageResolution.DAILY)], (DAY,))
 
     assert attempt.outcome is ImportOutcome.FATAL
     assert attempt.error is error
@@ -181,7 +181,30 @@ async def test_import_exception_keeps_the_marker_and_repairs_after_the_lock() ->
     assert coord.repairs == [(False, START.isoformat())]
 
 
-async def test_success_clears_the_marker_and_lands_days_and_bounds_in_one_save() -> None:
+async def test_hourly_import_exception_saves_nothing_and_settles_no_day() -> None:
+    """No marker for an all-HOURLY import: the days stay incomplete for the next import (fork issue 52)."""
+    coord = _Coordinator()
+    coord.import_store.failed_local_dates = [NEXT_DAY]
+    error = RuntimeError("recorder exploded mid-import")
+    recorder = _Recorder(import_error=error)
+    intervals = [_interval(START), _interval(START + timedelta(days=1))]
+
+    attempt = await _run(coord, recorder, intervals, (DAY, NEXT_DAY))
+
+    assert attempt.outcome is ImportOutcome.FATAL
+    assert attempt.error is error
+    assert recorder.imports == 1
+    assert recorder.saves == []
+    assert coord.import_store.dirty_from is None
+    assert coord.import_store.completed_local_dates == []
+    assert coord.import_store.failed_local_dates == [NEXT_DAY]
+    assert coord.import_store.last_imported_start is None
+    # The post-lock repair call finds no marker (the real repair returns at once).
+    assert coord.repairs == [(False, None)]
+
+
+@pytest.mark.parametrize("resolution", [UsageResolution.DAILY, UsageResolution.HOURLY])
+async def test_success_clears_the_marker_and_lands_days_and_bounds_in_one_save(resolution: UsageResolution) -> None:
     coord = _Coordinator()
     store = coord.import_store
     store.failed_local_dates = [DAY]
@@ -189,7 +212,8 @@ async def test_success_clears_the_marker_and_lands_days_and_bounds_in_one_save()
     recorder = _Recorder()
     # The next day's cost ack failed: it is failed again, not completed.
     recorder.result = ImportBaselineResult(2, cost_failed_days=(NEXT_DAY,))
-    intervals = [_interval(START), _interval(START + timedelta(days=1))]
+    intervals = [_interval(START, resolution), _interval(START + timedelta(days=1), resolution)]
+    hourly = resolution is UsageResolution.HOURLY
 
     attempt = await _run(coord, recorder, intervals, (DAY, NEXT_DAY))
 
@@ -199,12 +223,19 @@ async def test_success_clears_the_marker_and_lands_days_and_bounds_in_one_save()
     assert store.completed_local_dates == [DAY]
     assert store.failed_local_dates == [NEXT_DAY]
     assert store.last_imported_start == START.isoformat()
-    assert store.last_imported_end == (START + timedelta(days=1, hours=1)).isoformat()
-    # One durable pre-import save, then one enqueued save holding everything.
-    assert [critical for critical, _ in recorder.saves] == [True, False]
-    marker, settled = recorder.saves[0][1], recorder.saves[1][1]
-    assert marker["dirty_from"] == START.isoformat()
-    assert marker["completed_local_dates"] == [NEXT_DAY]
+    assert store.last_imported_end == intervals[-1].end.isoformat()
+    if hourly:
+        # No durable pre-import save: one enqueued save holding everything.
+        assert [critical for critical, _ in recorder.saves] == [False]
+    else:
+        # The coarse write-ahead: one durable pre-import save, then one
+        # enqueued save holding everything.
+        assert [critical for critical, _ in recorder.saves] == [True, False]
+        marker = recorder.saves[0][1]
+        assert marker["dirty_from"] == START.isoformat()
+        assert marker["completed_local_dates"] == [NEXT_DAY]
+        assert marker["coarse_kwh_dates"] == {DAY: "daily", NEXT_DAY: "daily"}
+    settled = recorder.saves[-1][1]
     assert settled["dirty_from"] is None
     assert settled["completed_local_dates"] == [DAY]
     assert settled["failed_local_dates"] == [NEXT_DAY]

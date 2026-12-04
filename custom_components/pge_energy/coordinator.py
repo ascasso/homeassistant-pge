@@ -1523,8 +1523,10 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self._newest_interval is None or newest > self._newest_interval:
                 self._newest_interval = newest
 
-            # Persist tip before recorder import so a soft-fail still survives restart.
+            # Persist tip before recorder import so a soft-fail still survives
+            # restart. Enqueued: an hourly import makes no durable save of its own.
             self._apply_sensor_snapshots_to_store()
+            await self.async_save_store(critical=False)
             attempt = await async_import_locked(
                 self.hass,
                 self.entry.entry_id,
@@ -1535,8 +1537,8 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 complete_days=verified_days,
             )
             if attempt.error is not None:
-                # FATAL: the marker stays and the repair already ran; if it
-                # failed, boot or the next poll repairs before anything imports.
+                # FATAL: the days stay incomplete and the next poll imports
+                # them again; an hourly import set no marker to repair.
                 return await self._async_soft_fail_poll(
                     _format_statistics_import_error(self.hass, attempt.error),
                     tracking=tracking,
