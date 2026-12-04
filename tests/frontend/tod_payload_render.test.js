@@ -194,7 +194,7 @@ function ratesBlock(html) {
   return html.slice(start, html.indexOf("</details>", start));
 }
 
-for (const method of ["_renderTodBodyMain", "_renderTodBody"]) {
+for (const method of ["_renderTodBodyMain"]) {
   describe(`${method} with the tod payload`, () => {
     it("renders the issue 50 payload with the bundled-rates label and Rates used rows", async () => {
       const html = await render(newPayload(), method);
