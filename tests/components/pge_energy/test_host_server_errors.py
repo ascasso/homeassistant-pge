@@ -396,7 +396,7 @@ async def test_server_errors_at_login_soft_fail_the_poll_without_reauth(
     # Soft-failed as a connection failure: data kept, no prompt, no auth message.
     assert data["stale"] is True
     assert data["intervals"] == prior
-    coord.hass.config_entries.flow.async_init.assert_not_called()
+    coord.entry.async_start_reauth.assert_not_called()
     assert coord._reauth_requested is False
     assert mgr.password_rejected is False
     assert "Authentication failed" not in (coord._last_api_error or "")
@@ -485,7 +485,7 @@ async def test_cognito_outage_soft_fails_the_poll_without_reauth(cognito: Any, r
     assert idp.flows == ["USER_PASSWORD_AUTH"]
     assert data["stale"] is True
     assert data["intervals"] == prior
-    coord.hass.config_entries.flow.async_init.assert_not_called()
+    coord.entry.async_start_reauth.assert_not_called()
     assert coord._reauth_requested is False
     assert mgr.password_rejected is False
     assert coord.entry.data.get("password_rejected") is not True
@@ -664,7 +664,7 @@ async def test_login_403_or_429_soft_fails_the_poll_without_reauth(hosts: Any, s
     assert b.seen == []
     assert data["stale"] is True
     assert data["intervals"] == prior
-    coord.hass.config_entries.flow.async_init.assert_not_called()
+    coord.entry.async_start_reauth.assert_not_called()
     assert coord._reauth_requested is False
     assert mgr.password_rejected is False
     assert "Authentication failed" not in (coord._last_api_error or "")
