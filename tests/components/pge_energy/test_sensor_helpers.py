@@ -31,7 +31,6 @@ from custom_components.pge_energy.sensor import (
     _sum_return_kwh,
 )
 from custom_components.pge_energy.statistics import (
-    _build_entity_consumption_metadata,
     _get_statistic_id,
 )
 
@@ -83,15 +82,6 @@ class TestDayHelpers:
         day = _intervals_in_range(intervals, start, end)
         assert len(day) == 2
         assert _sum_kwh(day) == 5.0
-
-
-class TestEntityMetadata:
-    def test_entity_consumption_metadata_uses_recorder_source(self):
-        meta = _build_entity_consumption_metadata("sensor.pge_1_energy", "PGE Energy")
-        assert meta["source"] == "recorder"
-        assert meta["statistic_id"] == "sensor.pge_1_energy"
-        assert meta["has_sum"] is True
-        assert meta["unit_of_measurement"] == "kWh"
 
 
 class TestStatisticLinkedAttributes:

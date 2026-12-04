@@ -1,11 +1,13 @@
-"""Characterization: the entity statistics mirror against Home Assistant's own compile.
+"""The integration's import against Home Assistant's own statistics compile.
 
-Fork issue 52, step 2, and fork issue 35. The integration copies its hourly rows
-onto the Lifetime import sensor's own statistic id (``_async_mirror_entity_statistics``),
-the id Home Assistant also compiles from the sensor's states. These tests run
-Home Assistant's real statistics compile next to rows the real import path
-mirrored, and assert what happens today. Each test names today's behaviour and
-says, in a ``PR 5`` comment, what to assert once the mirror is removed.
+Fork issue 52, step 2, and fork issue 35. Up to 0.13 the integration copied its
+hourly rows onto the Lifetime import sensor's own statistic id (the "mirror"),
+the id Home Assistant also compiles from the sensor's states. Pull request 105
+showed, with these scenarios, what that did: one mirrored row made Home
+Assistant's compile drop that hour for every sensor in the install, ended the
+catch-up compile at that hour on every start, and left two sum chains on one
+id. 0.14 removed the mirror. These tests run Home Assistant's real compile next
+to the real import path and assert that none of that happens any more.
 
 What the Home Assistant 2026.10.4 source says (``components/recorder``):
 
@@ -22,7 +24,7 @@ What the Home Assistant 2026.10.4 source says (``components/recorder``):
   metadata changed, so the swallowed error also ends the walk.
 - The sensor platform builds its sum chain from the last short-term row
   (``get_latest_short_term_statistics_with_session``) and starts it at 0. The
-  mirror writes only the hourly table, with the integration's lifetime sum.
+  mirror wrote only the hourly table, with the integration's lifetime sum.
 
 Clock: frozen at 04:01 UTC on 2025-07-01 when the recorder starts, so its first
 ``StatisticsRuns`` row is 03:55, and then moved with ``freezer.move_to``. It
@@ -47,7 +49,8 @@ import pytest
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.db_schema import StatisticsRuns
-from homeassistant.components.recorder.statistics import statistics_during_period
+from homeassistant.components.recorder.models.statistics import StatisticMeanType, StatisticMetaData
+from homeassistant.components.recorder.statistics import async_import_statistics, statistics_during_period
 from homeassistant.components.recorder.tasks import CompileMissingStatisticsTask
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
@@ -61,18 +64,19 @@ from sqlalchemy import func
 
 from custom_components.pge_energy.const import DOMAIN, ENTITY_UNIQUE_ENERGY
 from custom_components.pge_energy.models import UsageInterval, UsageResolution
-from custom_components.pge_energy.statistics import async_import_with_baseline
+from custom_components.pge_energy.statistics import _get_statistic_id, async_import_with_baseline
 
 START = datetime(2025, 7, 1, 4, 1, tzinfo=UTC)
 pytestmark = pytest.mark.freeze_time(START, tick=True)
 
 ACCOUNT_KEY = "collisionkey1234"
 PGE_ENTITY = "sensor.pge_0000000000_energy"
+PGE_EXTERNAL = _get_statistic_id(ACCOUNT_KEY, "_consumption")
 OTHER_ENTITY = "sensor.unrelated_power"
-# The hour the mirror and Home Assistant's compile both write.
+# The hour the import and Home Assistant's compile both cover.
 H = datetime(2025, 7, 1, 10, tzinfo=UTC)
-# Three hours later: the mirror cutoff (current hour minus 2 h) is then 11:00,
-# so the mirrored row at H is written.
+# Three hours later: the removed mirror's cutoff (current hour minus 2 h) is
+# then 11:00, so it would have written a row at H.
 POLL = H + timedelta(hours=3, minutes=1)
 BLOCKED = "Blocked attempt to insert duplicated statistic rows"
 
@@ -170,12 +174,13 @@ async def _newest_run(hass: HomeAssistant) -> datetime:
     return await get_instance(hass).async_add_executor_job(_read)
 
 
-async def _mirror_hour_h(hass: HomeAssistant) -> None:
-    """Run the real import for H; it mirrors the row onto PGE_ENTITY."""
+async def _import_hour_h(hass: HomeAssistant) -> None:
+    """Run the real import for H: the external id gets the row, PGE_ENTITY none."""
     assert await async_import_with_baseline(hass, ACCOUNT_KEY, [_hour(H, 2.5)], include_cost=False) == 1
     await async_wait_recording_done(hass)
-    mirrored = await _rows(hass, PGE_ENTITY, "hour", H, H + timedelta(hours=1))
-    assert [(r["state"], r["sum"]) for r in mirrored] == [(2.5, 2.5)]
+    imported = await _rows(hass, PGE_EXTERNAL, "hour", H, H + timedelta(hours=1))
+    assert [(r["state"], r["sum"]) for r in imported] == [(2.5, 2.5)]
+    assert await _rows(hass, PGE_ENTITY, "hour", H, H + timedelta(hours=1)) == []
 
 
 async def _states_in_hour_h(hass: HomeAssistant, freezer: FrozenDateTimeFactory) -> None:
@@ -185,124 +190,89 @@ async def _states_in_hour_h(hass: HomeAssistant, freezer: FrozenDateTimeFactory)
     await async_wait_recording_done(hass)
 
 
-@pytest.mark.parametrize("mirror", [True, False], ids=["mirrored_row", "no_mirrored_row"])
-async def test_mirrored_row_makes_compile_drop_every_sensors_hour(
+async def test_import_leaves_every_sensors_compiled_hour_intact(
     recorder_mock: Any,
     hass: HomeAssistant,
     freezer: FrozenDateTimeFactory,
     caplog: pytest.LogCaptureFixture,
-    mirror: bool,
 ) -> None:
-    """Today: one mirrored row at H throws away hour H's statistics for every sensor.
+    """An import that covers hour H does not stop Home Assistant compiling H.
 
-    ``no_mirrored_row`` is the same scenario without the import. It is the
-    control: there the compile writes hour H for both sensors, so the
-    ``mirrored_row`` asserts cannot pass because the compile never ran.
+    Up to 0.13 the import mirrored a row onto PGE_ENTITY at H, the compile's
+    hourly insert hit it, and the whole session (every sensor's rows for H)
+    was thrown away.
     """
     await _setup(hass)
     await _states_in_hour_h(hass, freezer)
 
     freezer.move_to(POLL)
-    if mirror:
-        await _mirror_hour_h(hass)
+    await _import_hour_h(hass)
 
     caplog.set_level(logging.WARNING, logger="homeassistant.components.recorder")
     await _compile(hass, H + timedelta(minutes=55))
 
-    other_hourly = await _starts(hass, OTHER_ENTITY, "hour", H, H + timedelta(hours=1))
-    other_short = await _starts(hass, OTHER_ENTITY, "5minute", H, H + timedelta(hours=1))
+    # Home Assistant alone writes hour H for both sensors, and its first
+    # compile of the lifetime sensor starts the sum at 0.
+    assert await _starts(hass, OTHER_ENTITY, "hour", H, H + timedelta(hours=1)) == [H]
+    assert await _starts(hass, OTHER_ENTITY, "5minute", H, H + timedelta(hours=1)) == [H + timedelta(minutes=55)]
     pge_hourly = await _rows(hass, PGE_ENTITY, "hour", H, H + timedelta(hours=1))
-    blocked = [r for r in caplog.records if BLOCKED in r.getMessage()]
-
-    if not mirror:
-        # Control. Home Assistant alone writes hour H for both sensors and the
-        # first compile of the lifetime sensor starts its sum at 0.
-        assert other_hourly == [H]
-        assert other_short == [H + timedelta(minutes=55)]
-        assert [(r["state"], r["sum"]) for r in pge_hourly] == [(1000.0, 0.0)]
-        assert await _newest_run(hass) == H + timedelta(minutes=55)
-        assert blocked == []
-        return
-
-    # Today: the hourly insert for PGE_ENTITY hits the mirrored row, the
-    # UNIQUE error is logged and swallowed, and the whole session is thrown
-    # away. The unrelated sensor loses its hourly row for H and its 5-minute
-    # row for H:55, and the period is not recorded as compiled.
-    # PR 5 (mirror removed): the import writes no row on PGE_ENTITY, so assert
-    # the control's outcome here: other_hourly == [H], other_short == [H:55],
-    # pge_hourly is Home Assistant's own (1000.0, 0.0), the newest run is H:55,
-    # and nothing is blocked.
-    assert len(blocked) == 1
-    assert other_hourly == []
-    assert other_short == []
-    assert [(r["state"], r["sum"]) for r in pge_hourly] == [(2.5, 2.5)]
-    assert await _newest_run(hass) == START.replace(minute=0) - timedelta(minutes=5)
+    assert [(r["state"], r["sum"]) for r in pge_hourly] == [(1000.0, 0.0)]
+    assert await _newest_run(hass) == H + timedelta(minutes=55)
+    assert [r for r in caplog.records if BLOCKED in r.getMessage()] == []
 
 
-async def test_mirrored_row_ends_the_catch_up_compile_at_that_hour(
+async def test_catch_up_compile_reaches_the_end_after_an_import(
     recorder_mock: Any,
     hass: HomeAssistant,
     freezer: FrozenDateTimeFactory,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Today: the catch-up compile stops at the colliding hour, on every start.
+    """The catch-up compile walks past an hour the import covered.
 
-    The scenario of fork issue 35: Home Assistant was down, the integration
-    mirrored a published hour inside the gap before the catch-up compile
+    The scenario of fork issue 35: Home Assistant was down, and the integration
+    imported a published hour inside the gap before the catch-up compile
     reached it. The catch-up walks 04:00 to 12:55. The sensors have states from
-    10:01, so 10:00 is the first period that compiles anything (and commits,
-    because it adds metadata). 10:05 to 10:55 are compiled in the same open
-    session, and 10:55 adds the hourly rows and collides.
+    10:01, so 10:00 is the first period that compiles anything. Up to 0.13 the
+    mirrored row made 10:55 collide: only 10:00 survived, 11:00 to 12:55 were
+    never compiled, and every later catch-up failed at 10:55 again.
     """
     await _setup(hass)
     await _states_in_hour_h(hass, freezer)
     freezer.move_to(POLL)
-    await _mirror_hour_h(hass)
+    await _import_hour_h(hass)
     caplog.set_level(logging.WARNING, logger="homeassistant.components.recorder")
 
     await _compile_missing(hass)
 
-    # Today: only the 10:00 period (committed before the error) survives. The
-    # rest of hour H is rolled back, and 11:00 to 12:55 are never compiled.
-    # PR 5 (mirror removed): the walk reaches the end, so assert the newest
-    # run is 12:55, other_short holds every period from 10:00 to 12:55 (36
-    # rows), other_hourly == [10:00, 11:00, 12:00], and nothing is blocked.
+    # Every period from 10:00 to 12:55 (36), and an hourly row for each hour.
     other_short = await _starts(hass, OTHER_ENTITY, "5minute", H, POLL)
+    assert other_short == [H + timedelta(minutes=5 * i) for i in range(36)]
     other_hourly = await _starts(hass, OTHER_ENTITY, "hour", H, POLL)
-    assert other_short == [H]
-    assert other_hourly == []
-    assert await _newest_run(hass) == H
-    assert len([r for r in caplog.records if BLOCKED in r.getMessage()]) == 1
-
-    # Today: a second catch-up (the next Home Assistant start, before any
-    # live compile has run) resumes after 10:00 and fails at 10:55 again, so
-    # it makes no progress while the mirrored row is there.
-    # PR 5: drop this part; the first walk already reached 12:55.
-    await _compile_missing(hass)
-    assert await _starts(hass, OTHER_ENTITY, "5minute", H, POLL) == [H]
-    assert await _newest_run(hass) == H
-    assert len([r for r in caplog.records if BLOCKED in r.getMessage()]) == 2
+    assert other_hourly == [H, H + timedelta(hours=1), H + timedelta(hours=2)]
+    assert await _newest_run(hass) == H + timedelta(hours=2, minutes=55)
+    assert [r for r in caplog.records if BLOCKED in r.getMessage()] == []
 
 
-async def test_mirror_and_compile_leave_two_sum_chains_on_one_id(
+async def test_import_leaves_one_sum_chain_on_the_sensor_id(
     recorder_mock: Any,
     hass: HomeAssistant,
     freezer: FrozenDateTimeFactory,
 ) -> None:
-    """Today: the hourly sum on PGE_ENTITY falls by the lifetime total at the boundary.
+    """The hourly sum on PGE_ENTITY is Home Assistant's chain alone: no jump.
 
     The steady state: Home Assistant compiles each hour from the sensor's
-    states, and a later poll mirrors PGE's published hours over the rows it
-    already compiled (an UPDATE, no collision). The mirror stops two hours
-    before now, so the newer rows keep Home Assistant's chain.
+    states, and a later poll imports PGE's published hours. Up to 0.13 the
+    poll mirrored them over the rows Home Assistant had compiled, so the older
+    rows carried the integration's lifetime chain and the newer ones Home
+    Assistant's, and the sum fell by the lifetime total at the boundary.
 
     - The Lifetime import sensor reads 90 kWh from 05:01 and 100 kWh from 11:01
       (the poll that imported 06:00 to 09:00).
     - Home Assistant compiles 05:00 to 11:00: its chain starts at 0 at the first
       compile, so 05:00 to 10:00 hold sum 0 and 11:00 holds sum 10.
     - The import writes 05:00 (90 kWh, everything before) and 06:00 to 09:00
-      (1, 2, 3, 4 kWh): lifetime sums 90, 91, 93, 96, 100, mirrored onto
-      05:00 to 09:00.
+      (1, 2, 3, 4 kWh): lifetime sums 90, 91, 93, 96, 100, on the external id
+      only.
     """
     await _setup(hass)
     freezer.move_to(datetime(2025, 7, 1, 5, 1, tzinfo=UTC))
@@ -323,15 +293,53 @@ async def test_mirror_and_compile_leave_two_sum_chains_on_one_id(
     assert await async_import_with_baseline(hass, ACCOUNT_KEY, published, include_cost=False) == 5
     await async_wait_recording_done(hass)
 
+    # The control: the import ran, and its chain is on the external id.
+    external = await _rows(hass, PGE_EXTERNAL, "hour", first, POLL)
+    assert [r["sum"] for r in external] == [90.0, 91.0, 93.0, 96.0, 100.0]
+
+    # Unchanged by the import: Home Assistant's chain, no jump at 10:00.
     rows = await _rows(hass, PGE_ENTITY, "hour", first, POLL)
-    by_start = {datetime.fromtimestamp(r["start"], UTC): r["sum"] for r in rows}
-    sums = [by_start[first + timedelta(hours=i)] for i in range(7)]
-    # Today: 05:00-09:00 carry the integration's lifetime chain, 10:00-11:00
-    # Home Assistant's. The hourly change at 10:00 is -100 kWh (the whole
-    # lifetime total), and at 11:00 +10 kWh: the poll's 10 kWh, which
-    # 06:00-09:00 already counted, so it is counted twice.
-    # PR 5 (mirror removed): the import leaves PGE_ENTITY alone, so assert
-    # sums == [0, 0, 0, 0, 0, 0, 10] (Home Assistant's chain only, no jump).
-    assert sums == [90.0, 91.0, 93.0, 96.0, 100.0, 0.0, 10.0]
-    steps = [round(b - a, 6) for a, b in zip(sums, sums[1:], strict=False)]
-    assert steps == [1.0, 2.0, 3.0, 4.0, -100.0, 10.0]
+    assert [r["sum"] for r in rows] == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0]
+
+
+async def test_import_leaves_the_rows_an_older_version_mirrored(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Upgrade from 0.13: the rows the mirror wrote stay as they were.
+
+    Nothing deletes or rewrites them, so the one sum jump they leave at the
+    last mirrored hour stays too (the README tells a user who charts the entity
+    to fix it with Developer tools, Statistics, adjust sum).
+    """
+    await _setup(hass)
+    freezer.move_to(POLL)
+    first = datetime(2025, 7, 1, 5, tzinfo=UTC)
+    # What 0.13's mirror left: the integration's lifetime chain on PGE_ENTITY.
+    old = [
+        {"start": first, "state": 90.0, "sum": 90.0},
+        {"start": first + timedelta(hours=1), "state": 1.0, "sum": 91.0},
+        {"start": first + timedelta(hours=2), "state": 2.0, "sum": 93.0},
+    ]
+    metadata = StatisticMetaData(
+        has_mean=False,
+        mean_type=StatisticMeanType.NONE,
+        has_sum=True,
+        name="Lifetime import",
+        source="recorder",
+        statistic_id=PGE_ENTITY,
+        unit_class="energy",
+        unit_of_measurement="kWh",
+    )
+    async_import_statistics(hass, metadata, old)
+    await async_wait_recording_done(hass)
+    before = await _rows(hass, PGE_ENTITY, "hour", first, POLL)
+    assert [r["sum"] for r in before] == [90.0, 91.0, 93.0]
+
+    published = [_hour(first + timedelta(hours=i), 5.0 + i) for i in range(3)]
+    assert await async_import_with_baseline(hass, ACCOUNT_KEY, published, include_cost=False) == 3
+    await async_wait_recording_done(hass)
+
+    assert [r["sum"] for r in await _rows(hass, PGE_EXTERNAL, "hour", first, POLL)] == [5.0, 11.0, 18.0]
+    assert await _rows(hass, PGE_ENTITY, "hour", first, POLL) == before

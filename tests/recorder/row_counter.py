@@ -7,8 +7,8 @@ reads. Every import path (poll, backfill, failed-day retry, repair) goes through
 that module, so the counts cover them all; the billing ledger is not counted.
 
 Counts are per statistic id. A write is one row passed to
-``async_add_external_statistics`` (external ids) or to Home Assistant's
-``async_import_statistics`` (the entity mirror). A read is one row returned by
+``async_add_external_statistics``; the integration writes no other statistics
+(the entity mirror is gone, issue 35). A read is one row returned by
 ``statistics_during_period`` or ``get_last_statistics``.
 
 The ack retries are counted apart, in ``rewritten`` and ``retry_read``, because
@@ -61,7 +61,6 @@ class RecorderRowCounter:
     def install(cls, monkeypatch: pytest.MonkeyPatch) -> RecorderRowCounter:
         counter = cls()
         real_add_external = stats_mod.async_add_external_statistics
-        real_import = stats_mod.ha_async_import_statistics
         real_during_period = stats_mod.statistics_during_period
         real_last = stats_mod.get_last_statistics
         real_ack = stats_mod.async_ack_external_statistics
@@ -103,10 +102,6 @@ class RecorderRowCounter:
                     del counter.period_reads[before_spans:]
                     counter.retry_read[statistic_id] += rows
 
-        def import_mirror(hass: Any, metadata: Any, statistics: Any, *args: Any, **kwargs: Any) -> Any:
-            counter._note_write(metadata["statistic_id"], len(statistics))
-            return real_import(hass, metadata, statistics, *args, **kwargs)
-
         # The two readers run in the recorder's executor thread.
         def during_period(
             hass: Any, start: datetime, end: datetime | None, statistic_ids: Any, *args: Any, **kwargs: Any
@@ -123,7 +118,6 @@ class RecorderRowCounter:
             return result
 
         monkeypatch.setattr(stats_mod, "async_add_external_statistics", add_external)
-        monkeypatch.setattr(stats_mod, "ha_async_import_statistics", import_mirror)
         monkeypatch.setattr(stats_mod, "statistics_during_period", during_period)
         monkeypatch.setattr(stats_mod, "get_last_statistics", last_statistics)
         monkeypatch.setattr(stats_mod, "async_ack_external_statistics", ack)

@@ -66,6 +66,6 @@ Install via HACS (or copy `custom_components/pge_energy`), restart Home Assistan
 
 1. Add the integration with email / password / account number.
 2. Open `/pge` (admin) and confirm At a glance + Usage + Billing populate after the first poll/backfill.
-3. Confirm Energy dashboard can select `pge_energy:…_consumption` (or the mirrored `sensor.pge_…_energy` statistic).
+3. Confirm Energy dashboard can select `pge_energy:…_consumption`.
 
 Private development harnesses (`./scripts/start.sh` / `./scripts/stop.sh`, in-process HA scripts) live under `scripts/` for maintainer UAT.

@@ -210,7 +210,7 @@ STATISTIC_ID_SUFFIX_COST = "_cost"
 STATISTIC_ID_SUFFIX_COMPENSATION = "_compensation"
 STATISTIC_ID_SUFFIX_TEMPERATURE = "_temperature"
 
-# Billing / programs long-term statistic id suffixes (external + mirrored).
+# Billing / programs long-term statistic id suffixes (external).
 STATISTIC_ID_SUFFIX_ACCOUNT_BALANCE = "_account_balance"
 STATISTIC_ID_SUFFIX_AMOUNT_DUE = "_amount_due"
 STATISTIC_ID_SUFFIX_BILL_AMOUNT = "_bill_amount"
@@ -221,8 +221,8 @@ STATISTIC_ID_SUFFIX_YTD_PROGRAM_SAVINGS = "_ytd_program_savings"
 STATISTIC_ID_SUFFIX_LAST_PAYMENT_AMOUNT = "_last_payment_amount"
 
 # Entity unique-id suffixes (entity_id ≈ sensor.pge_<account>_<name>).
-# Long-term history for energy/cost/temperature is mirrored onto these entity
-# statistic_ids in addition to external pge_energy:… statistics.
+# Home Assistant alone compiles these entities' statistics; the integration
+# writes only the external pge_energy:… statistics (fork issues 35 and 52).
 # Friendly names stay distinct from external Energy labels (issue #37).
 ENTITY_NAME_LIFETIME_IMPORT = "Lifetime import"
 ENTITY_NAME_LIFETIME_EXPORT = "Lifetime export"
