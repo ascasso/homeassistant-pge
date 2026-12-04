@@ -36,6 +36,7 @@ From Home Assistant 2026.11, HACS is built in as the Marketplace.
 2. Enter PGE **email**, **password**, and **account number** (one entry per account).
 3. The same login can own multiple entries with different account numbers; each login's password is stored in that entry.
 4. **MFA-enabled PGE accounts are not supported** — if PGE requires MFA or CAPTCHA, setup fails closed.
+5. After setup, the first sync downloads history in the background: hourly for the last 365 days, then daily and monthly back to 2019 by default (Configure → Sync settings). The panel's Sync status shows the progress; it can take a while.
 
 The PGE email, password and refresh token are stored unencrypted in Home Assistant's config entry file (`.storage/core.config_entries`), which is part of every Home Assistant backup. Keep backups encrypted and use a PGE password you use nowhere else. The integration cannot answer MFA, so the PGE account must have MFA off, and the password alone opens it. Details: [SECURITY.md](SECURITY.md#credentials-at-rest).
 
@@ -753,7 +754,37 @@ See [`SECURITY.md`](SECURITY.md). Diagnostics redact tokens, passwords, emails, 
 
 ## Removal
 
-Settings → Devices & Services → PGE Energy → **Delete**. Deleting an entry clears that entry's external `pge_energy:<account_key>_*` statistics so they do not linger as orphans. New installs derive a stable `account_key` from the PGE account number, so delete/re-add reuses the same statistic ids. Optionally remove `custom_components/pge_energy`. To revoke portal access, change your PGE password and remove the integration.
+### Before you delete: reload or reinstall?
+
+Deleting the entry erases the PGE history it imported (see below). To fix a problem, try these first, none of which removes history:
+
+- **Reload**: Settings → Devices & Services → PGE Energy → ⋮ → **Reload**.
+- **New password**: Configure → **Update credentials**.
+- **Download history again**: the `pge_energy.reset_import_checkpoint` action, then `pge_energy.backfill` or a manual sync from the panel.
+
+### Delete the entry
+
+Settings → Devices & Services → PGE Energy → ⋮ → **Delete**, once for each account. Deleting an entry:
+
+- **erases that account's imported history**: every `pge_energy:<account_key>_*` statistic (consumption, return, cost, compensation, outdoor temperature, billing). Adding the same account again uses the same statistic ids, so the Energy dashboard picks it up again, but the history is downloaded again only as far back as the sync settings ask (by default hourly for 365 days, daily or monthly before that). Hourly history older than that does not come back;
+- deletes that entry's saved state (`.storage/pge_energy.import_state.<entry_id>`);
+- removes the `/pge` panel and the `pge_energy.*` actions, once no entry is left;
+- deletes the panel settings (`.storage/pge_energy.panel`) when it was the last entry, so a new install starts with the sidebar link shown and the default title, icon and landing section.
+
+It does **not** remove:
+
+- **Bill PDFs** in `<config>/pge_energy/<account_key>/bills/`. Delete that folder by hand if you do not want to keep them (they hold your bills). See [`SECURITY.md`](SECURITY.md).
+- **Energy dashboard sources.** Settings → Dashboards → Energy still lists the PGE statistics and reports them as missing. Remove them there, or add the account again.
+- **Long-term statistics of the `sensor.pge_*` entities**, which belong to Home Assistant. Developer Tools → Statistics lists them as no longer provided and offers to delete them.
+- **Your automations** that use PGE entities, actions or the `pge_energy_alert` event.
+
+### Remove the integration's files
+
+After the last entry is deleted, remove the integration in Settings → **Marketplace** (open _Portland General Electric Energy Usage_ and remove it there), or delete `custom_components/pge_energy` for a manual install. Then restart Home Assistant.
+
+### Stop the integration's access to PGE
+
+Change your PGE password, then delete the entries. Older Home Assistant backups still hold the old password and refresh token: see [`SECURITY.md`](SECURITY.md#credential-revocation).
 
 ## License
 

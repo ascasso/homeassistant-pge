@@ -39,7 +39,7 @@ flowchart TD
 
 1. **PGE Portal** (external): Login + GraphQL. MFA/CAPTCHA unsupported.
 2. **Home Assistant** (trusted): Config entry storage, Store for backfill state, recorder.
-3. **Stable `account_key`**: New installs derive an opaque key from the PGE account number so delete/re-add keeps the same `pge_energy:<account_key>_*` statistic ids. Persisted keys survive person-ID/token rotation and are never recomputed from renewable secrets. Entry removal clears that entry's external statistics (see [#10](https://github.com/spencerthayer/homeassistant-pge/issues/10)).
+3. **Stable `account_key`**: New installs derive an opaque key from the PGE account number so delete/re-add keeps the same `pge_energy:<account_key>_*` statistic ids. Persisted keys survive person-ID/token rotation and are never recomputed from renewable secrets. Entry removal clears that entry's external statistics (see [#10](https://github.com/spencerthayer/homeassistant-pge/issues/10)), so a re-added entry downloads the history again as far as its sync settings ask; the same ids only keep Energy dashboard sources attached. Removal also deletes the entry's import Store (`store.async_remove_import_state`, after any write still running, under the per-entry write lock) and, when no other non-ignored entry is left, the domain panel Store `pge_energy.panel`. Bill PDF files stay on disk.
 4. **Local CLI / UAT**: Optional `.env` + packaged CLI (`docs/LIVE_TESTING.md`); HA owner login is separate from PGE portal credentials.
 
 ## Runtime Flows
