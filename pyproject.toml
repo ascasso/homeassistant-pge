@@ -15,6 +15,9 @@ asyncio_mode = "auto"
 # Recorder suite alone: pytest tests/recorder -p homeassistant -o addopts= -q
 testpaths = ["tests/components"]
 addopts = ["-p", "no:homeassistant"]
+# A test still running after this many seconds dumps every thread's stack
+# (fork issue 110). It does not stop the test; the CI step timeout does.
+faulthandler_timeout = 120
 filterwarnings = [
   "error::RuntimeWarning",
   "ignore:Inheritance class HomeAssistantApplication from web.Application is discouraged:DeprecationWarning",
