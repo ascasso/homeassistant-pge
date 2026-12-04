@@ -24,6 +24,7 @@ from .api_host import apply_configured_host, forget_resolver
 from .auth import PGEAuthManager
 from .backfill import async_backfill_range, async_fetch_hourly_day
 from .bill_pdf import async_migrate_legacy_bill_pdfs
+from .bill_pdf_cleanup import async_remove_bill_pdf_parse_artifacts
 from .bill_pdf_view import async_setup_bill_pdf_view
 from .billing_statistics import (
     async_cleanup_orphaned_billing_entity_mirrors,
@@ -211,15 +212,7 @@ DOWNLOAD_BILL_PDF_SCHEMA = vol.Schema(
     {
         vol.Required("entry_id"): cv.string,
         vol.Required("bill_date"): cv.string,
-        vol.Optional("form"): vol.In({"detailed", "simplified"}),
         vol.Optional("force", default=False): cv.boolean,
-    }
-)
-
-REPARSE_BILL_PDFS_SCHEMA = vol.Schema(
-    {
-        vol.Required("entry_id"): cv.string,
-        vol.Optional("bill_date"): cv.string,
     }
 )
 
@@ -604,6 +597,11 @@ def _async_setup_services(hass: HomeAssistant) -> None:
         _LOGGER.info("Import checkpoint reset for %s", coordinator.account_key)
 
     async def async_download_bill_pdf(call: ServiceCall) -> None:
+        """Download one indexed statement now, in the configured form.
+
+        ``force`` downloads again even when the file is on disk or its retry
+        wait after a failed download is still running.
+        """
         from homeassistant.exceptions import HomeAssistantError
 
         from .bill_pdf_sync import async_sync_bill_pdfs
@@ -625,27 +623,6 @@ def _async_setup_services(hass: HomeAssistant) -> None:
             )
         except Exception as exc:
             raise HomeAssistantError(f"Bill PDF download failed: {exc.__class__.__name__}") from exc
-
-    async def async_reparse_bill_pdfs(call: ServiceCall) -> None:
-        from homeassistant.exceptions import HomeAssistantError
-
-        from .bill_pdf_sync import async_reparse_bill_pdfs
-
-        entry_id = call.data["entry_id"]
-        bill_date = call.data.get("bill_date")
-        coordinator = _coordinator_for_entry(hass, entry_id)
-        if coordinator is None:
-            raise HomeAssistantError("Config entry not found")
-        try:
-            await async_reparse_bill_pdfs(
-                hass,
-                coordinator,
-                bill_date=str(bill_date) if bill_date else None,
-            )
-        except ValueError as exc:
-            raise HomeAssistantError(str(exc)) from exc
-        except Exception as exc:
-            raise HomeAssistantError(f"Bill PDF reparse failed: {exc.__class__.__name__}") from exc
 
     async def async_set_ptr_event(call: ServiceCall) -> None:
         from homeassistant.exceptions import HomeAssistantError
@@ -702,7 +679,6 @@ def _async_setup_services(hass: HomeAssistant) -> None:
         ("retry_failed_ranges", async_retry_failed, ENTRY_SCHEMA),
         ("reset_import_checkpoint", async_reset_checkpoint, ENTRY_SCHEMA),
         ("download_bill_pdf", async_download_bill_pdf, DOWNLOAD_BILL_PDF_SCHEMA),
-        ("reparse_bill_pdfs", async_reparse_bill_pdfs, REPARSE_BILL_PDFS_SCHEMA),
         ("set_ptr_event", async_set_ptr_event, SET_PTR_EVENT_SCHEMA),
         ("clear_ptr_event", async_clear_ptr_event, ENTRY_SCHEMA),
         ("acknowledge_ptr_event", async_acknowledge_ptr_event, ENTRY_SCHEMA),
@@ -1030,7 +1006,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool
                 "clear_ptr_event",
                 "acknowledge_ptr_event",
                 "download_bill_pdf",
-                "reparse_bill_pdfs",
             ):
                 if hass.services.has_service(DOMAIN, service):
                     hass.services.async_remove(DOMAIN, service)
@@ -1098,6 +1073,14 @@ async def _async_post_setup_body(
         store=coordinator.import_store,
     )
     await async_clear_bill_avg_temp_entity_statistics(
+        hass,
+        entry_id=entry.entry_id,
+        account_key=coordinator.account_key,
+        store=coordinator.import_store,
+    )
+    # Every entry, whatever its options: the parser's entities and statistics
+    # existed whether or not PDFs were downloaded (fork issue 51).
+    await async_remove_bill_pdf_parse_artifacts(
         hass,
         entry_id=entry.entry_id,
         account_key=coordinator.account_key,

@@ -328,10 +328,8 @@ SYNC_PHASE_BILLING_SNAPSHOT = "billing_snapshot"
 SYNC_PHASE_BILLING_HISTORY = "billing_history"
 SYNC_PHASE_PROGRAMS = "programs"
 SYNC_PHASE_DOWNLOADING_PDFS = "downloading_pdfs"
-SYNC_PHASE_PARSING_PDFS = "parsing_pdfs"
-SYNC_PHASE_IMPORTING_PDF_STATISTICS = "importing_pdf_statistics"
 
-# Bill PDF download / normalization (opt-in; default off).
+# Bill PDF download (opt-in; default off).
 CONF_DOWNLOAD_BILL_PDFS = "download_bill_pdfs"
 DEFAULT_DOWNLOAD_BILL_PDFS = False
 CONF_BILL_PDF_FORM = "bill_pdf_form"
@@ -368,9 +366,7 @@ PGE_WIDGET_REFERER = "https://widget.portlandgeneral.com/"
 PGE_TOD_PAGE_URL = "https://portlandgeneral.com/about/info/pricing-plans/time-of-day"
 PGE_TOD_PAGE_DATA_URL = "https://portlandgeneral.com/page-data/about/info/pricing-plans/time-of-day/page-data.json"
 PGE_TARIFF_PAGE_DATA_URL = "https://portlandgeneral.com/page-data/about/info/rates-and-regulatory/tariff/page-data.json"
-BILL_PDF_PARSER_VERSION = 1
 BILL_PDF_MAX_BYTES = 10 * 1024 * 1024
-BILL_PDF_MAX_PAGES = 24
 # Retained bill PDFs are served only by an authenticated, admin-only view at
 # ``BILL_PDF_URL_BASE/<entry_id>/<YYYY-MM-DD_form.pdf>``. The panel opens one
 # through a signed URL that stays valid for this long.
@@ -378,25 +374,52 @@ BILL_PDF_URL_BASE = f"/api/{DOMAIN}/bill_pdf"
 BILL_PDF_VIEW_SETUP_KEY = f"{DOMAIN}_bill_pdf_view_setup"
 BILL_PDF_SIGNED_URL_TTL = timedelta(seconds=60)
 
-# PDF-derived external statistic id suffixes (distinct from GraphQL billing series).
-STATISTIC_ID_SUFFIX_BILL_PDF_AMOUNT_DUE = "_bill_pdf_amount_due"
-STATISTIC_ID_SUFFIX_BILL_PDF_TOTAL_KWH = "_bill_pdf_total_kwh"
-STATISTIC_ID_SUFFIX_BILL_PDF_PAYMENT_RECEIVED = "_bill_pdf_payment_received"
-STATISTIC_ID_SUFFIX_BILL_PDF_BALANCE_FORWARD = "_bill_pdf_balance_forward"
-STATISTIC_ID_SUFFIX_BILL_PDF_PREVIOUS_AMOUNT_DUE = "_bill_pdf_previous_amount_due"
-STATISTIC_ID_SUFFIX_BILL_PDF_ENERGY_DELIVERY_CHARGES = "_bill_pdf_energy_delivery_charges"
-STATISTIC_ID_SUFFIX_BILL_PDF_BASIC_CHARGE = "_bill_pdf_basic_charge"
-STATISTIC_ID_SUFFIX_BILL_PDF_ENERGY_USE_CHARGE = "_bill_pdf_energy_use_charge"
-STATISTIC_ID_SUFFIX_BILL_PDF_TRANSMISSION_CHARGE = "_bill_pdf_transmission_charge"
-STATISTIC_ID_SUFFIX_BILL_PDF_DISTRIBUTION_CHARGE = "_bill_pdf_distribution_charge"
-STATISTIC_ID_SUFFIX_BILL_PDF_POWER_COST_ADJUSTMENT = "_bill_pdf_power_cost_adjustment"
-STATISTIC_ID_SUFFIX_BILL_PDF_REGULATORY_ADJUSTMENTS = "_bill_pdf_regulatory_adjustments"
-STATISTIC_ID_SUFFIX_BILL_PDF_STATE_PASS_THROUGHS = "_bill_pdf_state_pass_throughs"
-STATISTIC_ID_SUFFIX_BILL_PDF_PROGRAM_CHARGES = "_bill_pdf_program_charges"
-STATISTIC_ID_SUFFIX_BILL_PDF_GREEN_FUTURE_CHARGE = "_bill_pdf_green_future_charge"
-STATISTIC_ID_SUFFIX_BILL_PDF_TAXES_AND_INVESTMENTS = "_bill_pdf_taxes_and_investments"
-STATISTIC_ID_SUFFIX_BILL_PDF_LOCAL_TAX = "_bill_pdf_local_tax"
-STATISTIC_ID_SUFFIX_BILL_PDF_PUBLIC_PURPOSE_CHARGE = "_bill_pdf_public_purpose_charge"
+# Statistics and entities of the bill PDF parser that 0.13 removed (fork issue 51).
+# Still listed so the upgrade clean-up (``bill_pdf_cleanup.py``) and entry
+# removal can clear what an older version left behind.
+LEGACY_BILL_PDF_STATISTIC_SUFFIXES: tuple[str, ...] = (
+    "_bill_pdf_amount_due",
+    "_bill_pdf_total_kwh",
+    "_bill_pdf_payment_received",
+    "_bill_pdf_balance_forward",
+    "_bill_pdf_previous_amount_due",
+    "_bill_pdf_energy_delivery_charges",
+    "_bill_pdf_basic_charge",
+    "_bill_pdf_energy_use_charge",
+    "_bill_pdf_transmission_charge",
+    "_bill_pdf_distribution_charge",
+    "_bill_pdf_power_cost_adjustment",
+    "_bill_pdf_regulatory_adjustments",
+    "_bill_pdf_state_pass_throughs",
+    "_bill_pdf_program_charges",
+    "_bill_pdf_green_future_charge",
+    "_bill_pdf_taxes_and_investments",
+    "_bill_pdf_local_tax",
+    "_bill_pdf_public_purpose_charge",
+)
+LEGACY_BILL_PDF_LINE_ITEM_METRICS: tuple[str, ...] = (
+    "payment_received",
+    "balance_forward",
+    "previous_amount_due",
+    "energy_delivery_charges",
+    "basic_charge",
+    "energy_use_charge",
+    "transmission_charge",
+    "distribution_charge",
+    "power_cost_adjustment",
+    "regulatory_adjustments",
+    "state_pass_throughs",
+    "program_charges",
+    "green_future_charge",
+    "taxes_and_investments",
+    "local_tax",
+    "public_purpose_charge",
+)
+LEGACY_ENTITY_UNIQUE_BILL_PDF_PARSE_STATUS = "bill_pdf_parse_status"
+LEGACY_BILL_PDF_ENTITY_UNIQUE_SUFFIXES: tuple[str, ...] = (
+    LEGACY_ENTITY_UNIQUE_BILL_PDF_PARSE_STATUS,
+    *(f"bill_pdf_{metric}" for metric in LEGACY_BILL_PDF_LINE_ITEM_METRICS),
+)
 
 # All external statistic suffixes owned by one config entry (cleared on remove).
 ENTRY_STATISTIC_SUFFIXES: tuple[str, ...] = (
@@ -413,28 +436,7 @@ ENTRY_STATISTIC_SUFFIXES: tuple[str, ...] = (
     STATISTIC_ID_SUFFIX_BILL_AVG_TEMPERATURE,
     STATISTIC_ID_SUFFIX_YTD_PROGRAM_SAVINGS,
     STATISTIC_ID_SUFFIX_LAST_PAYMENT_AMOUNT,
-    STATISTIC_ID_SUFFIX_BILL_PDF_AMOUNT_DUE,
-    STATISTIC_ID_SUFFIX_BILL_PDF_TOTAL_KWH,
-    STATISTIC_ID_SUFFIX_BILL_PDF_PAYMENT_RECEIVED,
-    STATISTIC_ID_SUFFIX_BILL_PDF_BALANCE_FORWARD,
-    STATISTIC_ID_SUFFIX_BILL_PDF_PREVIOUS_AMOUNT_DUE,
-    STATISTIC_ID_SUFFIX_BILL_PDF_ENERGY_DELIVERY_CHARGES,
-    STATISTIC_ID_SUFFIX_BILL_PDF_BASIC_CHARGE,
-    STATISTIC_ID_SUFFIX_BILL_PDF_ENERGY_USE_CHARGE,
-    STATISTIC_ID_SUFFIX_BILL_PDF_TRANSMISSION_CHARGE,
-    STATISTIC_ID_SUFFIX_BILL_PDF_DISTRIBUTION_CHARGE,
-    STATISTIC_ID_SUFFIX_BILL_PDF_POWER_COST_ADJUSTMENT,
-    STATISTIC_ID_SUFFIX_BILL_PDF_REGULATORY_ADJUSTMENTS,
-    STATISTIC_ID_SUFFIX_BILL_PDF_STATE_PASS_THROUGHS,
-    STATISTIC_ID_SUFFIX_BILL_PDF_PROGRAM_CHARGES,
-    STATISTIC_ID_SUFFIX_BILL_PDF_GREEN_FUTURE_CHARGE,
-    STATISTIC_ID_SUFFIX_BILL_PDF_TAXES_AND_INVESTMENTS,
-    STATISTIC_ID_SUFFIX_BILL_PDF_LOCAL_TAX,
-    STATISTIC_ID_SUFFIX_BILL_PDF_PUBLIC_PURPOSE_CHARGE,
 )
-
-ENTITY_UNIQUE_BILL_PDF_PARSE_STATUS = "bill_pdf_parse_status"
-ENTITY_UNIQUE_BILL_PDF_PREFIX = "bill_pdf_"
 
 CONF_MANUAL_SYNC_ACTION = "manual_sync_action"
 MANUAL_SYNC_ACTION_REFRESH = "refresh"

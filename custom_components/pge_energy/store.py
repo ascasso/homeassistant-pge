@@ -164,10 +164,13 @@ class ImportStoreData:
     coarse_cost_dates: dict[str, str] = field(default_factory=dict)
     # One-time build of the two maps above from the stored rows.
     coarse_provenance_migration_done: bool = False
-    # Bill PDF index and phase summaries (binary retention independent of normalized data).
+    # Bill PDF index (bill identities, retained files, failed download attempts).
     bill_pdf_index: dict[str, BillPdfIndexEntry] = field(default_factory=dict)
     bill_pdf_last_success: str | None = None
     bill_pdf_last_error: str | None = None
+    # One-time removal of the bill PDF parser's 17 entities and 18 external
+    # statistics after 0.13 dropped the parser (fork issue 51).
+    bill_pdf_parse_cleanup_done: bool = False
     # Last-good portal Time of Day pricing snapshot (rates/savings). Additive:
     # keeps the offline rates card warm across reloads without a version bump.
     tod_snapshot: dict[str, Any] | None = None
@@ -244,6 +247,7 @@ class ImportStoreData:
             bill_pdf_index=_load_bill_pdf_index(data),
             bill_pdf_last_success=data.get("bill_pdf_last_success"),
             bill_pdf_last_error=data.get("bill_pdf_last_error"),
+            bill_pdf_parse_cleanup_done=bool(data.get("bill_pdf_parse_cleanup_done", False)),
             tod_snapshot=_load_tod_snapshot(data),
             net_metering_snapshot=_load_dict_snapshot(data, "net_metering_snapshot"),
             rate_compare_snapshot=_load_dict_snapshot(data, "rate_compare_snapshot"),

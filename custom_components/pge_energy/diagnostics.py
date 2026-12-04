@@ -121,7 +121,6 @@ async def async_get_config_entry_diagnostics(
             "indexed_bills": len(coordinator.import_store.bill_pdf_index),
             "last_success": coordinator.import_store.bill_pdf_last_success,
             "last_error": coordinator.import_store.bill_pdf_last_error,
-            "parse_status": (coordinator.bill_pdf_summary or {}).get("parse_status"),
         },
     }
 

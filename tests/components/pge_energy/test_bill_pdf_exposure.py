@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 from custom_components.pge_energy.bill_pdf import async_read_bill_pdf, async_write_bill_pdf
 from custom_components.pge_energy.bill_pdf_models import BillPdfForm
 from custom_components.pge_energy.bill_pdf_store import set_bill_pdf_file, upsert_bill_pdf_identity
-from custom_components.pge_energy.bill_pdf_sync import async_reparse_bill_pdfs
+from custom_components.pge_energy.bill_pdf_sync import build_bill_pdf_summary
 from custom_components.pge_energy.const import CONF_ACCOUNT_ID, CONF_ACCOUNT_KEY
 from custom_components.pge_energy.sensor import _bill_pdf_attrs
 from custom_components.pge_energy.store import ImportStoreData
@@ -72,14 +72,7 @@ async def test_published_bill_pdf_links_are_not_local_urls(tmp_path: Path):
     bill = upsert_bill_pdf_identity(coordinator.import_store, bill_date=BILL_DATE, encrypted_bill_id="enc-bill")
     set_bill_pdf_file(bill, record)
 
-    with (
-        patch(
-            "custom_components.pge_energy.bill_pdf_sync.parse_bill_pdf_bytes",
-            return_value=MagicMock(safe_to_publish=False),
-        ),
-        patch("custom_components.pge_energy.bill_pdf_sync.async_save_import_state", AsyncMock()),
-    ):
-        await async_reparse_bill_pdfs(hass, coordinator)
+    coordinator.bill_pdf_summary = build_bill_pdf_summary(coordinator.import_store, "detailed", entry_id=ENTRY_ID)
 
     expected = f"/api/pge_energy/bill_pdf/{ENTRY_ID}/{FILENAME}"
     summary_url = coordinator.bill_pdf_summary["url"]

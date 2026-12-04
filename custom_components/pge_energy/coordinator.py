@@ -15,6 +15,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .api import PGEApiClient
 from .api_host import resolver_from_client
 from .auth import PGEAuthManager
+from .bill_pdf_sync import bill_pdf_summary_at_load
 from .billing_models import (
     AccountSnapshot,
     BillingFreshness,
@@ -621,6 +622,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.net_metering_snapshot = NetMeteringSnapshot.from_dict(self._import_store.net_metering_snapshot)
         self.rate_compare_snapshot = RateCompareSnapshot.from_dict(self._import_store.rate_compare_snapshot)
         self._hydrate_sensor_snapshots_from_store()
+        # The panel's PDF button and the bill sensors' ``pdf_url`` read this;
+        # without it they stay empty until the first billing sync after a start.
+        self.bill_pdf_summary = bill_pdf_summary_at_load(self.entry, self._import_store)
         if self._import_store.sync_status:
             self._sync_progress = snapshot_from_store_fields(self._import_store)
         # Never restore a live-looking status with no task behind it. Resume re-enters

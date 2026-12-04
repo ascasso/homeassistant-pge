@@ -40,7 +40,12 @@ from typing import Any
 import pytest
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.auth.models import User
-from homeassistant.components.recorder.statistics import statistics_during_period
+from homeassistant.components.recorder.models.statistics import StatisticData, StatisticMetaData
+from homeassistant.components.recorder.statistics import (
+    StatisticMeanType,
+    async_add_external_statistics,
+    statistics_during_period,
+)
 from homeassistant.config_entries import (
     SIGNAL_CONFIG_ENTRY_CHANGED,
     SOURCE_USER,
@@ -114,9 +119,13 @@ SERVICES = (
     "clear_ptr_event",
     "acknowledge_ptr_event",
     "download_bill_pdf",
-    "reparse_bill_pdfs",
     "refresh_tariffs",
 )
+
+# Left by the bill PDF parser that 0.13 removed (fork issue 51). Seeded before
+# set-up, as an upgraded install has them; the upgrade clean-up removes both.
+LEGACY_PDF_UNIQUE_ID = f"{ACCOUNT_KEY}_bill_pdf_basic_charge"
+LEGACY_PDF_STATISTIC = f"{DOMAIN}:{ACCOUNT_KEY}_bill_pdf_amount_due"
 
 # ``tick=True``: the clock starts at NOW and runs at real speed. A fully frozen
 # clock also freezes the event loop (Home Assistant's loop reads the patched
@@ -222,6 +231,29 @@ async def _settle(
         await asyncio.sleep(0)
 
 
+async def _seed_legacy_bill_pdf_leftovers(hass: HomeAssistant) -> None:
+    """One parsed-bill sensor and one ``_bill_pdf_*`` statistic, as 0.12 left them."""
+    er.async_get(hass).async_get_or_create(
+        "sensor", DOMAIN, LEGACY_PDF_UNIQUE_ID, suggested_object_id="pge_0000000000_bill_pdf_basic_charge"
+    )
+    async_add_external_statistics(
+        hass,
+        StatisticMetaData(
+            has_mean=False,
+            mean_type=StatisticMeanType.NONE,
+            has_sum=True,
+            name="PGE 0000000000 bill PDF amount due",
+            source=DOMAIN,
+            statistic_id=LEGACY_PDF_STATISTIC,
+            unit_class=None,
+            unit_of_measurement="USD",
+        ),
+        [StatisticData(start=datetime(2026, 7, 13, 7, tzinfo=UTC), state=300.13, sum=300.13)],
+    )
+    await async_wait_recording_done(hass)
+    assert await _statistics(hass, LEGACY_PDF_STATISTIC)
+
+
 @pytest.fixture
 async def e2e(
     recorder_mock: Any,
@@ -245,6 +277,7 @@ async def e2e(
     # The frontend integration needs the hass_frontend package, which is not a
     # test requirement. Marking it loaded lets panel_custom register /pge.
     mock_component(hass, "frontend")
+    await _seed_legacy_bill_pdf_leftovers(hass)
 
     @callback
     def _short_history(change: ConfigEntryChange, entry: ConfigEntry) -> None:
@@ -577,6 +610,8 @@ async def test_services(e2e: EndToEnd, freezer: FrozenDateTimeFactory, caplog: p
     hass, backend, entry_id = e2e.hass, e2e.backend, e2e.entry.entry_id
     for service in SERVICES:
         assert hass.services.has_service(DOMAIN, service), service
+    # Nine; reparse_bill_pdfs went with the bill PDF parser (fork issue 51).
+    assert set(hass.services.async_services_for_domain(DOMAIN)) == set(SERVICES)
 
     # refresh: a user presses it a while after set-up, past the 60-second
     # reload breaker. PGE has meanwhile published a new Peak Time Rebate event.
@@ -641,15 +676,12 @@ async def test_services(e2e: EndToEnd, freezer: FrozenDateTimeFactory, caplog: p
     assert e2e.coordinator.import_store.ptr_scheduled_event is None
 
     # Bill PDFs are off by default. A known bill date is accepted and does
-    # nothing; an unknown one is refused; reparse has nothing retained.
+    # nothing; an unknown one is refused.
     assert "2026-07-13" in e2e.coordinator.import_store.bill_pdf_index
     await e2e.call("download_bill_pdf", {"entry_id": entry_id, "bill_date": "2026-07-13"})
     assert not [r for r in backend.requests if r.url.path == BILL_PDF_PATH]
     with pytest.raises(HomeAssistantError, match="Unknown bill date"):
         await e2e.call("download_bill_pdf", {"entry_id": entry_id, "bill_date": "2020-01-01"})
-    await e2e.call("reparse_bill_pdfs", {"entry_id": entry_id})
-    with pytest.raises(HomeAssistantError, match="bill_date_not_found_or_not_retained"):
-        await e2e.call("reparse_bill_pdfs", {"entry_id": entry_id, "bill_date": "2026-07-13"})
 
     # refresh_tariffs reads the public page-data; the rates match the bundled
     # catalog, so the check succeeds without adding a row.
@@ -676,6 +708,17 @@ async def test_services(e2e: EndToEnd, freezer: FrozenDateTimeFactory, caplog: p
     await async_wait_recording_done(hass)
 
 
+async def test_upgrade_removes_the_bill_pdf_parser_leftovers(e2e: EndToEnd) -> None:
+    """Fork issue 51: the parser's entities and statistics are gone after the first set-up."""
+    registry = er.async_get(e2e.hass)
+    assert registry.async_get_entity_id("sensor", DOMAIN, LEGACY_PDF_UNIQUE_ID) is None
+    assert await _statistics(e2e.hass, LEGACY_PDF_STATISTIC) == []
+    assert e2e.coordinator.import_store.bill_pdf_parse_cleanup_done is True
+    pge_unique_ids = [e.unique_id for e in registry.entities.values() if e.platform == DOMAIN]
+    assert pge_unique_ids, "the entry registered no entities"
+    assert not [uid for uid in pge_unique_ids if "bill_pdf" in uid]
+
+
 async def test_download_diagnostics(e2e: EndToEnd) -> None:
     """Download diagnostics on the real ``hass`` (fork issue 61 was hidden by a mock)."""
     result = await async_get_config_entry_diagnostics(e2e.hass, e2e.entry)
@@ -691,7 +734,14 @@ async def test_download_diagnostics(e2e: EndToEnd) -> None:
     assert data["lifetime_energy_kwh"] == pytest.approx(float(sum(k for _s, k in _expected_consumption_rows())))
     assert data["external_statistics"]["consumption"] == _external("consumption")
     assert data["entity_statistics"]["energy"] == e2e.entity_id("sensor", "energy")
-    assert data["bill_pdf"]["download_enabled"] is False
+    # Downloads are off; the bills of the billing history are still indexed.
+    # The parser's parse_status is gone (fork issue 51).
+    assert data["bill_pdf"] == {
+        "download_enabled": False,
+        "indexed_bills": 8,
+        "last_success": None,
+        "last_error": None,
+    }
 
     entry_data = result["config_entry_data"]
     for key in ("email", "password", "account_id"):

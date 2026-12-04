@@ -44,7 +44,6 @@ SERVICE_CALLS: dict[str, dict] = {
     "retry_failed_ranges": {"entry_id": UNKNOWN},
     "reset_import_checkpoint": {"entry_id": UNKNOWN},
     "download_bill_pdf": {"entry_id": UNKNOWN, "bill_date": "2026-07-13"},
-    "reparse_bill_pdfs": {"entry_id": UNKNOWN},
     "set_ptr_event": {
         "entry_id": UNKNOWN,
         "start_date": "2026-08-19T17:00:00-07:00",
@@ -158,6 +157,18 @@ async def test_admin_and_system_calls_are_accepted(
             raise
         except HomeAssistantError:
             pass  # the handler ran and reported the unknown entry
+
+
+async def test_registered_services_are_exactly_the_listed_ones(hass: HomeAssistant, services, tariff_service) -> None:
+    # Fork issue 51 removed reparse_bill_pdfs with the bill PDF parser.
+    assert set(hass.services.async_services_for_domain(DOMAIN)) == set(SERVICE_CALLS)
+    assert len(SERVICE_CALLS) == 9
+
+
+async def test_download_bill_pdf_no_longer_takes_a_form(hass: HomeAssistant, services) -> None:
+    # The field never did anything (the configured form is used); fork issue 51 removed it.
+    with pytest.raises(vol.Invalid):
+        await _call(hass, "download_bill_pdf", {"entry_id": UNKNOWN, "bill_date": "2026-07-13", "form": "detailed"})
 
 
 async def test_non_admin_call_changes_nothing(hass: HomeAssistant, hass_read_only_user, services) -> None:

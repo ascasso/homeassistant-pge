@@ -76,19 +76,6 @@ disable_error_code = [
 ]
 
 [[tool.mypy.overrides]]
-module = "custom_components.pge_energy.bill_pdf_statistics"
-disable_error_code = [
-  "arg-type",  # 1
-  "assignment",  # 1
-]
-
-[[tool.mypy.overrides]]
-module = "custom_components.pge_energy.bill_pdf_sync"
-disable_error_code = [
-  "no-untyped-def",  # 4
-]
-
-[[tool.mypy.overrides]]
 module = "custom_components.pge_energy.billing_models"
 disable_error_code = [
   "call-overload",  # 1
