@@ -11,12 +11,12 @@ Counts are per statistic id. A write is one row passed to
 (the entity mirror is gone, issue 35). A read is one row returned by
 ``statistics_during_period`` or ``get_last_statistics``.
 
-The ack retries are counted apart, in ``rewritten`` and ``retry_read``, because
-they depend on timing: the recorder's ``async_block_till_done`` returns at once
-when its queue is empty, also while the recorder thread is still running the
-import it just took off the queue, so the first verify can miss rows that land
-a moment later and the ack writes them again. ``written`` and ``read`` hold the
-rest and do not change from run to run. The split assumes one import at a time.
+The ack retries are counted apart, in ``rewritten`` and ``retry_read``. The ack
+waits for a marker queued behind the write, so its first verify sees the rows
+and a retry happens only when the recorder dropped a write; before fork issue
+106 the wait could return while the recorder thread was still running the
+import and the ack wrote rows again. ``written`` and ``read`` hold the rest and
+do not change from run to run. The split assumes one import at a time.
 """
 
 from __future__ import annotations

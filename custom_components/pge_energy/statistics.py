@@ -19,6 +19,7 @@ from homeassistant.components.recorder.statistics import (
     get_metadata,
     statistics_during_period,
 )
+from homeassistant.components.recorder.tasks import SynchronizeTask
 from homeassistant.const import UnitOfEnergy, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
@@ -728,15 +729,36 @@ async def _async_anchor_sum(
     return 0.0
 
 
-async def async_wait_recorder_queue(hass: HomeAssistant) -> None:
-    """Block until queued recorder tasks (including statistics imports) finish.
+# How long to wait for the recorder to reach a marker queued behind our writes.
+RECORDER_COMMIT_TIMEOUT = 60.0
+
+
+async def async_wait_recorder_queue(hass: HomeAssistant, *, timeout: float = RECORDER_COMMIT_TIMEOUT) -> bool:
+    """Wait until every recorder task queued so far, statistics imports included, has run and committed.
+
+    Queues a ``SynchronizeTask`` marker and awaits it. The recorder's own
+    ``async_block_till_done`` returns at once when its queue is empty, also
+    while its thread is still running the import it just took off the queue
+    (fork issue 106). The marker always queues, and the recorder runs tasks one
+    at a time in order, so it resolves only after that import has committed.
+
+    Returns False when the marker did not run within ``timeout`` (a stuck or
+    stopped recorder), so a caller holding ``import_lock`` cannot wait forever.
 
     Only wait on the recorder instance — never ``hass.async_block_till_done()``.
     That helper waits for every tracked HA task and deadlocks when a scheduled
     poll holds ``import_lock`` while a long-lived backfill task is also tracked
     and waiting on the same lock.
     """
-    await get_instance(hass).async_block_till_done()
+    future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    get_instance(hass).queue_task(SynchronizeTask(future))
+    try:
+        async with asyncio.timeout(timeout):
+            await future
+    except TimeoutError:
+        _LOGGER.warning("Recorder did not reach the queued statistics writes within %.0f s", timeout)
+        return False
+    return True
 
 
 async def async_verify_statistic_states(
@@ -841,18 +863,20 @@ async def async_ack_external_statistics(
     start: datetime,
     end: datetime,
 ) -> None:
-    """Wait for the recorder queue, verify states and sums, and re-issue the write on mismatch.
+    """Wait until the recorder has committed the write, verify states and sums, and re-issue it on mismatch.
 
     Re-reading alone cannot converge when ``import_statistics`` dropped the job
     (HA swallows SQLAlchemyError inside ``_update_statistics`` and still returns
     success). Each failed verify re-queues ``async_add_external_statistics``.
+    When the recorder did not reach the write in time, the write is still
+    queued, not dropped: the ack fails without queuing another copy.
     """
     if not expected_states:
         return
     expected_sums = {row["start"].astimezone(UTC): float(row["sum"]) for row in stats if row.get("sum") is not None}
     last_error: Exception | None = None
     for attempt in range(STATISTICS_ACK_WRITE_ATTEMPTS):
-        await async_wait_recorder_queue(hass)
+        committed = await async_wait_recorder_queue(hass)
         try:
             await async_verify_statistic_states(
                 hass,
@@ -865,9 +889,11 @@ async def async_ack_external_statistics(
             return
         except RuntimeError as exc:
             last_error = exc
+            if not committed:
+                last_error = RuntimeError(f"{exc}; the recorder did not reach the write in time")
+                break
             if attempt + 1 < STATISTICS_ACK_WRITE_ATTEMPTS:
                 async_add_external_statistics(hass, metadata, stats)
-                await asyncio.sleep(0.05)
     assert last_error is not None
     await _async_log_ack_failure_diagnostics(hass, statistic_id, expected_states, last_error)
     raise last_error

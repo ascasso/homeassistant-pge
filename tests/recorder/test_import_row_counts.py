@@ -12,6 +12,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from homeassistant.components.recorder import statistics as recorder_statistics
 from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.setup import async_setup_component
 
@@ -313,3 +314,57 @@ async def test_anchor_finds_a_monthly_total_before_a_long_gap(recorder_mock, has
     assert sums[1] == pytest.approx(602.0)
     assert sums[24] == pytest.approx(648.0)
     assert sums[-1] == pytest.approx(672.0)
+
+
+@pytest.mark.asyncio
+async def test_each_import_writes_every_row_once(recorder_mock, hass, recorder_rows: RecorderRowCounter):
+    """The ack's first verify sees the rows the import just queued, so nothing is written twice (fork issue 106).
+
+    The recorder's own ``async_block_till_done`` returned while its thread was
+    still running the import it had taken off the queue; the first verify then
+    missed rows and the ack wrote them again.
+    """
+    assert await async_setup_component(hass, "homeassistant", {})
+    await hass.async_block_till_done()
+
+    key = "recorderrows106once"
+    days = [date(2025, 7, 1) + timedelta(days=offset) for offset in range(6)]
+    recorder_rows.reset()
+    for day in days:
+        await async_import_with_baseline(hass, key, _hourly_day(key, day, 1.0, 0.25, 60.0))
+
+    assert recorder_rows.rewritten == {}
+    assert recorder_rows.retry_read == {}
+    for suffix in (STATISTIC_ID_SUFFIX_CONSUMPTION, STATISTIC_ID_SUFFIX_COST, STATISTIC_ID_SUFFIX_TEMPERATURE):
+        assert recorder_rows.written[_get_statistic_id(key, suffix)] == len(days) * 24, suffix
+
+
+@pytest.mark.asyncio
+async def test_ack_rewrites_a_write_the_recorder_dropped(
+    recorder_mock, hass, recorder_rows: RecorderRowCounter, monkeypatch: pytest.MonkeyPatch
+):
+    """Home Assistant can swallow a failed import job; the ack writes those rows again, once."""
+    assert await async_setup_component(hass, "homeassistant", {})
+    await hass.async_block_till_done()
+
+    key = "recorderrows106drop"
+    cost_sid = _get_statistic_id(key, STATISTIC_ID_SUFFIX_COST)
+    real_import = recorder_statistics.import_statistics
+    dropped: list[str] = []
+
+    def drop_first_cost_job(instance, metadata, statistics, table):
+        # The recorder thread runs this; report success without writing, as a swallowed error does.
+        if metadata["statistic_id"] == cost_sid and not dropped:
+            dropped.append(cost_sid)
+            return True
+        return real_import(instance, metadata, statistics, table)
+
+    monkeypatch.setattr(recorder_statistics, "import_statistics", drop_first_cost_job)
+    recorder_rows.reset()
+    await async_import_with_baseline(hass, key, _hourly_day(key, date(2025, 7, 1), 1.0, 0.25))
+
+    assert dropped == [cost_sid]
+    assert recorder_rows.rewritten == {cost_sid: 24}
+    rows = await _stored(hass, cost_sid)
+    assert [float(row["state"]) for row in rows] == pytest.approx([0.25] * 24)
+    assert float(rows[-1]["sum"]) == pytest.approx(6.0)

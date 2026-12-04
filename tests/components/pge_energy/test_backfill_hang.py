@@ -71,13 +71,14 @@ async def test_async_wait_recorder_queue_skips_hass_block_till_done():
     hass = MagicMock()
     hass.async_block_till_done = AsyncMock()
     recorder = MagicMock()
-    recorder.async_block_till_done = AsyncMock()
+    # The recorder thread runs the queued marker: resolve its future.
+    recorder.queue_task.side_effect = lambda task: task.future.set_result(None)
     with patch(
         "custom_components.pge_energy.statistics.get_instance",
         return_value=recorder,
     ):
-        await async_wait_recorder_queue(hass)
-    recorder.async_block_till_done.assert_awaited_once()
+        assert await async_wait_recorder_queue(hass) is True
+    recorder.queue_task.assert_called_once()
     hass.async_block_till_done.assert_not_called()
 
 
