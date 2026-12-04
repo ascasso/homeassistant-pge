@@ -33,6 +33,7 @@ from custom_components.pge_energy.statistics import (
 from custom_components.pge_energy.store import ImportStoreData
 from custom_components.pge_energy.time_util import local_day_bounds, today_local
 from tests.loaded_entries import add_loaded_entry
+from tests.save_store import bind_save
 
 ACCOUNT_KEY = "keykeykeykeykeyk"
 TODAY = date(2026, 12, 3)
@@ -185,7 +186,7 @@ async def test_batch_record_lands_in_the_durable_pre_import_save(monkeypatch):
         assert coarse_record is store
         return ImportBaselineResult(1)
 
-    monkeypatch.setattr(backfill, "async_save_import_state", _record_save)
+    bind_save(coord, _record_save)
     monkeypatch.setattr(backfill, "async_import_with_baseline", _record_import)
 
     result = await backfill._async_import_batch(
@@ -223,7 +224,7 @@ async def test_batch_puts_back_the_record_of_a_kept_day_before_the_post_import_s
         assert coarse_record.coarse_kwh_dates == {first: COARSE_TIER_MONTHLY}
         return ImportBaselineResult(1, coarse_kwh=outcome, coarse_cost=outcome)
 
-    monkeypatch.setattr(backfill, "async_save_import_state", _record_save)
+    bind_save(coord, _record_save)
     monkeypatch.setattr(backfill, "async_import_with_baseline", _record_import)
 
     result = await backfill._async_import_batch(
@@ -256,7 +257,7 @@ async def test_deferred_batch_takes_back_its_staged_record(monkeypatch):
         raise TimeoutError
 
     record_import = AsyncMock()
-    monkeypatch.setattr(backfill, "async_save_import_state", _timeout_save)
+    bind_save(coord, _timeout_save)
     monkeypatch.setattr(backfill, "async_import_with_baseline", record_import)
 
     result = await backfill._async_import_batch(
@@ -288,7 +289,7 @@ def migration_env(monkeypatch):
         reads.append(statistic_id)
         return maps.get(statistic_id, {})
 
-    async def _save(hass, entry_id, data, *, critical=True):  # noqa: ARG001
+    async def _save(*, critical=True):
         saves.append(critical)
 
     def _no_write(*args, **kwargs):  # noqa: ARG001
@@ -296,12 +297,12 @@ def migration_env(monkeypatch):
 
     monkeypatch.setattr(stats_mod, "_async_get_stats_map", _get_map)
     monkeypatch.setattr(stats_mod, "today_local", lambda: TODAY)
-    monkeypatch.setattr(stats_mod, "async_save_import_state", _save)
     monkeypatch.setattr(stats_mod, "async_add_external_statistics", _no_write)
     return SimpleNamespace(
         maps=maps,
         reads=reads,
         saves=saves,
+        save=_save,
         kwh_id=f"{DOMAIN}:{ACCOUNT_KEY}{STATISTIC_ID_SUFFIX_CONSUMPTION}",
         cost_id=f"{DOMAIN}:{ACCOUNT_KEY}{STATISTIC_ID_SUFFIX_COST}",
     )
@@ -336,7 +337,7 @@ async def test_migration_builds_the_record_and_reopens_damaged_days(migration_en
     ]
     store = ImportStoreData(account_key=ACCOUNT_KEY, completed_local_dates=list(completed))
 
-    assert await async_migrate_coarse_provenance(MagicMock(), ACCOUNT_KEY, store, entry_id="entry1") is True
+    assert await async_migrate_coarse_provenance(MagicMock(), ACCOUNT_KEY, store, save_store=migration_env.save) is True
 
     assert store.coarse_kwh_dates == {
         damaged.isoformat(): COARSE_TIER_DAILY,
@@ -359,7 +360,7 @@ async def test_migration_builds_the_record_and_reopens_damaged_days(migration_en
 
     # Runs once: a second start reads nothing.
     migration_env.reads.clear()
-    assert await async_migrate_coarse_provenance(MagicMock(), ACCOUNT_KEY, store, entry_id="entry1") is True
+    assert await async_migrate_coarse_provenance(MagicMock(), ACCOUNT_KEY, store, save_store=migration_env.save) is True
     assert migration_env.reads == []
 
 
@@ -418,7 +419,9 @@ async def test_migration_read_failure_retries_at_the_next_start(migration_env, m
     monkeypatch.setattr(stats_mod, "_async_get_stats_map", _fail)
     store = ImportStoreData(account_key=ACCOUNT_KEY, completed_local_dates=["2026-11-10"])
 
-    assert await async_migrate_coarse_provenance(MagicMock(), ACCOUNT_KEY, store, entry_id="entry1") is False
+    assert (
+        await async_migrate_coarse_provenance(MagicMock(), ACCOUNT_KEY, store, save_store=migration_env.save) is False
+    )
     assert store.coarse_provenance_migration_done is False
     assert store.completed_local_dates == ["2026-11-10"]
     assert migration_env.saves == []
@@ -445,7 +448,7 @@ async def test_coordinator_runs_the_migration_on_its_live_store_under_the_import
     coord = _make_coordinator()
     seen: list[tuple[bool, ImportStoreData]] = []
 
-    async def _migrate(hass, account_key, store, *, include_cost, entry_id):  # noqa: ARG001
+    async def _migrate(hass, account_key, store, *, include_cost, save_store):  # noqa: ARG001
         seen.append((coord.import_lock.locked(), store))
         store.coarse_provenance_migration_done = True
         return True
@@ -533,7 +536,7 @@ def flaky_recorder_read(monkeypatch):
         return {}
 
     monkeypatch.setattr(stats_mod, "_async_get_stats_map", _get_map)
-    monkeypatch.setattr(stats_mod, "async_save_import_state", AsyncMock())
+    monkeypatch.setattr("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock())
     return state
 
 
@@ -617,7 +620,7 @@ async def test_backfill_batch_defers_until_the_record_is_built(flaky_recorder_re
         saves.append(data.to_dict())
 
     record_import = AsyncMock(return_value=ImportBaselineResult(1))
-    monkeypatch.setattr(backfill, "async_save_import_state", _record_save)
+    monkeypatch.setattr("custom_components.pge_energy.coordinator.async_save_import_state", _record_save)
     monkeypatch.setattr(backfill, "async_import_with_baseline", record_import)
     batch = [_interval(_midnight(day), UsageResolution.DAILY, "30.0", "4.10")]
 
@@ -657,7 +660,7 @@ async def test_failed_day_retry_defers_until_the_record_is_built(flaky_recorder_
     monkeypatch.setattr(pge_root, "async_fetch_hourly_day", _fetch)
     monkeypatch.setattr(pge_root, "validate_hourly_day", lambda *a, **k: (True, ""))  # noqa: ARG005
     monkeypatch.setattr(pge_root, "async_import_with_baseline", record_import)
-    monkeypatch.setattr(pge_root, "async_save_import_state", AsyncMock())
+    monkeypatch.setattr("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock())
 
     await pge_root._async_retry_failed_ranges(MagicMock(), coord)
 

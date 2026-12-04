@@ -28,7 +28,7 @@ from homeassistant.exceptions import HomeAssistantError, Unauthorized
 import custom_components.pge_energy as pge
 from custom_components.pge_energy.const import DOMAIN
 from custom_components.pge_energy.coordinator import PGECoordinator, loaded_coordinators
-from custom_components.pge_energy.store import ImportStoreData, clear_retired_import_object
+from custom_components.pge_energy.store import ImportStoreData
 from custom_components.pge_energy.time_util import PGE_TZ, iter_local_days, parse_pacific_bound
 from tests.loaded_entries import add_config_entry
 
@@ -281,7 +281,6 @@ async def test_service_call_during_unload_does_not_reach_the_retired_coordinator
     assert not coordinator._backfill_reserved
     coordinator.async_reset_checkpoint.assert_not_awaited()
     assert pge._coordinator_for_entry(hass, ENTRY_A) is None
-    clear_retired_import_object(ENTRY_A)
 
 
 async def test_unload_keeps_services_while_another_entry_is_loaded(hass: HomeAssistant, two_accounts) -> None:
@@ -301,7 +300,6 @@ async def test_unload_keeps_services_while_another_entry_is_loaded(hass: HomeAss
     assert hass.services.has_service(DOMAIN, "refresh")
     await _call(hass, "refresh", {})
     assert (a.refresh_jobs, b.refresh_jobs) == (0, 1)
-    clear_retired_import_object(ENTRY_A)
 
 
 # --- fork issue 15: backfill input and the reservation -----------------------

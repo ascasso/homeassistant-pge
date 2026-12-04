@@ -80,9 +80,7 @@ from .store import (
     async_load_import_state,
     async_save_import_state,
     import_state_backoff_remaining,
-    invalidate_import_state_object,
     reset_import_progress,
-    restore_import_state_object,
 )
 from .sync_progress import (
     apply_progress_math,
@@ -404,12 +402,12 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         still between cancellation points cannot update the live entry.
         """
         self._retired = True
-        invalidate_import_state_object(self.entry.entry_id, self._import_store)
+        self._import_store.retired = True
 
     def unretire(self) -> None:
         """Platform unload failed; this coordinator is still the live one."""
         self._retired = False
-        restore_import_state_object(self.entry.entry_id, self._import_store)
+        self._import_store.retired = False
 
     def network_refresh_delay(self) -> tuple[float, bool]:
         """Seconds to wait, and whether the reload breaker is one of the reasons."""
@@ -712,7 +710,20 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._retired:
             return
         self._apply_sensor_snapshots_to_store()
-        await async_save_import_state(self.hass, self.entry.entry_id, self._import_store, critical=critical)
+        await self.async_save_store(critical=critical)
+
+    async def async_save_store(self, *, critical: bool = True) -> bool | None:
+        """Save this coordinator's import Store; the only way production code saves it.
+
+        Refused (False) once unload has retired this coordinator, so a service
+        call or task that still holds it cannot overwrite the live entry's
+        Store. Otherwise the contract of ``async_save_import_state``: a critical
+        save may raise ``TimeoutError``, and False means the save was discarded.
+        """
+        if self._retired:
+            _LOGGER.debug("Import state save refused: coordinator for %s is unloaded", self.entry.entry_id[:8])
+            return False
+        return await async_save_import_state(self.hass, self.entry.entry_id, self._import_store, critical=critical)
 
     async def async_start_tod(self) -> None:
         """Start the TOD transition coordinator (period/rate recompute + wake-up)."""
@@ -775,14 +786,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Terminal states are fail-closed: a suppressed timeout here would
             # leave the previous in-progress status on disk while the job
             # reports done — the next boot could misreport the outcome.
-            await async_save_import_state(self.hass, self.entry.entry_id, self._import_store)
+            await self.async_save_store()
             return
-        await async_save_import_state(
-            self.hass,
-            self.entry.entry_id,
-            self._import_store,
-            critical=False,
-        )
+        await self.async_save_store(critical=False)
 
     def begin_sync_job(
         self,
@@ -911,7 +917,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # importer behind the full repair → clear → persist sequence.
                 self._import_store.dirty_from = None
                 try:
-                    saved = await async_save_import_state(self.hass, self.entry.entry_id, self._import_store)
+                    saved = await self.async_save_store()
                 except TimeoutError:
                     # Best-effort containment: slow storage must not turn a
                     # successful repair into a coordinator update failure.
@@ -959,7 +965,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.account_key,
                 self._import_store,
                 include_cost=self.include_cost,
-                entry_id=self.entry.entry_id,
+                save_store=self.async_save_store,
             )
         except Exception as exc:
             _LOGGER.error("Coarse-total record migration failed: %s", exc)
@@ -995,7 +1001,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if not self._refresh_job_active:
                         self._sync_progress = idle_snapshot()
                     self.async_update_listeners()
-                    await async_save_import_state(self.hass, self.entry.entry_id, self._import_store)
+                    await self.async_save_store()
             finally:
                 self.release_backfill_reservation()
 
@@ -1034,7 +1040,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._retired:
             return
         try:
-            await async_save_import_state(self.hass, self.entry.entry_id, self._import_store, critical=False)
+            await self.async_save_store(critical=False)
         except Exception as exc:  # noqa: BLE001 - losing it costs at most one login after a restart
             _LOGGER.debug("PGE Cognito cooldown save failed: %s", exc)
 
@@ -1449,12 +1455,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 failed_days.append(iso)
                 if iso not in self._import_store.failed_local_dates:
                     self._import_store.failed_local_dates.append(iso)
-                await async_save_import_state(
-                    self.hass,
-                    self.entry.entry_id,
-                    self._import_store,
-                    critical=False,
-                )
+                await self.async_save_store(critical=False)
                 days_finished += 1
                 if tracking:
                     self.update_sync_progress(
@@ -1479,12 +1480,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._import_store.completed_local_dates.remove(iso)
                 if clipped:
                     all_intervals.extend(clipped)
-                await async_save_import_state(
-                    self.hass,
-                    self.entry.entry_id,
-                    self._import_store,
-                    critical=False,
-                )
+                await self.async_save_store(critical=False)
                 days_finished += 1
                 if tracking:
                     self.update_sync_progress(
@@ -1535,7 +1531,6 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self,
                 all_intervals,
                 include_cost=self.include_cost,
-                save_state=async_save_import_state,
                 import_statistics=async_import_with_baseline,
                 complete_days=verified_days,
             )

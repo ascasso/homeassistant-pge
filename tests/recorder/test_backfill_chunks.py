@@ -101,7 +101,7 @@ async def _run_backfill(
 
     monkeypatch.setattr(backfill, "async_fetch_hourly_day", fetch)
     monkeypatch.setattr(backfill, "async_import_with_baseline", counting_import)
-    monkeypatch.setattr(backfill, "async_save_import_state", AsyncMock())
+    monkeypatch.setattr("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock())
     monkeypatch.setattr(backfill, "BACKFILL_DELAY_BETWEEN_CHUNKS", 0)
 
     last = FIRST + timedelta(days=days - 1)

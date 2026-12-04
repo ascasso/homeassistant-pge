@@ -587,8 +587,7 @@ async def test_partial_hours_wait_for_the_record_when_its_first_read_fails(recor
             monkeypatch.setattr(stats_mod, "_async_get_stats_map", real_read)
 
     monkeypatch.setattr(coordinator_mod, "async_migrate_coarse_provenance", _migrate)
-    monkeypatch.setattr(stats_mod, "async_save_import_state", AsyncMock())
-    monkeypatch.setattr(backfill, "async_save_import_state", AsyncMock())
+    monkeypatch.setattr(coordinator_mod, "async_save_import_state", AsyncMock())
 
     partial = [_row(account_key, day_start + timedelta(hours=5), 2.0)]
 

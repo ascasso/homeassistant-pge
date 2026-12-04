@@ -212,6 +212,7 @@ async def test_billing_mirror_cleanup_runs_once():
     instance = MagicMock()
     instance.async_clear_statistics = clear
 
+    save = AsyncMock()
     with (
         patch(
             "custom_components.pge_energy.billing_statistics.async_resolve_sensor_entity_id",
@@ -221,14 +222,8 @@ async def test_billing_mirror_cleanup_runs_once():
             "custom_components.pge_energy.billing_statistics.get_instance",
             return_value=instance,
         ),
-        patch(
-            "custom_components.pge_energy.billing_statistics.async_save_import_state",
-            new=AsyncMock(),
-        ) as save,
     ):
-        ok = await async_cleanup_orphaned_billing_entity_mirrors(
-            hass, entry_id="entry1", account_key="key", store=store
-        )
+        ok = await async_cleanup_orphaned_billing_entity_mirrors(hass, save_store=save, account_key="key", store=store)
         assert ok is True
         assert store.billing_mirror_cleanup_done is True
         clear.assert_called_once()
@@ -236,9 +231,7 @@ async def test_billing_mirror_cleanup_runs_once():
         save.assert_awaited_once()
 
         # Second call is a no-op once the flag is set.
-        ok2 = await async_cleanup_orphaned_billing_entity_mirrors(
-            hass, entry_id="entry1", account_key="key", store=store
-        )
+        ok2 = await async_cleanup_orphaned_billing_entity_mirrors(hass, save_store=save, account_key="key", store=store)
         assert ok2 is True
         assert clear.call_count == 1
         assert save.await_count == 1
@@ -253,6 +246,7 @@ async def test_bill_avg_temp_mirror_cleanup_runs_once():
     instance = MagicMock()
     instance.async_clear_statistics = clear
 
+    save = AsyncMock()
     with (
         patch(
             "custom_components.pge_energy.billing_statistics.async_resolve_sensor_entity_id",
@@ -262,12 +256,8 @@ async def test_bill_avg_temp_mirror_cleanup_runs_once():
             "custom_components.pge_energy.billing_statistics.get_instance",
             return_value=instance,
         ),
-        patch(
-            "custom_components.pge_energy.billing_statistics.async_save_import_state",
-            new=AsyncMock(),
-        ) as save,
     ):
-        ok = await async_clear_bill_avg_temp_entity_statistics(hass, entry_id="entry1", account_key="key", store=store)
+        ok = await async_clear_bill_avg_temp_entity_statistics(hass, save_store=save, account_key="key", store=store)
         assert ok is True
         assert store.bill_avg_temp_mirror_cleanup_done is True
         clear.assert_called_once()
@@ -275,7 +265,7 @@ async def test_bill_avg_temp_mirror_cleanup_runs_once():
         save.assert_awaited_once()
 
         # Second call is a no-op once the flag is set.
-        ok2 = await async_clear_bill_avg_temp_entity_statistics(hass, entry_id="entry1", account_key="key", store=store)
+        ok2 = await async_clear_bill_avg_temp_entity_statistics(hass, save_store=save, account_key="key", store=store)
         assert ok2 is True
         assert clear.call_count == 1
         assert save.await_count == 1
@@ -286,17 +276,14 @@ async def test_bill_avg_temp_mirror_cleanup_marks_done_when_entity_missing():
     hass = MagicMock()
     store = ImportStoreData(account_key="key", bill_avg_temp_mirror_cleanup_done=False)
 
+    save = AsyncMock()
     with (
         patch(
             "custom_components.pge_energy.billing_statistics.async_resolve_sensor_entity_id",
             return_value=None,
         ),
-        patch(
-            "custom_components.pge_energy.billing_statistics.async_save_import_state",
-            new=AsyncMock(),
-        ) as save,
     ):
-        ok = await async_clear_bill_avg_temp_entity_statistics(hass, entry_id="entry1", account_key="key", store=store)
+        ok = await async_clear_bill_avg_temp_entity_statistics(hass, save_store=save, account_key="key", store=store)
         assert ok is True
         assert store.bill_avg_temp_mirror_cleanup_done is True
         save.assert_awaited_once()
@@ -312,6 +299,7 @@ async def test_bill_avg_temp_mirror_cleanup_timeout_does_not_log_cleared(caplog)
     instance = MagicMock()
     instance.async_clear_statistics = clear
 
+    save = AsyncMock()
     with (
         patch(
             "custom_components.pge_energy.billing_statistics.async_resolve_sensor_entity_id",
@@ -322,16 +310,12 @@ async def test_bill_avg_temp_mirror_cleanup_timeout_does_not_log_cleared(caplog)
             return_value=instance,
         ),
         patch(
-            "custom_components.pge_energy.billing_statistics.async_save_import_state",
-            new=AsyncMock(),
-        ) as save,
-        patch(
             "custom_components.pge_energy.billing_statistics.asyncio.wait_for",
             side_effect=TimeoutError,
         ),
         caplog.at_level(logging.INFO),
     ):
-        ok = await async_clear_bill_avg_temp_entity_statistics(hass, entry_id="entry1", account_key="key", store=store)
+        ok = await async_clear_bill_avg_temp_entity_statistics(hass, save_store=save, account_key="key", store=store)
 
     assert ok is True
     assert store.bill_avg_temp_mirror_cleanup_done is True

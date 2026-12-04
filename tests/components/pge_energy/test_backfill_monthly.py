@@ -38,6 +38,7 @@ def _coordinator(store: ImportStoreData) -> MagicMock:
     coord.auth_manager.auth_mode = "credential"
     coord.auth_manager.ensure_valid_token = AsyncMock()
     coord.persist_auth_to_entry = MagicMock()
+    coord.async_save_store = AsyncMock(return_value=True)
     coord.sync_progress.done = 0
     coord.sync_progress.total = 100
     coord.update_sync_progress = MagicMock()
@@ -92,10 +93,6 @@ async def test_monthly_fetches_through_yesterday_not_last_incomplete():
             "custom_components.pge_energy.backfill._async_import_batch",
             new=AsyncMock(return_value=True),
         ),
-        patch(
-            "custom_components.pge_energy.backfill.async_save_import_state",
-            new=AsyncMock(),
-        ),
     ):
         await _async_backfill_monthly(MagicMock(), "entry1", coord, incomplete_start, incomplete_end)
 
@@ -139,10 +136,6 @@ async def test_monthly_marks_days_before_oldest_period_complete():
             "custom_components.pge_energy.backfill._async_import_batch",
             new=AsyncMock(return_value=True),
         ),
-        patch(
-            "custom_components.pge_energy.backfill.async_save_import_state",
-            new=AsyncMock(),
-        ),
     ):
         await _async_backfill_monthly(MagicMock(), "entry1", coord, date(2019, 1, 1), date(2019, 11, 5))
 
@@ -181,10 +174,6 @@ async def test_monthly_completes_covered_days_even_when_stats_import_conflicts()
         patch(
             "custom_components.pge_energy.backfill._async_import_batch",
             new=AsyncMock(return_value=False),
-        ),
-        patch(
-            "custom_components.pge_energy.backfill.async_save_import_state",
-            new=AsyncMock(),
         ),
     ):
         await _async_backfill_monthly(MagicMock(), "entry1", coord, date(2021, 7, 8), date(2021, 7, 20))
@@ -252,10 +241,6 @@ async def test_monthly_skips_stats_when_calendar_month_has_finer_data():
             "custom_components.pge_energy.backfill._async_import_batch",
             new=import_batch,
         ),
-        patch(
-            "custom_components.pge_energy.backfill.async_save_import_state",
-            new=AsyncMock(),
-        ),
     ):
         await _async_backfill_monthly(MagicMock(), "entry1", coord, date(2025, 10, 1), date(2025, 10, 5))
 
@@ -281,10 +266,6 @@ async def test_backfill_range_keeps_failures_outside_job_range():
         patch(
             "custom_components.pge_energy.backfill.today_local",
             return_value=date(2026, 7, 24),
-        ),
-        patch(
-            "custom_components.pge_energy.backfill.async_save_import_state",
-            new=AsyncMock(),
         ),
         patch(
             "custom_components.pge_energy.backfill._async_backfill_hourly",
