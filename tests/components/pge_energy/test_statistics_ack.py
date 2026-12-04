@@ -70,6 +70,29 @@ async def test_verify_distinguishes_absent_from_stale():
 
 
 @pytest.mark.asyncio
+async def test_verify_catches_a_stale_sum_under_a_right_state():
+    hass = MagicMock()
+    start = datetime(2025, 7, 1, 8, tzinfo=UTC)
+    with patch(
+        "custom_components.pge_energy.statistics._async_get_stats_map",
+        new=AsyncMock(return_value={start: {"state": 0.04, "sum": 1.0}}),
+    ):
+        # Without expected sums only the state is compared.
+        await async_verify_statistic_states(
+            hass, "pge_energy:key_cost", {start: 0.04}, start=start, end=start + timedelta(hours=1)
+        )
+        with pytest.raises(RuntimeError, match="sum stale"):
+            await async_verify_statistic_states(
+                hass,
+                "pge_energy:key_cost",
+                {start: 0.04},
+                start=start,
+                end=start + timedelta(hours=1),
+                expected_sums={start: 5.04},
+            )
+
+
+@pytest.mark.asyncio
 async def test_dropped_write_is_still_caught():
     """Ack must fail when writes are no-ops — do not weaken verify for overwrites."""
     hass = MagicMock()
