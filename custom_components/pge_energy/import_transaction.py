@@ -1,0 +1,206 @@
+"""The crash-recovery transaction shared by every statistics import (fork issue 52).
+
+The correction poll, a backfill batch and a failed-day retry each write
+recorder statistics through ``async_import_locked``. Under ``import_lock`` it
+sets the ``dirty_from`` recovery marker, saves it durably, imports, then clears
+the marker and settles the days in one post-import save. An import that raises
+keeps the marker on disk and is repaired after the lock is released (the repair
+takes the lock itself). Callers keep only their own reporting.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import TYPE_CHECKING
+
+from homeassistant.core import HomeAssistant
+
+from .models import UsageInterval, UsageResolution
+from .statistics import CoarseRecordStage, ImportBaselineResult, stage_coarse_totals
+from .store import ImportStoreData, import_state_backoff_remaining
+
+if TYPE_CHECKING:
+    from .coordinator import PGECoordinator
+
+_LOGGER = logging.getLogger(__name__)
+
+PRE_IMPORT_SAVE_ATTEMPTS = 2
+
+# The callers pass their module's ``async_save_import_state`` and
+# ``async_import_with_baseline``, so each module's tests patch their own names.
+SaveState = Callable[..., Awaitable[bool | None]]
+ImportStatistics = Callable[..., Awaitable[ImportBaselineResult]]
+
+
+class ImportOutcome(StrEnum):
+    """How one transaction ended. Only ``OK`` and ``FATAL`` touched the recorder."""
+
+    OK = "ok"
+    # Stale backfill run, retired coordinator, or the marker did not reach disk.
+    DEFERRED = "deferred"
+    # Another importer's marker is still on disk, awaiting repair.
+    RECOVERY_PENDING = "recovery_pending"
+    # The record of parked DAILY/MONTHLY totals is not built yet.
+    RECORD_PENDING = "record_pending"
+    # The import raised: the marker stays and the repair has been attempted.
+    FATAL = "fatal"
+
+
+@dataclass(frozen=True, slots=True)
+class ImportAttempt:
+    outcome: ImportOutcome
+    result: ImportBaselineResult | None = None
+    error: Exception | None = None
+
+
+async def async_import_locked(
+    hass: HomeAssistant,
+    entry_id: str,
+    coordinator: PGECoordinator,
+    intervals: list[UsageInterval],
+    *,
+    include_cost: bool,
+    save_state: SaveState,
+    import_statistics: ImportStatistics,
+    complete_days: Iterable[str] = (),
+) -> ImportAttempt:
+    """Import ``intervals`` inside the crash-recovery transaction.
+
+    ``complete_days`` are marked complete after a successful import unless the
+    import lists them in ``cost_failed_days``; those are marked failed.
+    """
+    attempt = await _async_transaction(
+        hass,
+        entry_id,
+        coordinator,
+        intervals,
+        include_cost=include_cost,
+        save_state=save_state,
+        import_statistics=import_statistics,
+        complete_days=complete_days,
+    )
+    if attempt.outcome is ImportOutcome.FATAL:
+        # Outside the lock: the repair takes import_lock itself, and any
+        # importer that got the lock first hit the retained-marker gate.
+        await coordinator.async_repair_dirty_if_needed()
+    return attempt
+
+
+async def _async_transaction(
+    hass: HomeAssistant,
+    entry_id: str,
+    coordinator: PGECoordinator,
+    intervals: list[UsageInterval],
+    *,
+    include_cost: bool,
+    save_state: SaveState,
+    import_statistics: ImportStatistics,
+    complete_days: Iterable[str],
+) -> ImportAttempt:
+    async with coordinator.import_lock:
+        # A hard-released orphaned backfill carries a revoked generation;
+        # a retired coordinator belongs to an unloaded entry.
+        if coordinator.retired or coordinator._is_stale_backfill_generation():
+            _LOGGER.warning("Statistics import deferred: stale backfill run or unloaded entry")
+            return ImportAttempt(ImportOutcome.DEFERRED)
+        # The live store: a checkpoint reset or reload may have replaced it
+        # while the caller fetched or waited for the lock.
+        store = coordinator.import_store
+        # Replacing a retained marker would lose the earliest repair boundary.
+        if store.dirty_from is not None:
+            return ImportAttempt(ImportOutcome.RECOVERY_PENDING)
+        # Without the record, partial hours would land on top of a stored total.
+        if not store.coarse_provenance_migration_done and not await coordinator.async_coarse_record_ready_locked():
+            return ImportAttempt(ImportOutcome.RECORD_PENDING)
+        # Write-ahead: days that get a DAILY/MONTHLY total go into the Store
+        # record in the same durable save as the marker.
+        staged: CoarseRecordStage | None = None
+        if any(iv.resolution is not UsageResolution.HOURLY for iv in intervals):
+            staged = stage_coarse_totals(store, intervals, include_cost=include_cost)
+        store.dirty_from = min(iv.start for iv in intervals).isoformat()
+        if not await _async_save_marker(hass, entry_id, store, save_state):
+            # Not on disk: drop it from memory too, so a later save cannot
+            # write a marker no import stands behind.
+            store.dirty_from = None
+            if staged is not None:
+                staged.undo(store)
+            _LOGGER.warning(
+                "Pre-import checkpoint not saved after %s attempt(s); deferring %s interval(s)",
+                PRE_IMPORT_SAVE_ATTEMPTS,
+                len(intervals),
+            )
+            return ImportAttempt(ImportOutcome.DEFERRED)
+        try:
+            result = await import_statistics(
+                hass,
+                coordinator.account_key,
+                intervals,
+                include_cost=include_cost,
+                account_id=coordinator.account_id,
+                coarse_record=store,
+            )
+        except Exception as exc:
+            # A partial recorder write may exist: the marker (and any staged
+            # record entry) stays in memory and on disk. An entry for a day
+            # that did not get its total is dropped at the next import of that
+            # day, unless the stored day has a total's shape (one non-zero
+            # midnight row); then it is dropped once an import carries that
+            # midnight value plus another hour with energy, or a complete
+            # hourly day, and until then partial hours of that day are deferred.
+            return ImportAttempt(ImportOutcome.FATAL, error=exc)
+        if staged is not None:
+            # A MONTHLY total kept out of a month with energy left its day's
+            # rows unchanged; the entry the write-ahead replaced comes back.
+            staged.restore(store, kwh_days=result.coarse_kwh.kept, cost_days=result.coarse_cost.kept)
+        _settle_days(store, complete_days, result.cost_failed_days)
+        store.dirty_from = None
+        store.last_imported_start = min(iv.start for iv in intervals).isoformat()
+        store.last_imported_end = max(iv.end for iv in intervals).isoformat()
+        # Queued while still holding the lock. Until it lands, disk keeps the
+        # marker and the next start repeats a harmless repair.
+        with contextlib.suppress(TimeoutError):
+            await save_state(hass, entry_id, store, critical=False)
+        return ImportAttempt(ImportOutcome.OK, result=result)
+
+
+async def _async_save_marker(
+    hass: HomeAssistant,
+    entry_id: str,
+    store: ImportStoreData,
+    save_state: SaveState,
+) -> bool:
+    """Inline durable save, retried once; False when the marker is not on disk."""
+    for _attempt in range(PRE_IMPORT_SAVE_ATTEMPTS):
+        try:
+            saved = await save_state(hass, entry_id, store)
+        except TimeoutError:
+            # A known-stalled write parked this payload; a retry would only
+            # reopen the same window.
+            if import_state_backoff_remaining(entry_id) > 0:
+                return False
+            continue
+        # False: discarded as stale (the store was replaced); retrying the
+        # same obsolete object cannot succeed.
+        return saved is not False
+    return False
+
+
+def _settle_days(store: ImportStoreData, complete_days: Iterable[str], cost_failed_days: Iterable[str]) -> None:
+    """Cost/return/temperature ack failures mark days failed; the rest complete."""
+    failed = set(cost_failed_days)
+    for iso in sorted(failed):
+        if iso not in store.failed_local_dates:
+            store.failed_local_dates.append(iso)
+        if iso in store.completed_local_dates:
+            store.completed_local_dates.remove(iso)
+    for iso in complete_days:
+        if iso in failed:
+            continue
+        if iso not in store.completed_local_dates:
+            store.completed_local_dates.append(iso)
+        if iso in store.failed_local_dates:
+            store.failed_local_dates.remove(iso)

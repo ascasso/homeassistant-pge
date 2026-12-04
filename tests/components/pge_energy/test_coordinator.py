@@ -819,7 +819,7 @@ async def test_correction_checkpoint_saves_hold_import_lock():
         await coord._async_update_data()
 
     durable = [(locked, marker) for critical, locked, marker in records if critical]
-    assert len(durable) >= 3  # pre-import marker + post-import clear (+ import)
+    assert len(durable) >= 2  # pre-import marker (+ import)
     assert all(locked for locked, _ in durable), records
     # The pre-import durable save must observe the call-time marker even
     # though the simulated prior lock owner cleared anything set pre-lock.
@@ -827,7 +827,10 @@ async def test_correction_checkpoint_saves_hold_import_lock():
     # records as last_imported_start.
     assert durable[0] == (True, coord._import_store.last_imported_start)
     assert durable[0][1] is not None
-    assert durable[-1][1] is None  # clear-save lands the emptied marker
+    # One save policy for every importer (fork issue 52): the clear-save is
+    # enqueued, not inline, and still queued under the lock.
+    after_import = records[records.index((True, True, "import")) + 1]
+    assert after_import == (False, True, None)
 
 
 @pytest.mark.asyncio

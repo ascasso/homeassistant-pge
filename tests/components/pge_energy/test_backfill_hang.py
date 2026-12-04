@@ -725,6 +725,8 @@ async def test_backfill_exit_requests_tip_refresh():
 async def test_batch_checkpoint_transaction_holds_import_lock(monkeypatch):
     """Marker save, import, and clear-save all run inside the import_lock."""
     coord = SimpleNamespace(
+        retired=False,
+        _is_stale_backfill_generation=lambda: False,
         import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
@@ -758,6 +760,8 @@ async def test_retry_rebinds_store_replaced_by_reset_during_fetch(monkeypatch):
     import custom_components.pge_energy as pge_root
 
     coord = SimpleNamespace(
+        retired=False,
+        _is_stale_backfill_generation=lambda: False,
         import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
@@ -815,6 +819,8 @@ async def test_retry_rebinds_store_replaced_by_reset_during_fetch(monkeypatch):
 async def test_batch_defers_when_store_discards_stale_critical_save(monkeypatch):
     """An orphaned batch whose checkpoint is stale-deferred never imports."""
     coord = SimpleNamespace(
+        retired=False,
+        _is_stale_backfill_generation=lambda: False,
         import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
@@ -840,6 +846,8 @@ async def test_batch_defers_when_store_discards_stale_critical_save(monkeypatch)
 async def test_batch_fatal_on_import_error_retains_marker(monkeypatch):
     """Import exception keeps dirty_from, repairs best-effort, returns FATAL."""
     coord = SimpleNamespace(
+        retired=False,
+        _is_stale_backfill_generation=lambda: False,
         import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
@@ -870,6 +878,8 @@ async def test_batch_fatal_on_import_error_retains_marker(monkeypatch):
 async def test_batch_defers_when_recovery_marker_retained(monkeypatch):
     """A batch must not replace a prior importer's unrepaired recovery marker."""
     coord = SimpleNamespace(
+        retired=False,
+        _is_stale_backfill_generation=lambda: False,
         import_store=ImportStoreData(account_key="k"),
         import_lock=asyncio.Lock(),
         account_key="acct",
@@ -949,6 +959,7 @@ async def test_hourly_fatal_stops_daily_and_monthly_tiers(monkeypatch):
 async def test_batch_defers_when_generation_stale(monkeypatch):
     """A hard-released orphan defers instead of adopting the live store."""
     coord = SimpleNamespace(
+        retired=False,
         import_store=ImportStoreData(account_key="k"),
         import_lock=asyncio.Lock(),
         account_key="acct",
@@ -991,6 +1002,8 @@ async def test_retry_stops_after_import_failure_keeping_marker(monkeypatch):
     import custom_components.pge_energy as pge_root
 
     coord = SimpleNamespace(
+        retired=False,
+        _is_stale_backfill_generation=lambda: False,
         import_store=ImportStoreData(account_key="k", coarse_provenance_migration_done=True),
         import_lock=asyncio.Lock(),
         account_key="acct",
@@ -1035,6 +1048,8 @@ async def test_retry_skips_when_recovery_marker_already_pending(monkeypatch):
     import custom_components.pge_energy as pge_root
 
     coord = SimpleNamespace(
+        retired=False,
+        _is_stale_backfill_generation=lambda: False,
         import_store=ImportStoreData(account_key="k"),
         import_lock=asyncio.Lock(),
         account_key="acct",

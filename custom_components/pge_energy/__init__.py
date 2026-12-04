@@ -71,6 +71,7 @@ from .coordinator import (
 from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
 from .device_lookup import async_device_for_entry
 from .exceptions import PGEAuthenticationError, PGERateLimitError
+from .import_transaction import ImportOutcome, async_import_locked
 from .options import (
     get_entry_option,
     history_incomplete,
@@ -816,19 +817,6 @@ async def _async_run_backfill(
         coordinator.reset_backfill_run_generation(token)
 
 
-async def _async_retry_checkpoint_save(hass: HomeAssistant, coordinator: PGECoordinator) -> bool:
-    """Durable checkpoint save for retry loops; False when it cannot land.
-
-    Callers must not mutate recorder data after False: without the durable
-    ``dirty_from`` marker a crash during import loses boot repair.
-    """
-    try:
-        result = await async_save_import_state(hass, coordinator.entry.entry_id, coordinator.import_store)
-    except TimeoutError:
-        return False
-    return result is not False
-
-
 async def _async_retry_failed_ranges(
     hass: HomeAssistant,
     coordinator: PGECoordinator,
@@ -855,96 +843,29 @@ async def _async_retry_failed_ranges(
             if is_invalid_closed_day(ok_complete, reason):
                 _LOGGER.warning("Retry day %s still invalid (%s)", iso, reason)
                 continue
-            import_failed: Exception | None = None
-            marker_blocked = False
-            record_pending = False
-            if clipped:
-                async with coordinator.import_lock:
-                    # Rebind to the CURRENT store: a concurrent checkpoint
-                    # reset may have replaced it while the network fetch ran.
-                    # Mutating/persisting the captured (obsolete) object would
-                    # import without a durable marker on the live store.
-                    store = coordinator.import_store
-                    # A prior importer's hard failure left its recovery marker
-                    # unrepaired. Replacing dirty_from here would destroy that
-                    # earliest repair boundary — stop retrying until repair
-                    # clears it (best-effort below, boot/correction otherwise).
-                    if store.dirty_from is not None:
-                        marker_blocked = True
-                    elif (
-                        not store.coarse_provenance_migration_done
-                        and not await coordinator.async_coarse_record_ready_locked()
-                    ):
-                        # Without the record of parked DAILY/MONTHLY totals
-                        # (its migration read failed), partial hours would be
-                        # added on top of a stored total. Stop; the days stay
-                        # failed and the next retry or poll retries the migration.
-                        record_pending = True
-                    else:
-                        # Crash-recovery transaction under import_lock: set the
-                        # marker, land it durably, import, then clear it. A
-                        # scheduled correction poll or backfill batch shares this
-                        # lock and dirty_from, so holding it end-to-end stops the
-                        # other importer from overwriting/clearing this day's
-                        # marker between save and clear (boot repair would lose
-                        # its boundary). The API fetch above stays lock-free.
-                        store.dirty_from = min(iv.start for iv in clipped).isoformat()
-                        # Gate on the durable marker: importing without it removes the
-                        # boot-repair guarantee on exactly the slow-storage path this
-                        # service exists for. The day stays failed for a later retry.
-                        if not await _async_retry_checkpoint_save(hass, coordinator):
-                            _LOGGER.warning("Retry %s skipped: checkpoint save timed out", iso)
-                            # Marker never reached disk — drop the in-memory value so a
-                            # later day/completion save cannot persist a phantom dirty_from.
-                            store.dirty_from = None
-                            continue
-                        try:
-                            # Retries import HOURLY rows only (no coarse total to
-                            # write ahead); the import reads and settles the
-                            # Store record of parked DAILY/MONTHLY totals.
-                            import_result = await async_import_with_baseline(
-                                hass,
-                                coordinator.account_key,
-                                clipped,
-                                include_cost=include_cost,
-                                account_id=coordinator.account_id,
-                                coarse_record=store,
-                            )
-                        except Exception as exc:
-                            # Marker stays retained (memory + disk): a partial
-                            # recorder write may exist. Stop the loop so the next
-                            # day's transaction cannot replace this earliest
-                            # boundary; best-effort repair runs after release.
-                            import_failed = exc
-                            _LOGGER.warning("Retry import failed for %s: %s — keeping recovery marker", iso, exc)
-                        else:
-                            store.dirty_from = None
-                            if iso in import_result.cost_failed_days:
-                                ok_complete = False
-                                if iso not in store.failed_local_dates:
-                                    store.failed_local_dates.append(iso)
-                            # Land the cleared marker before releasing the lock so the
-                            # next importer starts from an on-disk clean boundary.
-                            await _async_retry_checkpoint_save(hass, coordinator)
-                if record_pending:
-                    _LOGGER.warning(
-                        "Retry of failed days deferred at %s: coarse-total record not built yet "
-                        "(recorder read failed); will retry",
-                        iso,
-                    )
-                    return
-                if marker_blocked or import_failed is not None:
-                    # Repair outside the lock (repair takes import_lock itself).
-                    # On failure the marker persists and gates every importer
-                    # until boot or a correction poll heals it.
-                    await coordinator.async_repair_dirty_if_needed()
-                    return
-            if ok_complete:
-                if iso in store.failed_local_dates:
-                    store.failed_local_dates.remove(iso)
-                if iso not in store.completed_local_dates:
-                    store.completed_local_dates.append(iso)
-            await _async_retry_checkpoint_save(hass, coordinator)
+            if not clipped:
+                continue
+            attempt = await async_import_locked(
+                hass,
+                coordinator.entry.entry_id,
+                coordinator,
+                clipped,
+                include_cost=include_cost,
+                save_state=async_save_import_state,
+                import_statistics=async_import_with_baseline,
+                complete_days=[iso] if ok_complete else (),
+            )
+            if attempt.outcome is ImportOutcome.OK:
+                continue
+            # Every other outcome stops: the day stays failed for a later retry.
+            if attempt.outcome is ImportOutcome.RECOVERY_PENDING:
+                # Another importer's marker: repair it (outside the lock).
+                await coordinator.async_repair_dirty_if_needed()
+            elif attempt.outcome is ImportOutcome.FATAL:
+                _LOGGER.warning("Retry import failed for %s: %s; kept the recovery marker", iso, attempt.error)
+            else:
+                _LOGGER.warning("Retry of failed days deferred at %s (%s); will retry", iso, attempt.outcome)
+            return
         except Exception as exc:
             _LOGGER.warning("Retry failed for %s: %s", iso, exc)
 
