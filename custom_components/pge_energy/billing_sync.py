@@ -455,7 +455,12 @@ async def _async_page_ledger(
         if to_import:
             await async_import_ledger_events(hass, account_key, account_id, to_import)
             # The importer queues writes; the next page reads the running totals.
-            await async_wait_recorder_queue(hass)
+            if not await async_wait_recorder_queue(hass):
+                # Not committed in time: stop before the checkpoint, so the next
+                # sync fetches these rows again from the saved offset instead of
+                # building totals that may miss them (fork issue 106).
+                _LOGGER.debug("Billing history stopped at offset %s: the recorder has not committed the import", offset)
+                return
             for event in to_import:
                 index_bill_from_ledger_event(store, event)
 

@@ -515,6 +515,7 @@ async def test_ledger_retry_resumes_after_imported_events():
     async def drain(hass):
         imported.extend(queued)
         queued.clear()
+        return True
 
     async def save(hass, entry_id, store, *, critical=True):
         nonlocal saved_store
@@ -731,7 +732,13 @@ class _LedgerHarness:
         self.saved.append((store.billing_history_offset, store.billing_history_complete))
         self.saved_empty_runs = store.billing_history_empty_runs
 
-    async def run(self, *, page_limit=15, max_pages=50):
+    async def run(self, *, page_limit=15, max_pages=50, waits=()):
+        """``waits`` are the recorder wait's first results; True after them."""
+        pending_waits = list(waits)
+
+        async def _wait(hass):
+            return pending_waits.pop(0) if pending_waits else True
+
         coord = _coordinator()
         coord.import_store = ImportStoreData.from_dict(self.store.to_dict())
         bind_save(coord, self._save)
@@ -742,7 +749,7 @@ class _LedgerHarness:
                     "custom_components.pge_energy.billing_sync.async_import_ledger_events",
                     side_effect=self.recorder.import_events,
                 ),
-                patch("custom_components.pge_energy.billing_sync.async_wait_recorder_queue"),
+                patch("custom_components.pge_energy.billing_sync.async_wait_recorder_queue", side_effect=_wait),
             ):
                 await _async_page_ledger(
                     MagicMock(),
@@ -807,6 +814,31 @@ async def test_ledger_same_hour_across_page_boundary_imported_together():
     assert {_floor_hour(event.date) for event in straddling} == {_floor_hour(rows[13].date)}
     assert any(all(event in page for event in straddling) for page in harness.recorder.imports)
     _assert_each_event_once(harness.recorder, rows)
+
+
+@pytest.mark.asyncio
+async def test_ledger_stops_before_the_checkpoint_when_the_recorder_wait_times_out():
+    """A wait that timed out must not checkpoint past rows the recorder has not committed."""
+    rows = _ledger_rows(_HOURS_40)
+    harness = _LedgerHarness(_FakeLedgerServer(rows, cap=10))
+
+    # The first import commits; the second wait times out.
+    await harness.run(page_limit=15, max_pages=50, waits=(True, False))
+
+    assert not harness.store.billing_history_complete
+    resume = harness.store.billing_history_offset
+    first_import = len(harness.recorder.imports[0])
+    # The checkpoint covers only the import whose wait succeeded.
+    assert resume == first_import
+    assert len(harness.recorder.imports) == 2
+    # No page was read after the wait that timed out.
+    assert harness.calls_per_run[0] == 2
+
+    await harness.run_until_complete(page_limit=15, max_pages=50)
+
+    assert harness.server.calls[harness.calls_per_run[0]] == resume
+    assert harness.recorder.hours == _expected_hours(rows)
+    assert harness.saved[-1] == (40, True)
 
 
 @pytest.mark.asyncio
