@@ -14,7 +14,7 @@ flowchart TD
 
   PortalAuth --> AuthSnapshot[AuthSnapshot]
   AuthSnapshot --> AuthManager[Auth Manager]
-  AuthManager --> HostResolver["API host resolver<br/>(probe, then sticky host)"]
+  AuthManager --> HostResolver["API host resolver<br/>(api, apix, or operator pin;<br/>probe, then sticky host)"]
   HostResolver --> PGEAPI["PGE GraphQL API<br/>(resolved origin)"]
 
   PGEAPI --> PGEUsage["PGE API Client<br/>(usage)"]

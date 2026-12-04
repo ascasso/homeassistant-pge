@@ -54,7 +54,6 @@ CONF_HISTORY_MODE = "history_mode"
 CONF_HISTORY_START_DATE = "history_start_date"
 CONF_API_HOST = "api_host"
 PGE_API_HOST_ENV = "PGE_API_HOST"
-PGE_API_HOST_ALLOW_FOREIGN_ENV = "PGE_API_HOST_ALLOW_FOREIGN"
 
 
 class HistoryMode(StrEnum):
@@ -321,21 +320,14 @@ DEFAULT_BILL_PDF_RETENTION = "latest"
 CONF_BILL_PDF_ROLLING_COUNT = "bill_pdf_rolling_count"
 DEFAULT_BILL_PDF_ROLLING_COUNT = 12
 # Apigee origins. Preferred host is first. Paths below attach to whichever
-# origin the resolver marks active. See docs/DATA_CONTRACT.md.
+# origin the resolver marks active. Tokens go only to these hosts or to an
+# operator pin on PGE_API_HOST_SUFFIX (fork issues 7 and 8). See
+# docs/DATA_CONTRACT.md.
 # https://github.com/spencerthayer/homeassistant-pge/pull/39
 PGE_API_HOST_SUFFIX = ".portlandgeneral.com"
 PGE_API_HOSTS: tuple[str, ...] = (
     "https://api.portlandgeneral.com",
     "https://apix.portlandgeneral.com",
-)
-PGE_API_HOST_LABELS: tuple[str, ...] = (
-    "api",
-    "apix",
-    "api-gw",
-    "gw",
-    "portal",
-    "mobile",
-    "edge",
 )
 PGE_API_TOKEN_PATH = "/pg-token-implicit-aws/token"
 PGE_API_GRAPHQL_PATH = "/pge-graphql"

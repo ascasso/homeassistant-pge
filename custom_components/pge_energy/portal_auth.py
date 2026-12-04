@@ -228,7 +228,6 @@ async def _post_json(
                 raise redirect_failure(resp, url)
             if resp.status == 401:
                 # Return the body so Cognito can still map MFA, CAPTCHA, and lockout.
-                # Token exchange decides whether this 401 is auth or a guessed-host miss.
                 try:
                     payload = await resp.json(content_type=None)
                 except Exception:  # noqa: BLE001
@@ -301,11 +300,6 @@ async def _apigee_exchange_id_token(
             exclude.add(origin)
             resolver.mark_failure(origin, status=None)
             last_error = exc
-            continue
-        if status == 401 and not resolver.is_trusted_origin(origin):
-            exclude.add(origin)
-            resolver.mark_failure(origin, status=401)
-            last_error = PGEConnectionError(host_detail("PGE auth rejected (HTTP 401)", token_exchange_url(origin)))
             continue
         classify_challenge(payload)
         if status == 401:
