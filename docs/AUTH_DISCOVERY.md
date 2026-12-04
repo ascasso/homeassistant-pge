@@ -5,7 +5,7 @@ Protocol notes for the unofficial Portland General Electric portal login chain u
 ## Happy path
 
 1. Cognito `InitiateAuth` with `USER_PASSWORD_AUTH` (public client id from portal bundle).
-2. Exchange Cognito `IdToken` at Apigee `pg-token-implicit-aws/token` → short-lived bearer + `expires_at`.
+2. Exchange Cognito `IdToken` at Apigee `pg-token-implicit-aws/token` → short-lived bearer + `expires_at`. Only on a listed host or the operator pin ([DATA_CONTRACT.md](DATA_CONTRACT.md#endpoint)).
 3. GraphQL account discovery with the Apigee bearer:
    - `getAccountInfo` → encrypted person id + each group's `defaultAccount` number.
    - `getAccountDetailList` (`groupId: ALL_ACCTS`, `accountStatus: ACTIVE`) → full ACTIVE account list for the login, via a minimal document (`totalCount`, `accounts { accountNumber encryptedPersonId }`). Gated on `accountMeta.totalAccounts`: skipped when the group defaults already cover every account (single-account logins avoid the extra round-trip); unknown `totalAccounts` still enumerates.

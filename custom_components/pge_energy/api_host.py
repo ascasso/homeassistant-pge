@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
 import aiohttp
 
@@ -22,14 +22,12 @@ from .const import (
     APIGEE_CLIENT_ID,
     PGE_API_BILL_PDF_PATH,
     PGE_API_GRAPHQL_PATH,
-    PGE_API_HOST_ALLOW_FOREIGN_ENV,
     PGE_API_HOST_ENV,
-    PGE_API_HOST_LABELS,
     PGE_API_HOST_SUFFIX,
     PGE_API_HOSTS,
     PGE_API_TOKEN_PATH,
 )
-from .exceptions import PGEConnectionError
+from .exceptions import PGEConnectionError, PGERedirectError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -37,12 +35,10 @@ _LOGGER = logging.getLogger(__name__)
 # A dead gateway is cut off here instead of waiting out its ~4.6s 503.
 PROBE_TIMEOUT_SECONDS = 2.0
 PROBE_IDP_TOKEN = "probe"
-# Two authenticated attempts (sticky then fallback). Each attempt runs a full
-# probe sweep (up to MAX_PROBES_PER_CYCLE probes at PROBE_TIMEOUT_SECONDS).
-# One acquire() runs up to MAX_PROBES_PER_CYCLE probes (4 * 2.0s = 8s).
+# Two authenticated attempts (sticky then fallback). One acquire() probes at
+# most the operator pin and the listed hosts, each at PROBE_TIMEOUT_SECONDS.
 # Callers add exponential backoff between acquire() retries (MAX_AUTH_ATTEMPTS).
 MAX_AUTH_ATTEMPTS = 2
-MAX_PROBES_PER_CYCLE = 4
 FAILURES_BEFORE_OPEN = 2
 COOLDOWN_BASE_SECONDS = 30 * 60
 COOLDOWN_CAP_SECONDS = 4 * 60 * 60
@@ -97,13 +93,12 @@ class HostOverrideError(ValueError):
     """Operator host string failed the domain check."""
 
 
-def parse_host_override(raw: str | None, *, allow_foreign: bool = False) -> str | None:
+def parse_host_override(raw: str | None) -> str | None:
     """Return ``https://host`` or None.
 
     Blank clears the override. The host must be HTTPS, have no userinfo,
-    port, path, query, or fragment, and sit on the utility domain. A foreign
-    host is accepted only when ``allow_foreign`` is set. That path is
-    unsupported and stays off unless the operator opts in.
+    port, path, query, or fragment, and sit on the utility domain. There is
+    no way to accept a host outside that domain (fork issue 8).
     """
     if raw is None:
         return None
@@ -122,21 +117,30 @@ def parse_host_override(raw: str | None, *, allow_foreign: bool = False) -> str 
         or parts.query
         or parts.fragment
         or not host
-        or not (on_domain or allow_foreign)
+        or not on_domain
     ):
         raise HostOverrideError("api_host_invalid")
     return f"https://{host.lower()}"
 
 
 def resolve_operator_override(option: str | None) -> str | None:
-    """Environment wins over the config option. Invalid values are ignored."""
+    """Environment wins over the config option.
+
+    An invalid value (malformed, or outside the utility domain) is ignored
+    with one WARNING and the listed hosts are used. Setup does not fail.
+    """
     env = os.environ.get(PGE_API_HOST_ENV)
-    allow_foreign = os.environ.get(PGE_API_HOST_ALLOW_FOREIGN_ENV) == "1"
-    raw = env if isinstance(env, str) and env.strip() else option
+    from_env = isinstance(env, str) and bool(env.strip())
+    raw = env if from_env else option
     try:
-        return parse_host_override(raw, allow_foreign=allow_foreign)
+        return parse_host_override(raw)
     except HostOverrideError:
-        _LOGGER.warning("Ignoring invalid PGE API host override")
+        source = PGE_API_HOST_ENV if from_env else "Configure, Sync settings, API host"
+        _LOGGER.warning(
+            "Ignoring invalid PGE API host override from %s: it must be an https origin under %s",
+            source,
+            PGE_API_HOST_SUFFIX,
+        )
         return None
 
 
@@ -189,6 +193,8 @@ def classify_http(
     - HTTP 429 stays on the current host and uses the existing rate-limit path.
     - HTTP 501 on the credential-free probe is not a dead host. On an
       authenticated call, HTTP 501 with a non-JSON body is a host failure.
+    - A 3xx redirect is a host failure. Requests never follow redirects
+      (``allow_redirects=False``), so a redirect is never a success.
     - A connect error, DNS failure, or timeout is a host failure. Those have
       no status code, so callers pass them in separately and do not use this
       function.
@@ -199,13 +205,64 @@ def classify_http(
         return FailureClass.FORBIDDEN
     if status == 429:
         return FailureClass.RATE_LIMIT
-    if status in (502, 503, 504):
+    if status in (502, 503, 504) or is_redirect(status):
         return FailureClass.HOST
     if status < 400:
         return FailureClass.OK
     if _body_is_json(content_type, body):
         return FailureClass.APPLICATION
     return FailureClass.HOST
+
+
+def is_redirect(status: int) -> bool:
+    """True for any 3xx answer. Callers send ``allow_redirects=False``."""
+    return 300 <= status < 400
+
+
+_HOSTNAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789.-")
+
+
+def redirect_target_host(location: str | None, request_url: str) -> str:
+    """Hostname a redirect points to; never its path or query.
+
+    A relative ``Location`` points at the host that answered. A missing or
+    unparsable header gives ``none`` or ``invalid``.
+    """
+    if not location:
+        return "none"
+    try:
+        host = urlsplit(urljoin(request_url, location.strip())).hostname
+    except ValueError:
+        return "invalid"
+    if not host or len(host) > 253 or not set(host) <= _HOSTNAME_CHARS:
+        return "invalid"
+    return host
+
+
+def log_redirect(response: Any, request_url: str, *, level: int = logging.WARNING) -> str:
+    """Log one refused redirect with the status and the target hostname only.
+
+    Returns the target hostname. The operator can pin it under Configure, API
+    host when it is PGE's new address. Nothing from the request is logged.
+    """
+    headers = getattr(response, "headers", None)
+    location = headers.get("Location") if headers is not None else None
+    target = redirect_target_host(location if isinstance(location, str) else None, request_url)
+    _LOGGER.log(
+        level,
+        "PGE request to %s answered HTTP %s with a redirect to %s; redirects are not followed",
+        public_hostname(request_url),
+        getattr(response, "status", "?"),
+        target,
+    )
+    return target
+
+
+def redirect_failure(response: Any, request_url: str) -> PGERedirectError:
+    """Log a refused redirect once and return the host failure to raise."""
+    target = log_redirect(response, request_url)
+    status = getattr(response, "status", "?")
+    return PGERedirectError(host_detail(f"HTTP {status} redirect to {target} not followed", request_url))
 
 
 def host_detail(detail: str, url_or_host: str) -> str:
@@ -219,25 +276,15 @@ def probe_is_alive(
     *,
     content_type: str | None = None,
     body: str | None = None,
-    strict: bool = False,
 ) -> bool:
     """Interpret the credential-free token probe.
 
-    Listed hosts and an operator override use the loose check: HTTP 401 even
-    when the body is text/plain, HTTP 400 with JSON, any 2xx, and HTTP 403,
-    429, or 501. Dead: HTTP 502, 503, 504, or a non-JSON body on any other
-    status.
-
-    A guessed label uses ``strict``. Only HTTP 401 counts. A CDN or marketing
-    site that answers 403 or 200 never receives a token. Timeouts are dead
-    and never reach this function.
+    Alive: HTTP 401 even when the body is text/plain, HTTP 400 with JSON,
+    any 2xx, and HTTP 403, 429, or 501. Dead: any 3xx, HTTP 502, 503,
+    504, or a non-JSON body on any other status. Timeouts are dead and
+    never reach this function.
     """
-    if strict:
-        # Strict mode: only accept 401 with JSON body (real API), not text/plain (WAF page).
-        if status != 401:
-            return False
-        return _body_is_json(content_type, body)
-    if status in (502, 503, 504):
+    if status in (502, 503, 504) or is_redirect(status):
         return False
     if status in (401, 403, 429, 501) or status < 400:
         return True
@@ -270,9 +317,11 @@ class ApiHostResolver:
     """Pick a PGE API origin and remember which ones are sick.
 
     Credentials (Cognito ID token, Apigee bearer, account number) are sent
-    only to a host that passed :meth:`probe`, or to an explicit operator
-    override that already passed the utility-domain check. A password
-    failure on the first candidate raises before any other host is tried.
+    only to a listed host (``PGE_API_HOSTS``) or to the operator pin, which
+    already passed the utility-domain check, and only after it passed
+    :meth:`probe`. No other host is ever a candidate (fork issue 7). A
+    password failure on the first candidate raises before any other host is
+    tried.
     """
 
     origins: tuple[str, ...] = field(default_factory=lambda: PGE_API_HOSTS)
@@ -336,9 +385,9 @@ class ApiHostResolver:
         health = self._health.get(origin)
         return bool(health and health.cooldown_until > self.now())
 
-    def is_trusted_origin(self, origin: str) -> bool:
-        """Listed hosts and the operator pin may reject a real token as auth."""
-        return origin in self.origins or origin == self._override
+    def is_allowed_origin(self, origin: str) -> bool:
+        """Only a listed host or the operator pin may receive credentials."""
+        return origin in self.origins or (self._override is not None and origin == self._override)
 
     def endpoint_origin(self) -> str:
         """This resolver's sticky host, else its pin, else its preferred host."""
@@ -368,11 +417,16 @@ class ApiHostResolver:
         self._switch_to(origin, reason)
 
     def candidates(self) -> list[str]:
-        """Sticky, then the preference list, then last-known-good. Cap the sweep."""
+        """Pin, sticky, then the preference list, then last-known-good.
+
+        Only listed hosts and the pin are ever returned.
+        """
         ordered: list[str] = []
 
         def add(origin: str | None) -> None:
             if not origin or origin in ordered or self.in_cooldown(origin):
+                return
+            if not self.is_allowed_origin(origin):
                 return
             ordered.append(origin)
 
@@ -381,11 +435,8 @@ class ApiHostResolver:
         add(self._sticky)
         for origin in self.origins:
             add(origin)
-        for origin in extra_candidate_origins(self.origins):
-            add(origin)
         add(self._last_known_good)
-        chosen = ordered[:MAX_PROBES_PER_CYCLE]
-        chosen = self._keep_preferred_probe(chosen)
+        chosen = self._keep_preferred_probe(ordered)
         _LOGGER.debug(
             "PGE API host candidates: %s",
             ", ".join(public_hostname(origin) for origin in chosen),
@@ -395,9 +446,8 @@ class ApiHostResolver:
     def _keep_preferred_probe(self, chosen: list[str]) -> list[str]:
         """Probe the preferred host once per cycle when cooldown would hide it.
 
-        A guessed label can still be tried. The preferred host is added back
-        when it is the only configured host cooling down, or when cooldown
-        has removed every configured host.
+        The preferred host is added back when it is the only configured host
+        cooling down, or when cooldown has removed every configured host.
         """
         if not self.origins:
             return chosen
@@ -408,7 +458,7 @@ class ApiHostResolver:
         listed_ready = any(origin in chosen for origin in self.origins)
         if others_cooling and listed_ready:
             return chosen
-        return [preferred, *chosen][:MAX_PROBES_PER_CYCLE]
+        return [preferred, *chosen]
 
     async def probe(self, session: aiohttp.ClientSession, origin: str) -> bool:
         """POST the token route with a fake id token. No account data is sent."""
@@ -423,16 +473,17 @@ class ApiHostResolver:
                 token_exchange_url(origin),
                 headers={"idp_access_token": PROBE_IDP_TOKEN},
                 timeout=timeout,
+                allow_redirects=False,
             ) as resp:
                 status = resp.status
+                if is_redirect(status):
+                    log_redirect(resp, token_exchange_url(origin))
                 raw = await resp.read()
                 text = raw.decode("utf-8", errors="replace")[:300]
-                strict = origin not in self.origins and origin != self._override
                 alive = probe_is_alive(
                     resp.status,
                     content_type=content_type_of(resp),
                     body=text,
-                    strict=strict,
                 )
         except (TimeoutError, aiohttp.ClientError):
             alive = False
@@ -449,7 +500,8 @@ class ApiHostResolver:
         """Return a host that may receive credentials.
 
         See the class docstring. Worst case before this returns a failure is
-        ``MAX_PROBES_PER_CYCLE`` probes at ``PROBE_TIMEOUT_SECONDS`` each.
+        one probe per candidate (pin plus listed hosts) at
+        ``PROBE_TIMEOUT_SECONDS`` each.
         """
         await self._maybe_recheck_preferred(session)
         skipped = exclude or set()
@@ -525,58 +577,57 @@ class ApiHostResolver:
         }
 
     def restore(self, raw: dict[str, Any] | None) -> None:
+        """Load the snapshot written by :meth:`snapshot`.
+
+        Call after :meth:`set_override`. A host that is neither listed nor
+        the current pin (a label guessed by 0.13 and earlier, or an old pin)
+        is dropped from every field, with one INFO line.
+        """
         if not isinstance(raw, dict):
             return
+        dropped: set[str] = set()
+        sticky_dropped = False
         sticky = raw.get("sticky")
-        if isinstance(sticky, str) and sticky in (*self.origins, self._override):
-            self._sticky = sticky
-            self._verified.add(sticky)
-            self._announced = sticky
+        if isinstance(sticky, str):
+            if self.is_allowed_origin(sticky):
+                self._sticky = sticky
+                self._verified.add(sticky)
+                self._announced = sticky
+            else:
+                dropped.add(sticky)
+                sticky_dropped = True
         last_good = raw.get("last_known_good")
         if isinstance(last_good, str):
-            self._last_known_good = last_good
-        switched = raw.get("last_switch_at")
-        if isinstance(switched, (int, float)):
-            self._last_switch_at = float(switched)
-        reason = raw.get("last_switch_reason")
-        if isinstance(reason, str):
-            self._last_switch_reason = reason
+            if self.is_allowed_origin(last_good):
+                self._last_known_good = last_good
+            else:
+                dropped.add(last_good)
+        if not sticky_dropped:
+            # The switch fields describe the move to the saved sticky host.
+            switched = raw.get("last_switch_at")
+            if isinstance(switched, (int, float)):
+                self._last_switch_at = float(switched)
+            reason = raw.get("last_switch_reason")
+            if isinstance(reason, str):
+                self._last_switch_reason = reason
         health = raw.get("health")
         if isinstance(health, dict):
             for origin, row in health.items():
                 if not isinstance(origin, str) or not isinstance(row, dict):
+                    continue
+                if not self.is_allowed_origin(origin):
+                    dropped.add(origin)
                     continue
                 self._health[origin] = _HostHealth(
                     consecutive_failures=int(row.get("consecutive_failures") or 0),
                     cooldown_until=float(row.get("cooldown_until") or 0),
                     cooldown_step=int(row.get("cooldown_step") or 0),
                 )
-
-
-def extra_candidate_origins(known: tuple[str, ...]) -> tuple[str, ...]:
-    """Origins for labels that are not already in the preference list.
-
-    The label and domain pieces live in const.py. This function only joins them.
-    """
-    known_hosts = {urlsplit(origin).hostname for origin in known}
-    found: list[str] = []
-    for label in PGE_API_HOST_LABELS:
-        host = f"{label}{PGE_API_HOST_SUFFIX}"
-        if host in known_hosts:
-            continue
-        found.append(f"https://{host}")
-    return tuple(found)
-
-
-def accept_discovered_host(hostname: str) -> str | None:
-    """Return an origin only when the hostname is one bounded API label."""
-    host = hostname.strip().lower().rstrip(".")
-    label, separator, rest = host.partition(".")
-    if separator != "." or f".{rest}" != PGE_API_HOST_SUFFIX:
-        return None
-    if label not in PGE_API_HOST_LABELS:
-        return None
-    return f"https://{host}"
+        if dropped:
+            _LOGGER.info(
+                "Dropped saved PGE API host state for hosts no longer used: %s",
+                ", ".join(sorted(public_hostname(origin) for origin in dropped)),
+            )
 
 
 _RESOLVER: ApiHostResolver | None = None

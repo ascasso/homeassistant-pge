@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
 import aiohttp
 import pytest
@@ -17,11 +18,9 @@ from custom_components.pge_energy.api_host import (
     ApiHostResolver,
     FailureClass,
     HostOverrideError,
-    accept_discovered_host,
     apply_configured_host,
     bill_pdf_url,
     classify_http,
-    extra_candidate_origins,
     forget_resolver,
     graphql_url,
     host_detail,
@@ -35,7 +34,6 @@ from custom_components.pge_energy.const import (
     PGE_API_BILL_PDF_PATH,
     PGE_API_GRAPHQL_PATH,
     PGE_API_HOST_ENV,
-    PGE_API_HOST_LABELS,
     PGE_API_HOSTS,
     PGE_API_TOKEN_PATH,
 )
@@ -51,6 +49,11 @@ from custom_components.pge_energy.portal_auth import _apigee_exchange_id_token
 from custom_components.pge_energy.store import ImportStoreData
 
 _COMPONENT_ROOT = Path(__file__).resolve().parents[3] / "custom_components"
+# The variable removed by fork issue 8. Spelled here only to prove it does nothing.
+_REMOVED_ALLOW_FOREIGN_ENV = "PGE_API_HOST_ALLOW_FOREIGN"
+# Labels that 0.13 and earlier guessed (fork issue 7).
+_FORMER_GUESSED_LABELS = ("api-gw", "gw", "portal", "mobile", "edge")
+_LISTED_HOSTNAMES = {origin.removeprefix("https://") for origin in PGE_API_HOSTS}
 
 
 def test_urls_attach_paths_to_the_preferred_origin() -> None:
@@ -156,12 +159,6 @@ def test_probe_is_alive_matches_the_unauthenticated_checks() -> None:
     assert probe_is_alive(501, content_type="text/plain", body="no") is True
     assert probe_is_alive(503, content_type="text/plain", body="upstream connect error") is False
     assert probe_is_alive(400, content_type="text/plain", body="upstream connect error") is False
-    # Strict mode: guessed hosts need 401 with JSON body (real API), not text/plain (WAF page)
-    assert probe_is_alive(401, content_type="application/json", body="{}", strict=True) is True
-    assert probe_is_alive(401, content_type="text/plain", body="", strict=True) is False
-    assert probe_is_alive(403, content_type="text/html", body="<html>", strict=True) is False
-    assert probe_is_alive(200, strict=True) is False
-    assert probe_is_alive(501, strict=True) is False
 
 
 @pytest.mark.asyncio
@@ -201,11 +198,12 @@ def test_parse_host_override_rejects_unsafe_origins(raw: str) -> None:
         parse_host_override(raw)
 
 
-def test_foreign_host_requires_the_unsupported_opt_in() -> None:
-    raw = "https://gw.example"
+@pytest.mark.parametrize("raw", ["https://gw.example", "https://api.portlandgeneral.com.evil.example"])
+def test_foreign_host_is_rejected_even_with_the_removed_opt_in(raw: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fork issue 8: nothing accepts a host outside the utility domain."""
+    monkeypatch.setenv(_REMOVED_ALLOW_FOREIGN_ENV, "1")
     with pytest.raises(HostOverrideError):
         parse_host_override(raw)
-    assert parse_host_override(raw, allow_foreign=True) == "https://gw.example"
 
 
 def test_environment_override_wins_over_the_option(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -260,67 +258,181 @@ def test_api_host_snapshot_round_trips_without_tokens() -> None:
     assert other.sticky is None
 
 
-def test_label_candidates_skip_hosts_already_configured() -> None:
-    extras = extra_candidate_origins(PGE_API_HOSTS)
-    hosts = {item.removeprefix("https://").split(".", 1)[0] for item in extras}
-    assert "api" not in hosts
-    assert "apix" not in hosts
-    assert hosts == set(PGE_API_HOST_LABELS) - {"api", "apix"}
-    assert accept_discovered_host("Edge.portlandgeneral.com") == "https://edge.portlandgeneral.com"
-    assert accept_discovered_host("evil.example") is None
-    assert accept_discovered_host("api.evil.portlandgeneral.com") is None
+def _hostname(url: str) -> str:
+    return url.split("/", 3)[2]
+
+
+def _everything_else_is_alive(url: str, _kwargs: dict) -> _Resp:
+    """Listed hosts are dead. Any other host answers like a live Apigee token route."""
+    if _hostname(url) in _LISTED_HOSTNAMES:
+        return _Resp(503, b"upstream connect error")
+    return _Resp(401, b"{}", "application/json")
+
+
+def test_candidates_are_only_the_listed_hosts() -> None:
+    assert ApiHostResolver().candidates() == list(PGE_API_HOSTS)
 
 
 @pytest.mark.asyncio
-async def test_label_candidate_is_probed_before_it_can_take_credentials(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    dead = set(PGE_API_HOSTS)
-
-    def handler(url: str, kwargs: dict) -> _Resp:
-        assert kwargs["headers"]["idp_access_token"] == PROBE_IDP_TOKEN
-        assert "authorization" not in {key.lower() for key in kwargs["headers"]}
-        if any(url.startswith(origin) for origin in dead):
-            return _Resp(503, b"upstream connect error")
-        # Guessed host needs JSON body for strict 401
-        return _Resp(401, b"{}", "application/json")
-
-    session = _Session(handler)
+async def test_both_listed_hosts_down_contacts_no_other_host() -> None:
+    """Fork issue 7: no sweep past ``api`` and ``apix``; the poll soft-fails as a host failure."""
     resolver = ApiHostResolver()
-    with caplog.at_level(logging.DEBUG, logger="custom_components.pge_energy.api_host"):
-        origin = await resolver.acquire(session)  # type: ignore[arg-type]
-    assert origin == "https://api-gw.portlandgeneral.com"
-    assert len(session.calls) == 3
-    assert "client_id" not in caplog.text
-    assert "api-gw.portlandgeneral.com" in caplog.text
+    session = _Session(_everything_else_is_alive)
+    with pytest.raises(PGEConnectionError, match="PGE API host unavailable"):
+        await resolver.acquire(cast(aiohttp.ClientSession, session))
+    assert [_hostname(url) for url, _kwargs in session.calls] == [
+        "api.portlandgeneral.com",
+        "apix.portlandgeneral.com",
+    ]
+    assert resolver.sticky is None
 
 
 @pytest.mark.asyncio
-async def test_guessed_host_403_never_receives_credentials() -> None:
+async def test_token_exchange_with_both_listed_hosts_down_sends_no_credential() -> None:
+    resolver = ApiHostResolver()
+    session = _Session(_everything_else_is_alive)
+    with pytest.raises(PGEConnectionError):
+        await _apigee_exchange_id_token(cast(aiohttp.ClientSession, session), "id-token", resolver)
+    assert {_hostname(url) for url, _kwargs in session.calls} == _LISTED_HOSTNAMES
+    assert all(kwargs["headers"]["idp_access_token"] == PROBE_IDP_TOKEN for _url, kwargs in session.calls)
+
+
+@pytest.mark.asyncio
+async def test_cooled_listed_hosts_still_contact_no_other_host() -> None:
     resolver = ApiHostResolver()
     for origin in PGE_API_HOSTS:
-        resolver.mark_failure(origin, status=503)
-        resolver.mark_failure(origin, status=503)
+        for _ in range(FAILURES_BEFORE_OPEN):
+            resolver.mark_failure(origin, status=503)
+    session = _Session(_everything_else_is_alive)
+    with pytest.raises(PGEConnectionError):
+        await resolver.acquire(cast(aiohttp.ClientSession, session))
+    # Only the preferred host is probed once while both listed hosts cool down.
+    assert [_hostname(url) for url, _kwargs in session.calls] == ["api.portlandgeneral.com"]
 
-    def handler(url: str, kwargs: dict) -> _Resp:
-        assert kwargs["headers"]["idp_access_token"] == PROBE_IDP_TOKEN
-        assert "authorization" not in {key.lower() for key in kwargs["headers"]}
-        if url.startswith("https://portal.portlandgeneral.com"):
-            # Guessed host needs JSON body for strict 401
-            return _Resp(401, b"{}", "application/json")
-        if url.startswith(PGE_API_HOSTS[0]):
-            return _Resp(503, b"upstream connect error")
-        return _Resp(403, b"<html>", "text/html")
 
-    session = _Session(handler)
-    origin = await resolver.acquire(session)  # type: ignore[arg-type]
-    assert origin == "https://portal.portlandgeneral.com"
-    assert [url.split("/", 3)[2] for url, _kwargs in session.calls] == [
-        "api.portlandgeneral.com",
-        "api-gw.portlandgeneral.com",
-        "gw.portlandgeneral.com",
-        "portal.portlandgeneral.com",
-    ]
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["env", "option"])
+@pytest.mark.parametrize("raw", ["https://gw.example", "not a url", "https://api.portlandgeneral.com/path"])
+async def test_invalid_override_is_ignored_and_the_listed_hosts_are_used(
+    source: str,
+    raw: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A foreign or malformed pin (only possible before fork issue 8) does not fail setup."""
+    monkeypatch.setenv(_REMOVED_ALLOW_FOREIGN_ENV, "1")
+    if source == "env":
+        monkeypatch.setenv(PGE_API_HOST_ENV, raw)
+        option = None
+    else:
+        monkeypatch.delenv(PGE_API_HOST_ENV, raising=False)
+        option = raw
+    try:
+        with caplog.at_level(logging.WARNING, logger="custom_components.pge_energy.api_host"):
+            resolver = apply_configured_host(option, "entry-invalid-pin")
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "Ignoring invalid PGE API host override" in warnings[0].getMessage()
+        assert resolver.candidates() == list(PGE_API_HOSTS)
+        session = _Session(lambda _url, _kwargs: _Resp(401, b""))
+        origin = await resolver.acquire(cast(aiohttp.ClientSession, session))
+        assert origin == PGE_API_HOSTS[0]
+        assert [_hostname(url) for url, _kwargs in session.calls] == ["api.portlandgeneral.com"]
+    finally:
+        forget_resolver("entry-invalid-pin")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", _FORMER_GUESSED_LABELS)
+async def test_pin_on_a_former_guessed_label_is_honoured(label: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(PGE_API_HOST_ENV, raising=False)
+    pin = f"https://{label}.portlandgeneral.com"
+    try:
+        resolver = apply_configured_host(pin, "entry-pin")
+        assert resolver.candidates() == [pin, *PGE_API_HOSTS]
+        session = _Session(lambda _url, _kwargs: _Resp(401, b""))
+        assert await resolver.acquire(cast(aiohttp.ClientSession, session)) == pin
+        assert [_hostname(url) for url, _kwargs in session.calls] == [f"{label}.portlandgeneral.com"]
+    finally:
+        forget_resolver("entry-pin")
+
+
+def _store_from_an_older_version() -> dict:
+    """What 0.13 could persist after a switch to a guessed label."""
+    return {
+        "sticky": "https://gw.portlandgeneral.com",
+        "last_known_good": "https://gw.portlandgeneral.com",
+        "last_switch_at": 900.0,
+        "last_switch_reason": "credential-free probe succeeded",
+        "health": {
+            "https://api.portlandgeneral.com": {
+                "consecutive_failures": 1,
+                "cooldown_until": 0,
+                "cooldown_step": 0,
+            },
+            "https://api-gw.portlandgeneral.com": {
+                "consecutive_failures": 0,
+                "cooldown_until": 5_000.0,
+                "cooldown_step": 1,
+            },
+            "https://gw.portlandgeneral.com": {
+                "consecutive_failures": 1,
+                "cooldown_until": 0,
+                "cooldown_step": 0,
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_saved_guessed_host_state_is_dropped_on_load(caplog: pytest.LogCaptureFixture) -> None:
+    stored = ImportStoreData.from_dict(
+        ImportStoreData(account_key="k", api_host=_store_from_an_older_version()).to_dict()
+    )
+    resolver = ApiHostResolver(now=lambda: 1_000.0)
+    with caplog.at_level(logging.INFO, logger="custom_components.pge_energy.api_host"):
+        resolver.restore(stored.api_host)
+    infos = [r for r in caplog.records if r.levelno == logging.INFO]
+    assert len(infos) == 1
+    assert "api-gw.portlandgeneral.com, gw.portlandgeneral.com" in infos[0].getMessage()
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert resolver.sticky is None
+    assert resolver.last_switch_reason is None
+    assert resolver.last_switch_at is None
+    snapshot = resolver.snapshot()
+    assert snapshot["last_known_good"] is None
+    assert set(snapshot["health"]) == {"https://api.portlandgeneral.com"}
+    assert "gw.portlandgeneral.com" not in str(snapshot)
+    assert resolver.candidates() == list(PGE_API_HOSTS)
+    session = _Session(lambda _url, _kwargs: _Resp(401, b""))
+    assert await resolver.acquire(cast(aiohttp.ClientSession, session)) == PGE_API_HOSTS[0]
+    assert [_hostname(url) for url, _kwargs in session.calls] == ["api.portlandgeneral.com"]
+
+
+def test_saved_state_for_the_current_pin_is_kept(caplog: pytest.LogCaptureFixture) -> None:
+    resolver = ApiHostResolver(now=lambda: 1_000.0)
+    resolver.set_override("https://gw.portlandgeneral.com")
+    with caplog.at_level(logging.INFO, logger="custom_components.pge_energy.api_host"):
+        resolver.restore(_store_from_an_older_version())
+    assert resolver.sticky == "https://gw.portlandgeneral.com"
+    assert resolver.last_switch_reason == "credential-free probe succeeded"
+    assert set(resolver.snapshot()["health"]) == {
+        "https://api.portlandgeneral.com",
+        "https://gw.portlandgeneral.com",
+    }
+    assert "api-gw.portlandgeneral.com" in caplog.text
+    assert resolver.candidates()[0] == "https://gw.portlandgeneral.com"
+
+
+def test_restore_of_a_clean_snapshot_logs_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    source = ApiHostResolver(now=lambda: 1_000.0)
+    source.mark_verified_for_tests(PGE_API_HOSTS[1])
+    source.mark_failure(PGE_API_HOSTS[0], status=503)
+    resolver = ApiHostResolver(now=lambda: 1_000.0)
+    with caplog.at_level(logging.DEBUG, logger="custom_components.pge_energy.api_host"):
+        resolver.restore(source.snapshot())
+    assert caplog.records == []
+    assert resolver.sticky == PGE_API_HOSTS[1]
 
 
 def test_circuit_breaker_still_probes_a_cooled_preferred_host() -> None:
@@ -416,39 +528,6 @@ async def test_operator_pin_401_stays_an_auth_error() -> None:
     ]
     assert credential_hosts == ["gw.portlandgeneral.com"]
     assert resolver.sticky == pin
-
-
-@pytest.mark.asyncio
-async def test_guessed_host_401_on_the_real_token_keeps_sweeping() -> None:
-    resolver = ApiHostResolver()
-    for origin in PGE_API_HOSTS:
-        resolver.mark_failure(origin, status=503)
-        resolver.mark_failure(origin, status=503)
-
-    def handler(url: str, kwargs: dict) -> _Resp:
-        host = url.split("/", 3)[2]
-        token = (kwargs.get("headers") or {}).get("idp_access_token")
-        if token == PROBE_IDP_TOKEN:
-            if host in {"api-gw.portlandgeneral.com", "gw.portlandgeneral.com"}:
-                # Guessed hosts need JSON body for strict 401
-                return _Resp(401, b"{}", "application/json")
-            return _Resp(503, b"down")
-        if host == "api-gw.portlandgeneral.com":
-            return _Resp(401, b"denied")
-        if host == "gw.portlandgeneral.com":
-            return _Resp(200, b"{}", "application/json", {"access_token": "portal-token", "expires_at": 1})
-        return _Resp(503, b"down")
-
-    session = _Session(handler)
-    token, _expires = await _apigee_exchange_id_token(session, "id-token", resolver)  # type: ignore[arg-type]
-    assert token == "portal-token"
-    assert resolver.sticky == "https://gw.portlandgeneral.com"
-    credential_hosts = [
-        url.split("/", 3)[2]
-        for url, kwargs in session.calls
-        if (kwargs.get("headers") or {}).get("idp_access_token") != PROBE_IDP_TOKEN
-    ]
-    assert credential_hosts == ["api-gw.portlandgeneral.com", "gw.portlandgeneral.com"]
 
 
 @pytest.mark.asyncio
@@ -562,8 +641,7 @@ async def test_acquire_probe_status_is_isolated_per_sweep() -> None:
     assert message1.startswith("PGE API host unavailable (probes: ")
     assert "api.portlandgeneral.com=503" in message1
     assert "apix.portlandgeneral.com=503" in message1
-    assert "api-gw.portlandgeneral.com=503" in message1
-    assert "gw.portlandgeneral.com=503" in message1
+    assert message1 == "PGE API host unavailable (probes: api.portlandgeneral.com=503, apix.portlandgeneral.com=503)"
 
     # Successful acquire on a new resolver
     def success_handler(url: str, _kwargs: dict) -> _Resp:
@@ -581,7 +659,5 @@ async def test_acquire_probe_status_is_isolated_per_sweep() -> None:
     assert message2.startswith("PGE API host unavailable (probes: ")
     assert "api.portlandgeneral.com=503" in message2
     assert "apix.portlandgeneral.com=503" in message2
-    assert "api-gw.portlandgeneral.com=503" in message2
-    assert "gw.portlandgeneral.com=503" in message2
     # Messages should be identical (same probes, same statuses)
     assert message1 == message2

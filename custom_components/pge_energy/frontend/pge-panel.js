@@ -102,7 +102,7 @@ import {
   duckMonthBars,
   hasExport,
 } from "./chart-series.js?v=0.14.0";
-import { FACTORY_RENDERERS, galleryRecordCurrent, openChartDialog, renderBaseloadHistory, renderBillExplainer, renderBillingCharts, renderInsights, renderLoadShape, renderShiftSimulator, renderSolarCharts, renderTodCharts, renderWeatherMoney, rerenderFactoryHosts, resumeChartDialog, runGalleryFactory, suspendChartDialog } from "./chart-gallery.js?v=0.14.0";
+import { FACTORY_RENDERERS, galleryRecordCurrent, openChartDialog, renderBaseloadHistory, renderBillExplainer, renderBillingCharts, renderInsights, renderLoadShape, renderShiftSimulator, renderSolarCharts, renderTodCharts, renderWeatherMoney, rerenderFactoryHosts, runGalleryFactory, suspendChartDialog } from "./chart-gallery.js?v=0.14.0";
 import {
   createBarChart,
   createLineChart,
@@ -135,6 +135,29 @@ export const PANEL_SECTION_ANCHORS = {
 export function resolveLandingSelector(section) {
   const key = typeof section === "string" ? section.trim() : "";
   return PANEL_SECTION_ANCHORS[key] || PANEL_SECTION_ANCHORS.glance;
+}
+
+const KPI_RECORDER_RETRY_MS = 60 * 1000;
+
+function kpiRecorderDefaults() {
+  return {
+    sparkKwh: [],
+    sparkCost: [],
+    usualDelta: null,
+    usualComplete: false,
+    weekKwh: null,
+    weekCost: null,
+    weekRange: "Sun → yesterday",
+    sparkWeekKwh: [],
+    sparkWeekCost: [],
+    usageCycleKwh: null,
+    usageCycleCost: null,
+    sinceStatementKwh: null,
+    sinceStatementCost: null,
+    sinceStatementRange: "After statement cycle",
+    yesterdayCompensationStat: null,
+    sparkNetCost: null,
+  };
 }
 
 const STYLE = `
@@ -1749,6 +1772,10 @@ class PgeEnergyPanel extends HTMLElement {
     this._filtersDirty = false;
     this._todDirty = false;
     this._kpiSig = "";
+    this._kpiRecorder = null;
+    // Expanded chart dialog state, written by chart-gallery.js.
+    this._dialogChartId = null;
+    this._dialogOpener = null;
     this._billingSummarySig = "";
     this._billingPdfHeaderSig = "";
     this._renderedTabs = new Set();
@@ -2118,13 +2145,6 @@ class PgeEnergyPanel extends HTMLElement {
     range.hidden = tab !== "usage";
   }
 
-  _resizeChartsUnder(root) {
-    for (const wrapper of this._charts || []) {
-      const dom = wrapper.chart?.getDom?.();
-      if (dom && root?.contains(dom)) wrapper.chart.resize();
-    }
-  }
-
   _scheduleDefaultLandingScroll() {
     if (this._landingApplied || this._error || !this._accounts.length) {
       return;
@@ -2178,6 +2198,19 @@ class PgeEnergyPanel extends HTMLElement {
         this.dispatchEvent(
           new CustomEvent("hass-toggle-menu", { bubbles: true, composed: true })
         );
+      });
+      // Bound once with the element: later shell renders only replace its children.
+      root.querySelector(".content").addEventListener("click", (ev) => {
+        const view = ev.target.closest?.("[data-view]");
+        if (view) {
+          this._selectChapterView(view.closest(".chapter"), view.dataset.view);
+          return;
+        }
+        const button = ev.target.closest?.("[data-expand], button.explore-card");
+        if (!button || button.disabled) return;
+        const id = button.dataset.expand || button.dataset.chart;
+        if (!id) return;
+        void openChartDialog(this, id, button);
       });
     }
     const content = root.querySelector(".content");
@@ -2317,18 +2350,6 @@ class PgeEnergyPanel extends HTMLElement {
       this._renderShell();
       await this._renderAll();
     });
-    content.addEventListener("click", (ev) => {
-      const view = ev.target.closest?.("[data-view]");
-      if (view) {
-        this._selectChapterView(view.closest(".chapter"), view.dataset.view);
-        return;
-      }
-      const button = ev.target.closest?.("[data-expand], button.explore-card");
-      if (!button || button.disabled) return;
-      const id = button.dataset.expand || button.dataset.chart;
-      if (!id) return;
-      void openChartDialog(this, id, button);
-    });
     content.querySelector("#chart-dialog")?.addEventListener("cancel", (ev) => {
       ev.preventDefault();
       suspendChartDialog(this, { keepOpen: false });
@@ -2384,6 +2405,7 @@ class PgeEnergyPanel extends HTMLElement {
     this._pendingTabRenders.clear();
     this._tabRenderGeneration += 1;
     this._clearFetchCache();
+    this._kpiRecorder = null;
     const gen = ++this._galleryRenderGen;
     const entryId = this._activeEntryId;
     const stale = () => this._galleryRenderGen !== gen || this._activeEntryId !== entryId;
@@ -3568,176 +3590,15 @@ class PgeEnergyPanel extends HTMLElement {
       dueStatus = "good";
     }
 
-    let sparkKwh = [];
-    let sparkCost = [];
-    let usualDelta = null;
-    let usualComplete = false;
-    let weekKwh = null;
-    let weekCost = null;
-    let weekRange = "Sun → yesterday";
-    let sparkWeekKwh = [];
-    let sparkWeekCost = [];
-    let usageCycleKwh = null;
-    let usageCycleCost = null;
-    let sinceStatementKwh = null;
-    let sinceStatementCost = null;
-    let sinceStatementRange = "After statement cycle";
-    let yesterdayCompensationStat = null;
-    let sparkNetCost = null;
-    if (recorder) {
-    try {
-      const publishedEnd = publishedDataEnd();
-      const weekStart = pacificWeekStartUtc();
-      const sparkStart = new Date(publishedEnd.getTime() - 31 * 24 * 60 * 60 * 1000);
-      const yesterdayStart = pacificMidnightUtc(priorPacificYmd(pacificYmd(publishedEnd)));
-      const [kwhSeries, costSeries, weekKwhSum, weekCostSum, compensationDaySum, compensationSparkSeries] = await Promise.all([
-        this._fetchCached(this._account.statistic_ids.consumption, {
-          start: sparkStart,
-          end: publishedEnd,
-          period: "day",
-          maxPoints: 40,
-        }),
-        this._fetchCached(this._account.statistic_ids.cost, {
-          start: sparkStart,
-          end: publishedEnd,
-          period: "day",
-          maxPoints: 40,
-        }),
-        sumStatisticChange(this._hass, this._account.statistic_ids.consumption, {
-          start: weekStart,
-          end: publishedEnd,
-          period: "hour",
-        }),
-        sumStatisticChange(this._hass, this._account.statistic_ids.cost, {
-          start: weekStart,
-          end: publishedEnd,
-          period: "hour",
-        }),
-        sumStatisticChange(this._hass, this._account.statistic_ids.compensation, {
-          start: yesterdayStart,
-          end: publishedEnd,
-          period: "hour",
-        }),
-        this._fetchCached(this._account.statistic_ids.compensation, {
-          start: sparkStart,
-          end: publishedEnd,
-          period: "day",
-          maxPoints: 32,
-        }),
-      ]);
-      sparkKwh = (kwhSeries.values || []).slice(-30);
-      sparkCost = costSeries.values || [];
-      weekKwh = weekKwhSum.count > 0 ? weekKwhSum.total : null;
-      weekCost = weekCostSum.count > 0 ? weekCostSum.total : null;
-      yesterdayCompensationStat = compensationDaySum.count > 0 ? compensationDaySum.total : null;
-      const weekStartDay = pacificYmd(weekStart);
-      const weekEndDay = pacificYmd(new Date(publishedEnd.getTime() - 1));
-      if (weekStartDay && weekEndDay) {
-        weekRange = `${weekStartDay} → ${weekEndDay}`;
-      }
-      const weekStartSec = Math.floor(weekStart.getTime() / 1000);
-      sparkWeekKwh = (kwhSeries.xs || [])
-        .map((t, i) => (t >= weekStartSec ? kwhSeries.values[i] : null))
-        .filter((v) => v != null);
-      sparkWeekCost = (costSeries.xs || [])
-        .map((t, i) => (t >= weekStartSec ? costSeries.values[i] : null))
-        .filter((v) => v != null);
-      const yesterdayYmd = pacificYmd(new Date(publishedEnd.getTime() - 1));
-      const byDay = new Map();
-      (kwhSeries.xs || []).forEach((ts, index) => {
-        const value = Number(kwhSeries.values?.[index]);
-        if (Number.isFinite(ts) && Number.isFinite(value)) byDay.set(pacificYmd(ts), value);
-      });
-      const prior = [];
-      let cursor = priorPacificYmd(yesterdayYmd);
-      for (let day = 0; day < 7; day++) {
-        prior.push(byDay.has(cursor) ? byDay.get(cursor) : null);
-        cursor = priorPacificYmd(cursor);
-      }
-      usualComplete = prior.every((value) => value != null) && byDay.has(yesterdayYmd);
-      if (usualComplete) {
-        const avg = prior.reduce((sum, value) => sum + value, 0) / prior.length;
-        usualDelta = pctDelta(byDay.get(yesterdayYmd), avg);
-      }
-      {
-        const compByX = new Map();
-        const compXs = compensationSparkSeries.xs || [];
-        const compVals = compensationSparkSeries.values || [];
-        let observedCompensation = false;
-        for (let i = 0; i < compXs.length; i++) {
-          const cv = Number(compVals[i]);
-          if (compXs[i] == null || !Number.isFinite(cv)) continue;
-          compByX.set(Math.round(compXs[i]), cv);
-          if (cv > 0) observedCompensation = true;
-        }
-        if (observedCompensation) {
-          const xs = costSeries.xs || [];
-          sparkNetCost = sparkCost.map((v, i) => {
-            const cost = Number(v);
-            if (!Number.isFinite(cost)) return null;
-            const comp = compByX.get(Math.round(xs[i]));
-            return comp != null ? cost - comp : cost;
-          });
-        }
-      }
-      // Sum imported hourly intervals over the bill period [start, end).
-      // Exclusive end matches PGE billingPeriodEndDate (midnight Pacific).
-      if (cycleStart && cycleEnd) {
-        const cycleStartDate = new Date(cycleStart);
-        const cycleEndDate = new Date(cycleEnd);
-        const statementEnd = Number.isFinite(cycleEndDate.getTime())
-          ? clampToPublishedEnd(cycleEndDate)
-          : null;
-        if (
-          Number.isFinite(cycleStartDate.getTime()) &&
-          statementEnd &&
-          statementEnd > cycleStartDate
-        ) {
-          const [kwhSum, costSum] = await Promise.all([
-            sumStatisticChange(this._hass, this._account.statistic_ids.consumption, {
-              start: cycleStartDate,
-              end: statementEnd,
-              period: "hour",
-            }),
-            sumStatisticChange(this._hass, this._account.statistic_ids.cost, {
-              start: cycleStartDate,
-              end: statementEnd,
-              period: "hour",
-            }),
-          ]);
-          usageCycleKwh = kwhSum.count > 0 ? kwhSum.total : null;
-          usageCycleCost = costSum.count > 0 ? costSum.total : null;
-        }
-        // Usage after the closed statement through yesterday (exclusive published end).
-        if (
-          Number.isFinite(cycleEndDate.getTime()) &&
-          publishedEnd > cycleEndDate
-        ) {
-          const [kwhSum, costSum] = await Promise.all([
-            sumStatisticChange(this._hass, this._account.statistic_ids.consumption, {
-              start: cycleEndDate,
-              end: publishedEnd,
-              period: "hour",
-            }),
-            sumStatisticChange(this._hass, this._account.statistic_ids.cost, {
-              start: cycleEndDate,
-              end: publishedEnd,
-              period: "hour",
-            }),
-          ]);
-          sinceStatementKwh = kwhSum.count > 0 ? kwhSum.total : null;
-          sinceStatementCost = costSum.count > 0 ? costSum.total : null;
-          const sinceStartDay = this._fmtDate(cycleEnd);
-          const sinceEndDay = pacificYmd(new Date(publishedEnd.getTime() - 1));
-          if (sinceStartDay && sinceEndDay) {
-            sinceStatementRange = `${sinceStartDay} → ${sinceEndDay}`;
-          }
-        }
-      }
-    } catch (_err) {
-      /* sparklines / usage cycle optional */
-    }
-    }
+    // Recorder-derived tiles. The result is cached per dependency key, so a
+    // state push for an unrelated entity does not query the recorder again.
+    const {
+      sparkKwh, sparkCost, usualDelta, usualComplete, weekKwh, weekCost, weekRange,
+      sparkWeekKwh, sparkWeekCost, usageCycleKwh, usageCycleCost, sinceStatementKwh,
+      sinceStatementCost, sinceStatementRange, yesterdayCompensationStat, sparkNetCost,
+    } = recorder
+      ? await this._kpiRecorderValues(e, cycleStart, cycleEnd)
+      : kpiRecorderDefaults();
 
     const kwhDelta =
       usageCycleKwh != null && cycleKwh != null
@@ -3883,6 +3744,221 @@ class PgeEnergyPanel extends HTMLElement {
     }
   }
 
+  /**
+   * Recorder part of At a glance, cached by what it reads: the account and its
+   * statistic ids, the Pacific day (published end), the statement bounds, and
+   * the newest imported interval. A sync that completes or a full render drops
+   * the cache. A failed read is retried after KPI_RECORDER_RETRY_MS.
+   */
+  _kpiRecorderValues(e, cycleStart, cycleEnd) {
+    const account = this._account;
+    const ids = account.statistic_ids;
+    const publishedEnd = publishedDataEnd();
+    const key = [
+      account.entry_id,
+      ids.consumption,
+      ids.cost,
+      ids.compensation,
+      publishedEnd.toISOString(),
+      cycleStart,
+      cycleEnd,
+      stateDisplay(this._hass, e.latest_interval, ""),
+    ].join("|");
+    const cached = this._kpiRecorder;
+    if (cached?.key === key && !(cached.failedAt && Date.now() - cached.failedAt >= KPI_RECORDER_RETRY_MS)) {
+      return cached.promise;
+    }
+    const entry = { key, failedAt: 0, promise: null };
+    entry.promise = this._readKpiRecorder(account, cycleStart, cycleEnd, publishedEnd).then(({ failed, values }) => {
+      if (failed) entry.failedAt = Date.now();
+      return values;
+    });
+    this._kpiRecorder = entry;
+    return entry.promise;
+  }
+
+  async _readKpiRecorder(account, cycleStart, cycleEnd, publishedEnd) {
+    let {
+      sparkKwh, sparkCost, usualDelta, usualComplete, weekKwh, weekCost, weekRange,
+      sparkWeekKwh, sparkWeekCost, usageCycleKwh, usageCycleCost, sinceStatementKwh,
+      sinceStatementCost, sinceStatementRange, yesterdayCompensationStat, sparkNetCost,
+    } = kpiRecorderDefaults();
+    let failed = false;
+    try {
+      const weekStart = pacificWeekStartUtc(publishedEnd);
+      const sparkStart = new Date(publishedEnd.getTime() - 31 * 24 * 60 * 60 * 1000);
+      const yesterdayStart = pacificMidnightUtc(priorPacificYmd(pacificYmd(publishedEnd)));
+      const [kwhSeries, costSeries, weekKwhSum, weekCostSum, compensationDaySum, compensationSparkSeries] = await Promise.all([
+        fetchStatisticSeries(this._hass, account.statistic_ids.consumption, {
+          start: sparkStart,
+          end: publishedEnd,
+          period: "day",
+          maxPoints: 40,
+        }),
+        fetchStatisticSeries(this._hass, account.statistic_ids.cost, {
+          start: sparkStart,
+          end: publishedEnd,
+          period: "day",
+          maxPoints: 40,
+        }),
+        sumStatisticChange(this._hass, account.statistic_ids.consumption, {
+          start: weekStart,
+          end: publishedEnd,
+          period: "hour",
+        }),
+        sumStatisticChange(this._hass, account.statistic_ids.cost, {
+          start: weekStart,
+          end: publishedEnd,
+          period: "hour",
+        }),
+        sumStatisticChange(this._hass, account.statistic_ids.compensation, {
+          start: yesterdayStart,
+          end: publishedEnd,
+          period: "hour",
+        }),
+        fetchStatisticSeries(this._hass, account.statistic_ids.compensation, {
+          start: sparkStart,
+          end: publishedEnd,
+          period: "day",
+          maxPoints: 32,
+        }),
+      ]);
+      sparkKwh = (kwhSeries.values || []).slice(-30);
+      sparkCost = costSeries.values || [];
+      weekKwh = weekKwhSum.count > 0 ? weekKwhSum.total : null;
+      weekCost = weekCostSum.count > 0 ? weekCostSum.total : null;
+      yesterdayCompensationStat = compensationDaySum.count > 0 ? compensationDaySum.total : null;
+      const weekStartDay = pacificYmd(weekStart);
+      const weekEndDay = pacificYmd(new Date(publishedEnd.getTime() - 1));
+      if (weekStartDay && weekEndDay) {
+        weekRange = `${weekStartDay} → ${weekEndDay}`;
+      }
+      const weekStartSec = Math.floor(weekStart.getTime() / 1000);
+      sparkWeekKwh = (kwhSeries.xs || [])
+        .map((t, i) => (t >= weekStartSec ? kwhSeries.values[i] : null))
+        .filter((v) => v != null);
+      sparkWeekCost = (costSeries.xs || [])
+        .map((t, i) => (t >= weekStartSec ? costSeries.values[i] : null))
+        .filter((v) => v != null);
+      const yesterdayYmd = pacificYmd(new Date(publishedEnd.getTime() - 1));
+      const byDay = new Map();
+      (kwhSeries.xs || []).forEach((ts, index) => {
+        const value = Number(kwhSeries.values?.[index]);
+        if (Number.isFinite(ts) && Number.isFinite(value)) byDay.set(pacificYmd(ts), value);
+      });
+      const prior = [];
+      let cursor = priorPacificYmd(yesterdayYmd);
+      for (let day = 0; day < 7; day++) {
+        prior.push(byDay.has(cursor) ? byDay.get(cursor) : null);
+        cursor = priorPacificYmd(cursor);
+      }
+      usualComplete = prior.every((value) => value != null) && byDay.has(yesterdayYmd);
+      if (usualComplete) {
+        const avg = prior.reduce((sum, value) => sum + value, 0) / prior.length;
+        usualDelta = pctDelta(byDay.get(yesterdayYmd), avg);
+      }
+      {
+        const compByX = new Map();
+        const compXs = compensationSparkSeries.xs || [];
+        const compVals = compensationSparkSeries.values || [];
+        let observedCompensation = false;
+        for (let i = 0; i < compXs.length; i++) {
+          const cv = Number(compVals[i]);
+          if (compXs[i] == null || !Number.isFinite(cv)) continue;
+          compByX.set(Math.round(compXs[i]), cv);
+          if (cv > 0) observedCompensation = true;
+        }
+        if (observedCompensation) {
+          const xs = costSeries.xs || [];
+          sparkNetCost = sparkCost.map((v, i) => {
+            const cost = Number(v);
+            if (!Number.isFinite(cost)) return null;
+            const comp = compByX.get(Math.round(xs[i]));
+            return comp != null ? cost - comp : cost;
+          });
+        }
+      }
+      // Sum imported hourly intervals over the bill period [start, end).
+      // Exclusive end matches PGE billingPeriodEndDate (midnight Pacific).
+      if (cycleStart && cycleEnd) {
+        const cycleStartDate = new Date(cycleStart);
+        const cycleEndDate = new Date(cycleEnd);
+        const statementEnd = Number.isFinite(cycleEndDate.getTime())
+          ? clampToPublishedEnd(cycleEndDate)
+          : null;
+        if (
+          Number.isFinite(cycleStartDate.getTime()) &&
+          statementEnd &&
+          statementEnd > cycleStartDate
+        ) {
+          const [kwhSum, costSum] = await Promise.all([
+            sumStatisticChange(this._hass, account.statistic_ids.consumption, {
+              start: cycleStartDate,
+              end: statementEnd,
+              period: "hour",
+            }),
+            sumStatisticChange(this._hass, account.statistic_ids.cost, {
+              start: cycleStartDate,
+              end: statementEnd,
+              period: "hour",
+            }),
+          ]);
+          usageCycleKwh = kwhSum.count > 0 ? kwhSum.total : null;
+          usageCycleCost = costSum.count > 0 ? costSum.total : null;
+        }
+        // Usage after the closed statement through yesterday (exclusive published end).
+        if (
+          Number.isFinite(cycleEndDate.getTime()) &&
+          publishedEnd > cycleEndDate
+        ) {
+          const [kwhSum, costSum] = await Promise.all([
+            sumStatisticChange(this._hass, account.statistic_ids.consumption, {
+              start: cycleEndDate,
+              end: publishedEnd,
+              period: "hour",
+            }),
+            sumStatisticChange(this._hass, account.statistic_ids.cost, {
+              start: cycleEndDate,
+              end: publishedEnd,
+              period: "hour",
+            }),
+          ]);
+          sinceStatementKwh = kwhSum.count > 0 ? kwhSum.total : null;
+          sinceStatementCost = costSum.count > 0 ? costSum.total : null;
+          const sinceStartDay = this._fmtDate(cycleEnd);
+          const sinceEndDay = pacificYmd(new Date(publishedEnd.getTime() - 1));
+          if (sinceStartDay && sinceEndDay) {
+            sinceStatementRange = `${sinceStartDay} → ${sinceEndDay}`;
+          }
+        }
+      }
+    } catch (_err) {
+      /* sparklines / usage cycle optional */
+      failed = true;
+    }
+    return {
+      failed,
+      values: {
+        sparkKwh,
+        sparkCost,
+        usualDelta,
+        usualComplete,
+        weekKwh,
+        weekCost,
+        weekRange,
+        sparkWeekKwh,
+        sparkWeekCost,
+        usageCycleKwh,
+        usageCycleCost,
+        sinceStatementKwh,
+        sinceStatementCost,
+        sinceStatementRange,
+        yesterdayCompensationStat,
+        sparkNetCost,
+      },
+    };
+  }
+
   /** Wire At a glance KPI tiles to copy label/value/delta on click or Enter/Space. */
   _bindGlanceKpiClipboard(root) {
     if (!root) return;
@@ -4000,7 +4076,6 @@ class PgeEnergyPanel extends HTMLElement {
     await this._softGallery(() => this._renderWeatherMoney());
   }
 
-  /** One gallery pass after the active entry's sync reaches complete. */
   _selectChapterView(chapter, id) {
     if (!chapter) return;
     const target = [...chapter.querySelectorAll("[data-view-panel]")].find((view) => view.dataset.viewPanel === id);
@@ -4070,13 +4145,25 @@ class PgeEnergyPanel extends HTMLElement {
     return record.promise;
   }
 
+  /** One gallery pass after the active entry's sync reaches complete. */
   async _refreshGalleriesAfterSync() {
     const gen = ++this._galleryRenderGen;
     const entryId = this._activeEntryId;
     const stale = () => this._galleryRenderGen !== gen || this._activeEntryId !== entryId;
     this._pendingMounts = new Map();
     this._chartFactories = new Map();
-    if (await rerenderFactoryHosts(this, stale)) await this._resumeChartDialog?.();
+    // New statistics: read the At a glance recorder tiles again.
+    this._kpiRecorder = null;
+    void this._renderKpis();
+    if (!(await rerenderFactoryHosts(this, stale))) return;
+    // An open expanded chart still draws the data from before the sync. Redraw
+    // it from its new factory; a chart this pass does not rebuild keeps its drawing.
+    const id = this._dialogChartId;
+    if (!id || !this.shadowRoot.getElementById("chart-dialog")?.open) return;
+    if (!galleryRecordCurrent(this, this._chartFactories.get(id))) return;
+    const opener = [...this.shadowRoot.querySelectorAll("[data-expand]")]
+      .find((button) => button.dataset.expand === id) || this._dialogOpener;
+    await openChartDialog(this, id, opener, { reuseOpen: true });
   }
 
   async _renderHero() {
@@ -5826,252 +5913,6 @@ class PgeEnergyPanel extends HTMLElement {
         String(err?.message || err)
       )}</p>`;
     }
-  }
-
-  async _renderTodBody(el, gen) {
-    const account = this._account;
-    if (!account || !account.tod) {
-      if (gen !== this._todRenderGen) return;
-      el.innerHTML = `<h2>Time of Day</h2><p class="muted">TOD data not available yet — wait for a sync.</p>`;
-      return;
-    }
-    const tod = account.tod;
-    const e = account.entity_ids;
-    const enrolled = tod.enrolled ?? null;
-    const period = tod.period || "off_peak";
-    const rateUsd = Number(tod.rates?.[period]);
-    const rateCents = Number.isFinite(rateUsd) ? rateUsd * 100 : null;
-    const sourceLabel = TOD_RATE_SOURCE_LABELS[tod.rate_source] || tod.rate_source || "—";
-    const fetched = tod.portal_fetched_at
-      ? ` · updated ${this._fmtDate(tod.portal_fetched_at)}`
-      : "";
-    const nextAt = tod.next_transition_at;
-    let nextValue = "—";
-    let nextDelta = "—";
-    if (nextAt) {
-      const when = new Date(nextAt);
-      const parts = pacificParts(new Date(nextAt));
-      const nextPeriod = todPeriodForPacific(parts.ymd, parts.hour);
-      const clock = new Intl.DateTimeFormat("en-US", {
-        timeZone: "America/Los_Angeles",
-        hour: "numeric",
-        minute: "2-digit",
-      }).format(when);
-      nextValue = `${TOD_PERIOD_LABELS[nextPeriod] || nextPeriod} at ${clock}`;
-      nextDelta = `in ${this._todCountdown(nextAt)}`;
-    }
-    const dayNote = tod.is_holiday
-      ? "Holiday — off-peak all day"
-      : tod.is_weekend
-        ? "Weekend — off-peak all day"
-        : "Weekday schedule";
-    const sourceHint = `Live rate: ${sourceLabel}${fetched}`;
-    this._ensureTodRangeKey();
-
-    // Effective-dated rate catalog bundled with each release (issue 50).
-    const catalogs = tod.catalogs || {};
-    const todCatalog = catalogs.tod || [];
-    const basicCatalog = catalogs.basic || [];
-    const hasCatalog = todCatalog.length > 0 && basicCatalog.length > 0;
-
-    let usageHtml = "";
-    let savingsHtml = "";
-    let windowNote = "";
-    try {
-      const { kwh, cost, kwhSeries, costSeries, hasCost, window } = await this._todUsageByPeriod();
-      if (gen !== this._todRenderGen) return;
-      const totalKwh = kwh.off_peak + kwh.mid_peak + kwh.on_peak;
-      const importedCost = cost.off_peak + cost.mid_peak + cost.on_peak;
-
-      windowNote = window.capped
-        ? `Newest 60 days of ${this._escape(formatRangeLabel(window.start, window.end))} — long ranges stay capped so hourly totals stay exact.`
-        : `Imported hourly intervals, ${this._escape(formatRangeLabel(window.start, window.end))}.`;
-
-      if (totalKwh > 0) {
-        // Usage-by-period table (unchanged).
-        const rows = TOD_PERIODS.map((p) => {
-          const kw = kwh[p] || 0;
-          const c = cost[p] || 0;
-          const share = (kw / totalKwh) * 100;
-          return `<tr>
-            <td>${TOD_PERIOD_LABELS[p]}</td>
-            <td class="num">${this._fmt(kw, " kWh")}</td>
-            <td class="num">${this._fmt(c, "", true)}</td>
-            <td class="num">${this._fmt(share, "%")}</td>
-            <td class="num">${Number.isFinite(kw) && kw > 0 ? this._fmt((c / kw) * 100, " ¢/kWh") : "—"}</td>
-          </tr>`;
-        }).join("");
-        usageHtml = `
-          <h3>Usage by period ${this._hint("PGE usage estimate: the portal hourly amount. It may ignore Time of Day and is not a billed charge.")}</h3>
-          <p class="muted" style="margin:0 0 8px">${windowNote}</p>
-          ${this._todShareBar(kwh)}
-          <table class="tod-table">
-            <thead><tr><th>Period</th><th class="num">Energy</th><th class="num">Cost</th><th class="num">Share</th><th class="num">Avg portal ¢/kWh</th></tr></thead>
-            <tbody>${rows}</tbody>
-            <tfoot><tr><td>Total</td><td class="num">${this._fmt(totalKwh, " kWh")}</td><td class="num">${this._fmt(importedCost, "", true)}</td><td class="num">100%</td><td class="num">—</td></tr></tfoot>
-          </table>
-        `;
-
-        // Dual-source plan comparison using effective-dated catalogs.
-        if (hasCatalog) {
-          const overrideRates = tod.override_rates || null;
-          const estimate = estimatePlanCostSeries({
-            hourlyKwh: kwhSeries,
-            todCatalog,
-            basicCatalog,
-            overrideRates,
-            start: window.start,
-            end: window.end,
-          });
-          if (gen !== this._todRenderGen) return;
-
-          if (estimate.coverage.complete) {
-            const localTodTotal = estimate.todValues.reduce((s, v) => s + (v ?? 0), 0);
-            const localBasicTotal = estimate.basicValues.reduce((s, v) => s + (v ?? 0), 0);
-            const localSavings = localBasicTotal - localTodTotal;
-
-            const reconciled = reconcilePlanComparison({
-              local: {
-                todTotal: localTodTotal,
-                basicTotal: localBasicTotal,
-                savings: localSavings,
-                start: window.start,
-                end: window.end,
-                complete: true,
-              },
-              rateCompare: tod.rate_compare || null,
-              selectedRange: { start: window.start, end: window.end },
-            });
-
-            if (gen !== this._todRenderGen) return;
-
-            // Flat-rate detection (diagnostic only).
-            let flatRateDiag = null;
-            try {
-              flatRateDiag = detectFlatPortalRates({
-                hourlyKwh: kwhSeries,
-                hourlyCost: costSeries,
-                todCatalog,
-              });
-            } catch (_) {
-              /* ignore */
-            }
-
-            savingsHtml = this._todCompareHtmlDual({
-              enrolled,
-              localTodTotal,
-              localBasicTotal,
-              localSavings,
-              reconciled,
-              flatRateDiag,
-              tod,
-              sourceLabel,
-              windowLabel: formatRangeLabel(window.start, window.end),
-              todCatalog,
-              basicCatalog,
-              overrideRates: tod.override_rates || null,
-              overrideScope: tod.override_scope || null,
-              basicComparisonRate: tod.basic_comparison_rate,
-              basicComparisonSource: tod.basic_comparison_source,
-              basicComparisonEffectiveFrom: tod.basic_comparison_effective_from,
-              basicComparisonComponentBasis: tod.basic_comparison_component_basis,
-              basicComparisonExclusions: tod.basic_comparison_exclusions,
-            });
-          } else {
-            savingsHtml = this._todCompareHtmlCoverage(estimate.coverage, hasCost);
-          }
-        } else if (hasCost) {
-          // Fallback: no catalogs, fall back to legacy computeTodPlanCompare.
-          const compare = computeTodPlanCompare({
-            kwh,
-            cost,
-            rates: tod.rates || {},
-            basicRate: tod.basic_rate,
-            enrolled,
-            hasCost,
-          });
-          savingsHtml = compare
-            ? this._todCompareHtml(compare, tod, sourceLabel, formatRangeLabel(window.start, window.end))
-            : "";
-        } else {
-          savingsHtml = `<div class="tod-counterfactual"><p class="muted" style="margin:0">Local estimate unavailable — imported cost must cover every consumption hour in this window (enable Include cost / wait for a full cost sync).</p></div>`;
-        }
-      } else {
-        usageHtml = `<p class="muted">No imported hourly usage in this window yet.</p>`;
-      }
-    } catch (_err) {
-      if (gen !== this._todRenderGen) return;
-      usageHtml = `<p class="muted">Usage-by-period unavailable for this range.</p>`;
-    }
-
-    if (gen !== this._todRenderGen) return;
-
-    // PGE portal official savings override.
-    if (tod.savings_total != null) {
-      const rateCompare = tod.rate_compare || null;
-      const officialPeriod =
-        tod.savings_source === "rate_compare" && rateCompare && rateCompare.comparison_period
-          ? ` for ${this._escape(rateCompare.comparison_period)}`
-          : "";
-      const savingsSourceLabels = {
-        pricing_plan: "PGE pricing plan",
-        rate_compare: "PGE rate comparison",
-      };
-      const savingsSourceLabel = savingsSourceLabels[tod.savings_source] || "PGE portal";
-      savingsHtml = `
-        <div class="tod-counterfactual official">
-          <div class="label">PGE TOD vs Basic savings</div>
-          <div class="value">${this._fmt(tod.savings_total, "", true)}</div>
-          <div class="delta">Official total from PGE portal${officialPeriod} (${this._escape(savingsSourceLabel)}).</div>
-        </div>
-        ${savingsHtml}
-      `;
-    }
-
-    el.innerHTML = `
-      <section class="card">
-      <h2>Time of Day</h2>
-      <div class="tod-header">
-        <span class="badge ${
-          enrolled === true ? "on" : enrolled === false ? "off" : ""
-        }">${
-          enrolled === true
-            ? "Enrolled in Time of Day"
-            : enrolled === false
-              ? "Not enrolled in Time of Day"
-              : "Time of Day enrollment unknown"
-        }</span>
-        <span class="muted tod-source">${this._escape(sourceHint)}</span>
-      </div>
-      <div class="kpi-row">
-        <div class="kpi tod-${period}"><div class="label">Period now</div><div class="value">${TOD_PERIOD_LABELS[period]}</div><div class="delta">${this._escape(dayNote)}</div></div>
-        <div class="kpi"><div class="label">Current rate</div><div class="value">${rateCents != null ? this._fmt(rateCents, " ¢/kWh") : "—"}</div><div class="delta">${this._escape(sourceLabel)}</div></div>
-        <div class="kpi"><div class="label">Next transition</div><div class="value">${this._escape(nextValue)}</div><div class="delta">${this._escape(nextDelta)}</div></div>
-      </div>
-      <div class="tod-schedule">
-        <h3>Week schedule (Pacific) ${this._hint("Time of Day periods are off-peak, mid-peak, and on-peak. The hours change by season and are all off-peak on weekends and holidays. Weekday windows (Pacific): off-peak 12am–7am and 9pm–12am, mid-peak 7am–5pm, on-peak 5pm–9pm.")}</h3>
-        <div class="tod-legend">
-          ${TOD_PERIODS.map((p) => `<span class="legend ${p}"><i></i>${TOD_PERIOD_LABELS[p]}</span>`).join("")}
-          <span class="muted" style="margin-left:auto">Highlighted column = now</span>
-        </div>
-        ${this._todWeekGrid()}
-        ${this._todHolidayNote()}
-      </div>
-      </section>
-      <section class="card">
-      <div class="usage-accounting tod-usage">
-        ${this._todRangeControlsHtml()}
-        ${usageHtml}
-        ${savingsHtml}
-      </div>
-      ${this._todRatesUsedHtml(todCatalog, basicCatalog)}
-      </section>
-      ${this._todGalleryHtml()}
-    `;
-    if (gen !== this._todRenderGen) return;
-    this._bindPersistentDetails(el);
-    this._bindTodRange(el);
-    await this._softGallery(() => this._renderTodGallery());
   }
 
   /**

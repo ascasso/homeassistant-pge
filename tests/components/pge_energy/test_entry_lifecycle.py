@@ -36,6 +36,7 @@ from custom_components.pge_energy.const import (
     DOMAIN,
 )
 from custom_components.pge_energy.coordinator import (
+    _RELOAD_SUPPRESSIONS,
     PGECoordinator,
     claim_refresh_admission,
     clear_refresh_admission,
@@ -432,8 +433,9 @@ async def test_reload_refresh_post_setup_admits_once(monkeypatch, caplog):
 
     assert refreshes == ["entry-setup", "entry-other"]
     # Each of the nine later coordinators found the window claimed by an
-    # earlier one: a real reload, so each logs the ERROR.
-    assert caplog.text.count("PGE reload loop detected") == 9
+    # earlier one: a reload. The first two defer at DEBUG (the logger is at
+    # ERROR here); the ERROR starts with the third in a row (fork issue 39).
+    assert caplog.text.count("PGE reload loop detected") == 7
     # Nine suppressed reloads of the first entry replace one timer; the other
     # entry was admitted and did not schedule one.
     assert len(scheduled) == 9
@@ -464,9 +466,13 @@ async def test_storage_cooldown_suppresses_poll(monkeypatch, caplog):
     assert claim_refresh_admission("entry-stall") is True
 
 
+def _breaker_logs(caplog) -> list[tuple[int, str]]:
+    return [(r.levelno, r.getMessage()) for r in caplog.records]
+
+
 @pytest.mark.asyncio
-async def test_reload_loop_error_names_a_new_coordinator_only(monkeypatch, caplog):
-    """Fork issue 82: only a coordinator that did not claim the window logs the ERROR."""
+async def test_reload_loop_error_starts_with_the_third_reload(monkeypatch, caplog):
+    """Fork issues 82 and 39: only repeated reloads, not one, log the ERROR."""
     clock = {"now": 50_000.0}
     monkeypatch.setattr(
         "custom_components.pge_energy.coordinator._monotonic",
@@ -486,32 +492,80 @@ async def test_reload_loop_error_names_a_new_coordinator_only(monkeypatch, caplo
     caplog.clear()
     await first._async_update_data()
     assert first.auth_manager.ensure_valid_token.await_count == 1
-    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+    assert _breaker_logs(caplog) == [
         (logging.DEBUG, "PGE refresh for entry-cl deferred by the reload breaker; next refresh in 60s"),
     ]
 
-    # A replacement coordinator for the same entry (a reload) inside the window.
-    # The first one is gone, so nothing but the breaker's own record of the
-    # claim can tell the two apart.
+    # Replacement coordinators for the same entry (reloads) inside the window.
+    # The earlier ones are gone, so nothing but the breaker's own record of the
+    # claim can tell them apart.
     del first
-    second = _make_coordinator("entry-claim")
-    _arm_retained(second)
-    caplog.clear()
-    await second._async_update_data()
-    second.auth_manager.ensure_valid_token.assert_not_awaited()
-    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
-        (logging.ERROR, "PGE reload loop detected for entry-cl; next refresh in 60s"),
-    ]
+    deferred = (logging.DEBUG, "PGE refresh for entry-cl deferred after a reload; next refresh in 60s")
+    loop_error = (logging.ERROR, "PGE reload loop detected for entry-cl; next refresh in 60s")
+    for expected in (deferred, deferred, loop_error):
+        replacement = _make_coordinator("entry-claim")
+        _arm_retained(replacement)
+        caplog.clear()
+        await replacement._async_update_data()
+        replacement.auth_manager.ensure_valid_token.assert_not_awaited()
+        assert _breaker_logs(caplog) == [expected]
+        # The same replacement suppressed again is the same reload, not another.
+        if expected is deferred:
+            caplog.clear()
+            await replacement._async_update_data()
+            assert _breaker_logs(caplog) == [expected]
 
-    # Once the window has passed, the replacement claims it and its own later
-    # polls are deferred quietly again.
+    # Once the window has passed, the last replacement claims it and its own
+    # later polls are deferred quietly again.
     clock["now"] += 60
-    await second._async_update_data()
-    assert second.auth_manager.ensure_valid_token.await_count == 1
+    await replacement._async_update_data()
+    assert replacement.auth_manager.ensure_valid_token.await_count == 1
     caplog.clear()
-    await second._async_update_data()
+    await replacement._async_update_data()
     assert "PGE reload loop detected" not in caplog.text
     assert "deferred by the reload breaker" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_admitted_refresh_resets_the_reload_count(monkeypatch, caplog):
+    clock = {"now": 60_000.0}
+    monkeypatch.setattr(
+        "custom_components.pge_energy.coordinator._monotonic",
+        lambda: clock["now"],
+    )
+    caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy.coordinator")
+    assert claim_refresh_admission("entry-reset", object()) is True
+    for _ in range(2):
+        _make_coordinator("entry-reset").note_refresh_suppressed()
+    # Window over: an admitted refresh starts the count again.
+    clock["now"] += 60
+    assert claim_refresh_admission("entry-reset", object()) is True
+    caplog.clear()
+    for _ in range(2):
+        _make_coordinator("entry-reset").note_refresh_suppressed()
+    assert {r.levelno for r in caplog.records} == {logging.DEBUG}
+    assert "PGE reload loop detected" not in caplog.text
+    _make_coordinator("entry-reset").note_refresh_suppressed()
+    assert "PGE reload loop detected" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_clear_refresh_admission_clears_the_reload_count(monkeypatch):
+    # The count is also reset by an admitted refresh, so read it directly: a
+    # clear that kept it would leave the next reload one step nearer the ERROR.
+    monkeypatch.setattr(
+        "custom_components.pge_energy.coordinator._monotonic",
+        lambda: 70_000.0,
+    )
+    for cleared in ("entry-one", None):
+        assert claim_refresh_admission("entry-one", object()) is True
+        assert claim_refresh_admission("entry-two", object()) is True
+        for entry_id in ("entry-one", "entry-two"):
+            _make_coordinator(entry_id).note_refresh_suppressed()
+        assert set(_RELOAD_SUPPRESSIONS) == {"entry-one", "entry-two"}
+        clear_refresh_admission(cleared)
+        assert set(_RELOAD_SUPPRESSIONS) == ({"entry-two"} if cleared else set())
+        clear_refresh_admission()
 
 
 def _loaded_entry(hass) -> MockConfigEntry:

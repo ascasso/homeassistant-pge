@@ -37,6 +37,8 @@ From Home Assistant 2026.11, HACS is built in as the Marketplace.
 3. The same login can own multiple entries with different account numbers; each login's password is stored in that entry.
 4. **MFA-enabled PGE accounts are not supported** — if PGE requires MFA or CAPTCHA, setup fails closed.
 
+The PGE email, password and refresh token are stored unencrypted in Home Assistant's config entry file (`.storage/core.config_entries`), which is part of every Home Assistant backup. Keep backups encrypted and use a PGE password you use nowhere else. The integration cannot answer MFA, so the PGE account must have MFA off, and the password alone opens it. Details: [SECURITY.md](SECURITY.md#credentials-at-rest).
+
 Setup validates connectivity with an hourly request for yesterday, then the first sync backfills history.
 
 ---
@@ -723,11 +725,11 @@ Time of Day and Basic rates ship with integration releases, in an effective-date
 - Grid export uses signed HOURLY rows only; DAILY/MONTHLY net totals are not split into gross import/export.
 - PGE's hourly temperature records are not _always_ in sync with the energy data.
 - PGE has told customers they are moving away from third-party data providers to their own in-house portal, and the Opower-backed endpoints used by the upstream `opower` integration have started returning 503 ([`tronikos/opower#210`](https://github.com/tronikos/opower/issues/210)). This integration talks to PGE's own portal API and is unaffected by that shutdown.
-- A dead API host fails over to the next probed origin. HTTP 401, 403, and 429 stay on the host that answered. PGE's API is unofficial and may change without notice.
+- A dead API host fails over from `api` to `apix`; no other host is tried. HTTP 401, 403, and 429 stay on the host that answered. PGE's API is unofficial and may change without notice.
 
 ## Troubleshooting
 
-If PGE moves their API host, set `PGE_API_HOST` to an `https://` origin on `portlandgeneral.com`, or enter that origin under Configure, Sync settings, API host. Hosts outside that domain are ignored unless `PGE_API_HOST_ALLOW_FOREIGN=1`, which is unsupported.
+If PGE moves their API host, set `PGE_API_HOST` to an `https://` origin on `portlandgeneral.com`, or enter that origin under Configure, Sync settings, API host. Any other host is ignored with a warning.
 
 Common issues, including quiet expected log warnings (caught soft-failures), `sqlite3.IntegrityError: UNIQUE constraint failed` on pre-0.7.4 installs, and the logger filters that keep Settings → System → Logs focused, are collected in [`docs/HA_TROUBLESHOOTING.md`](docs/HA_TROUBLESHOOTING.md).
 

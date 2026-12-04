@@ -62,7 +62,9 @@ def test_panel_ships_tod_section_and_render():
     assert 'id="panel-tod"' in source
     assert "await this._renderTod();" in source
     assert "async _renderTod()" in source
-    assert "async _renderTodBody(" in source
+    assert "async _renderTodBodyMain(" in source
+    # Issue 53: the uncalled near-copy is gone.
+    assert "async _renderTodBody(" not in source
     # Used by share bar / table / legend — must be imported (ReferenceError blanks /pge).
     import_end = source.find('from "./data.js')
     assert import_end > 0

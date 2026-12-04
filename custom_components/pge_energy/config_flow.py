@@ -512,10 +512,20 @@ def _optional_tod_rate_schema_item(entry: config_entries.ConfigEntry, key: str) 
 
 
 def _api_host_field(entry: config_entries.ConfigEntry) -> dict[Any, Any]:
-    """Optional API origin. Omit the default when unset so a blank box stays blank."""
+    """Optional API origin. Omit the default when unset so a blank box stays blank.
+
+    A stored value that ``parse_host_override`` rejects (a foreign host kept
+    from before fork issue 8, or a malformed one) is not prefilled: setup
+    already ignores it, and prefilling it would make saving fail until the
+    user cleared the box.
+    """
     current = get_entry_option(entry, CONF_API_HOST, None)
     selector = TextSelector(TextSelectorConfig(type=TextSelectorType.URL))
-    if isinstance(current, str) and current.strip():
+    try:
+        valid = parse_host_override(current) if isinstance(current, str) else None
+    except HostOverrideError:
+        valid = None
+    if valid:
         return {vol.Optional(CONF_API_HOST, default=current.strip()): selector}
     return {vol.Optional(CONF_API_HOST): selector}
 
