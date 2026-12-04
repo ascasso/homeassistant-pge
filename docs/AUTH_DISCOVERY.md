@@ -67,7 +67,7 @@ Fixtures:
 - An Apigee 429 during token exchange or discovery uses the same cooldown, for its `Retry-After` delay. Log lines name the service from `PGERateLimitError.service` (`Cognito` or `PGE API`), never the login email.
 - Coordinator soft-fails with retained sensors; **does not** open reauth UI for Cognito rate-limit.
 - Setup, reauth, and Update credentials show `rate_limited` for a `PGERateLimitError`.
-- Ordinary poll authentication failures log `Authentication failed: <safe cause> [<exception class>]` and request one reauth flow until a later token acquisition clears the debounce. A token from the refresh credential does not clear it while a password reject is remembered (see Rejected password).
+- Ordinary poll authentication failures log `Authentication failed: <safe cause> [<exception class>]` and request one reauth flow, through `entry.async_start_reauth` (reauth lock, no second flow, repair issue; fork issue 84), until a later token acquisition clears the debounce. A token from the refresh credential does not clear it while a password reject is remembered (see Rejected password).
 - A poll CAPTCHA logs that re-entering the password will not clear the device challenge, keeps retained sensors, and raises `UpdateFailed` only when nothing has been downloaded. It does not reset an existing reauth debounce by itself.
 - Usage GraphQL authentication is classified to a fixed category (`unauthenticated`, rejected access token, or generic authentication). The server message is not copied into the exception, because it can contain emails, ids, tokens, or passwords.
 - Poll `update_interval` stretches to remaining cooldown when longer than the normal/catch-up schedule.

@@ -488,7 +488,7 @@ async def test_reject_with_working_refresh_prompts_once_and_keeps_data_flowing(c
     for data in (first, *later):
         assert data.get("stale") is not True
         assert data["intervals"]
-    coord.hass.config_entries.flow.async_init.assert_awaited_once()
+    coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
     assert len(_reject_warnings(caplog)) == 1
     assert coord.entry.data[CONF_PASSWORD_REJECTED] is True
     # The stored password stays as typed; only the flag says not to send it.
@@ -516,7 +516,7 @@ async def test_reject_without_refresh_soft_fails_and_persists(caplog):
     assert portal.refreshes == []
     assert first["stale"] is True and second["stale"] is True
     assert coord.recent_intervals == prior
-    coord.hass.config_entries.flow.async_init.assert_awaited_once()
+    coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
     # Persisted without a renewed token, so a restart does not send it again.
     assert coord.entry.data[CONF_PASSWORD_REJECTED] is True
     assert "[PGEPasswordRejectedError]" in (coord._last_api_error or "")
@@ -539,7 +539,7 @@ async def test_refresh_failing_later_takes_the_auth_failed_path(caplog):
         coord._last_api_error or ""
     )
     # The prompt opened for the reject is still the one the user needs.
-    coord.hass.config_entries.flow.async_init.assert_awaited_once()
+    coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
     _assert_no_secrets(caplog, coord)
 
 
@@ -556,7 +556,7 @@ async def test_remembered_reject_after_restart_prompts_once_without_sending_pass
         await _poll(coord)
     assert portal.passwords == []
     assert portal.refreshes == [REFRESH, REFRESH]
-    coord.hass.config_entries.flow.async_init.assert_awaited_once()
+    coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
     assert len(_reject_warnings(caplog)) == 1
 
 
@@ -569,7 +569,7 @@ async def test_accepted_password_still_resets_the_reauth_latch():
         await _poll(coord)
     assert portal.passwords == [OLD_PASSWORD]
     assert coord._reauth_requested is False
-    coord.hass.config_entries.flow.async_init.assert_not_awaited()
+    coord.entry.async_start_reauth.assert_not_called()
     assert coord.entry.data[CONF_PASSWORD_REJECTED] is False
 
 
@@ -710,7 +710,7 @@ async def test_poll_writes_the_reject_to_the_entry_even_when_the_refresh_fails(c
         # The poll failed on the connection, so no prompt yet ...
         assert first["stale"] is True
         assert coord.recent_intervals == prior
-        coord.hass.config_entries.flow.async_init.assert_not_awaited()
+        coord.entry.async_start_reauth.assert_not_called()
         # ... but the entry already says not to send this password again.
         assert coord.entry.data[CONF_PASSWORD_REJECTED] is True
         assert coord.entry.data[CONF_PASSWORD] == OLD_PASSWORD
@@ -721,7 +721,7 @@ async def test_poll_writes_the_reject_to_the_entry_even_when_the_refresh_fails(c
     assert portal.passwords == [OLD_PASSWORD]
     assert portal.refreshes == [REFRESH, REFRESH]
     assert second.get("stale") is not True
-    coord.hass.config_entries.flow.async_init.assert_awaited_once()
+    coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
     assert len(_reject_warnings(caplog)) == 1
     _assert_no_secrets(caplog, coord)
 
@@ -750,7 +750,7 @@ async def test_refusal_with_working_refresh_keeps_the_password_and_the_data(caus
         assert data["intervals"]
     assert mgr.password_rejected is False
     assert coord.entry.data[CONF_PASSWORD_REJECTED] is False
-    coord.hass.config_entries.flow.async_init.assert_not_awaited()
+    coord.entry.async_start_reauth.assert_not_called()
     assert not _reject_warnings(caplog)
     _assert_no_secrets(caplog, coord)
 
@@ -774,7 +774,7 @@ async def test_refusal_without_refresh_is_a_plain_auth_failure(cause, caplog):
     assert coord._last_api_error == f"Authentication failed: {cause} [PGEAuthenticationError]"
     assert mgr.password_rejected is False
     assert coord.entry.data.get(CONF_PASSWORD_REJECTED) is not True
-    coord.hass.config_entries.flow.async_init.assert_awaited_once()
+    coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
     _assert_no_secrets(caplog, coord)
 
 

@@ -7,7 +7,7 @@ import time
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -1130,16 +1130,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._reauth_requested:
             return
         self._reauth_requested = True
-        self.hass.async_create_task(
-            self.hass.config_entries.flow.async_init(
-                DOMAIN,
-                context={
-                    "source": SOURCE_REAUTH,
-                    "entry_id": self.entry.entry_id,
-                },
-                data=dict(self.entry.data),
-            )
-        )
+        # Home Assistant's own path: it takes the entry's reauth lock, skips a
+        # second flow while one is open, and creates the repair issue.
+        self.entry.async_start_reauth(self.hass)
 
     async def _async_soft_fail_poll(
         self,
