@@ -24,6 +24,15 @@
 - A server error at PGE or at the login service during login is a connection failure. It no longer counts as an authentication failure, and it does not open a reauth prompt. Only a refused login (HTTP 401) is an authentication failure.
 - Token exchange and bill PDF requests move to the next API host on a server error. When every host has failed, the error names the real failure, for example "HTTP 503", instead of "probes: none".
 - Setup, reauth and Update credentials now show "Failed to connect to PGE API" during an outage. Before, they showed an unknown error and logged a traceback.
+- A 403 from PGE's token exchange or account discovery is a connection failure, and a 429 pauses logins for the time PGE asks (60 seconds if it does not say, at most 5 minutes). Neither opens a reauth prompt or moves to another API host. Before, it depended on whether the answer was JSON.
+- A host that fails account discovery is marked failed, and the login moves to the next API host.
+- The login service (Cognito) answering 403 or 429 now gets the password once. Before, a plain-text answer was retried up to five times, with the password each time. A 429 pauses logins; a 403 stops the login without a reauth prompt.
+- After a failover away from `api.portlandgeneral.com`, the integration waits 24 hours before trying it again, instead of trying it on the next login.
+- A 403 or 429 on a bill PDF stops the PDF downloads until the next sync. Before, every remaining bill tried every host and started its own retry wait.
+- Setup, reauth and Update credentials say "Too many sign-in attempts. Wait a few minutes and try again." for a rate limit, instead of an unknown error.
+- Rate-limit log lines name the service that answered (Cognito or PGE API).
+- During an outage the login service gets the password once: a server error is not retried, and the password is sent again only when the connection never opened. A login that fails this way stops a history download, the retry of failed days and a sync's correction pass, leaving the days to fetch later instead of logging in again for every day. The bill PDF sync stops too and records `unavailable`, instead of starting a retry wait for every bill.
+- A reauth prompt now opens through Home Assistant's own reauth path: one prompt at a time, plus the standard entry under Settings, Repairs, which the integration did not create before.
 
 **Statistics**
 - The integration no longer writes rows into the `sensor.pge_*` long-term statistics (Lifetime import, export, cost, compensation, outdoor temperature, and lifetime billed and payments). Home Assistant compiles them on its own from the sensors' states. They now move when a sync lands, not per PGE hour. State classes, statistic ids and entity ids do not change.
@@ -32,6 +41,9 @@
 - The Current day and Yesterday sensors (energy, cost, return and compensation) now report `last_reset`, the start of the Pacific day their value describes. Without it, Home Assistant added the drop at each day change (30 kWh, then 25 kWh) to their long-term sum as a decrease of 5 instead of starting a new day at 25 (#99).
 - Imports do less work. Outdoor temperature writes only the new hours instead of every stored hour after them. A sync no longer reads all stored history to find where to continue.
 - `pge_energy.reset_import_checkpoint` now forgets only usage import progress: imported and failed days, the backfill range and the sync status. It keeps the bill PDF index, the manual Peak Time Rebate schedule and detection state, the snapshots used at start, the login cooldown, the API host, the one-time clean-ups and the billing history progress. Before, it dropped them too: indexed bill PDFs answered 404 and were downloaded again, and a manual Peak Time Rebate schedule was lost (#87).
+- Each import is written once. The check after a write now waits until the recorder has saved it; before, it often read too early and wrote the rows a second time. A stuck recorder holds an import for at most a minute.
+- Hourly imports (the regular sync, the hourly history download and the retry of failed days) no longer save the integration's import state to disk before each write. Only daily and monthly imports still do. A recovery marker left by an earlier version is still repaired once at start.
+- The Account balance sensor reports the amount due, because the integration reads no separate balance field yet. The README and the data contract now say so.
 
 **Rates**
 - Time of Day and Basic rates now come from a dated rate list built into the integration. The integration no longer requests anything from portlandgeneral.com page-data addresses or assets.ctfassets.net for rates, and it no longer needs the `pypdf` package.
@@ -57,6 +69,8 @@
 - At a glance no longer queries the recorder each time any entity in Home Assistant changes. It reads again when a sync completes, a new day starts, the statement changes, or you switch accounts.
 - Chart expand buttons and chart view switches no longer act more than once after you switch accounts.
 - An expanded chart is redrawn with the new data when a sync completes.
+- An open panel keeps showing sync status and progress for an account after its integration entry reloads, for example after you save its settings.
+- After a sync completes, the Billing, bill explainer, solar and load-shift charts keep working expand buttons, and charts read after the sync show the new data.
 
 **Configure**
 - The Time of Day rate fields under Sync settings explain how an override works:
@@ -89,6 +103,8 @@
   - `tests/recorder/row_counter.py` counts the rows each import writes and reads;
   - `test_entity_statistics_collision.py` guards #35;
   - `test_redirects.py` and `test_host_server_errors.py` run against local servers that stand in for PGE and Cognito.
-- The mypy baseline is down to 51 known errors.
+- The import Store is saved only through `PGECoordinator.async_save_store`, which refuses once its coordinator is retired. A test fails on a new direct call to `async_save_import_state`.
+- A test still running after 120 s dumps every thread's stack (`faulthandler_timeout`), and the CI suite step stops after 15 minutes.
+- The mypy baseline is down to 43 known errors, and the frontend type baseline is empty.
 
-Tracked as #4, #6, #7, #8, #9, #20, #35, #38, #39, #50, #53, #57, #87, #99 and #102, and steps of #52.
+Tracked as #4, #6, #7, #8, #9, #20, #35, #38, #39, #50, #53, #57, #84, #87, #96, #99, #100, #102, #106, #107, #110, #113, #125 and #130, and steps of #52.
