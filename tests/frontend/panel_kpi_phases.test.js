@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { before, it } from "node:test";
+import { invalidateStatsCache } from "../../custom_components/pge_energy/frontend/data.js";
 
 let Panel;
 before(async () => {
@@ -98,4 +99,150 @@ it("phase 1 paints before a pending hero and phase 2 waits", async () => {
     await done;
   }
   assert.deepEqual(calls, ["entity", "hero", "full"]);
+});
+
+// Issue 53: Home Assistant calls the hass setter for every state change of any
+// entity. The recorder part of At a glance must run only when what it reads changed.
+function setterPanel() {
+  const reads = { recorder: 0, ws: 0 };
+  const states = {
+    "sensor.due": { state: "42.5" },
+    "sensor.yesterday": { state: "18.25" },
+    "sensor.bill_start": { state: "2026-10-01T07:00:00+00:00" },
+    "sensor.bill_end": { state: "2026-11-01T07:00:00+00:00" },
+    "sensor.latest": { state: "2026-12-02T07:00:00+00:00" },
+    "light.kitchen": { state: "off" },
+  };
+  const callWS = async () => { reads.ws += 1; return {}; };
+  const { panel, el } = kpiPanel(callWS);
+  panel._accounts[0].entity_ids = {
+    amount_due: "sensor.due",
+    yesterday_energy: "sensor.yesterday",
+    current_bill_start: "sensor.bill_start",
+    current_bill_end: "sensor.bill_end",
+    latest_interval: "sensor.latest",
+  };
+  panel._accounts.push({
+    entry_id: "b",
+    entity_ids: { amount_due: "sensor.due" },
+    statistic_ids: { consumption: "c2", cost: "k2", compensation: "comp2" },
+  });
+  Object.assign(panel, {
+    _loading: false, _primaryReady: true, _todBillReady: false, _kpiRecorder: null,
+    style: {}, getAttribute: () => "|light", toggleAttribute() {}, setAttribute() {},
+    _renderBillingPrograms: () => false, _renderSync() {}, _renderDiagnostics() {},
+    _billBounds: () => null, _schedulePresetProbe() {},
+  });
+  const read = Panel.prototype._readKpiRecorder;
+  panel._readKpiRecorder = function (...args) {
+    reads.recorder += 1;
+    return read.apply(this, args);
+  };
+  const push = (changes = {}) => {
+    const next = { ...panel._hass.states };
+    for (const [id, state] of Object.entries(changes)) next[id] = { state };
+    panel.hass = { states: next, callWS, themes: { darkMode: false } };
+  };
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  return { panel, el, reads, push, settle };
+}
+
+it("an unrelated state push makes no recorder call", async () => {
+  invalidateStatsCache();
+  const { panel, el, reads, push, settle } = setterPanel();
+  await panel._renderKpis();
+  assert.equal(reads.recorder, 1);
+  el.childElementCount = 1;
+  const ws = reads.ws;
+  push({ "light.kitchen": "on" });
+  push({ "light.kitchen": "off", "sensor.due": "40" });
+  await settle();
+  assert.equal(reads.recorder, 1);
+  assert.equal(reads.ws, ws);
+  // Entity tiles still follow the push.
+  assert.match(el.innerHTML, /40[.,]00/);
+});
+
+it("a change the recorder tiles depend on makes exactly one read", async () => {
+  invalidateStatsCache();
+  const { panel, reads, push, settle } = setterPanel();
+  await panel._renderKpis();
+  push({ "sensor.bill_end": "2026-11-02T07:00:00+00:00" });
+  push({ "light.kitchen": "on" });
+  await settle();
+  assert.equal(reads.recorder, 2);
+  push({ "sensor.latest": "2026-12-03T07:00:00+00:00" });
+  push({ "sensor.latest": "2026-12-03T07:00:00+00:00", "light.kitchen": "off" });
+  await settle();
+  assert.equal(reads.recorder, 3);
+  panel._activeEntryId = "b";
+  push();
+  push({ "light.kitchen": "on" });
+  await settle();
+  assert.equal(reads.recorder, 4);
+});
+
+it("a completed sync reads the recorder tiles again", async () => {
+  invalidateStatsCache();
+  const { panel, reads, push, settle } = setterPanel();
+  for (const name of ["_renderHero", "_renderLoadShapeGallery", "_renderInsights", "_renderLedgerCharts", "_renderTodGallery", "_renderWeatherMoney"]) {
+    panel[name] = async () => {};
+  }
+  panel._softGallery = (fn) => fn();
+  panel.shadowRoot.querySelectorAll = () => [];
+  await panel._renderKpis();
+  await panel._refreshGalleriesAfterSync();
+  await settle();
+  assert.equal(reads.recorder, 2);
+  push({ "light.kitchen": "on" });
+  await settle();
+  assert.equal(reads.recorder, 2);
+});
+
+it("a failed recorder read is retried only after a minute", async () => {
+  invalidateStatsCache();
+  const { panel, reads, push, settle } = setterPanel();
+  let fail = true;
+  panel._hass.callWS = async () => {
+    reads.ws += 1;
+    if (fail) throw new Error("recorder busy");
+    return {};
+  };
+  await panel._renderKpis();
+  assert.equal(reads.recorder, 1);
+  const callWS = panel._hass.callWS;
+  const pushWith = (changes) => {
+    push(changes);
+    panel._hass.callWS = callWS;
+  };
+  pushWith({ "light.kitchen": "on" });
+  await settle();
+  assert.equal(reads.recorder, 1);
+  const realNow = Date.now;
+  Date.now = () => realNow() + 61_000;
+  try {
+    fail = false;
+    pushWith({ "light.kitchen": "off" });
+    await settle();
+    assert.equal(reads.recorder, 2);
+    pushWith({ "light.kitchen": "on" });
+    await settle();
+    assert.equal(reads.recorder, 2);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+it("the entity paint does not wait for a recorder read", async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const { panel, el } = kpiPanel(() => gate.then(() => ({})));
+  const full = panel._renderKpis();
+  await panel._renderKpis({ recorder: false });
+  assert.match(el.innerHTML, /18[.,]25 kWh/);
+  assert.equal(el.attrs.get("aria-busy"), "true");
+  release();
+  el.childElementCount = 1;
+  await full;
+  assert.doesNotMatch(el.innerHTML, /kpi-pending/);
 });
