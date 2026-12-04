@@ -30,6 +30,18 @@ from custom_components.pge_energy.websocket import (
 from tests.loaded_entries import add_loaded_entry
 
 
+def _spec_hass() -> MagicMock:
+    """A ``hass`` limited to the real API, with only what these tests use.
+
+    ``data`` holds the dispatcher's targets; ``config_entries`` answers the
+    loaded-entry lookups through ``add_loaded_entry``.
+    """
+    hass = MagicMock(spec=HomeAssistant)
+    hass.data = {}
+    hass.config_entries = MagicMock()
+    return hass
+
+
 def _make_coordinator(hass, entry_id: str = "entry1") -> PGECoordinator:
     entry = MagicMock()
     entry.entry_id = entry_id
@@ -62,8 +74,7 @@ def _make_coordinator(hass, entry_id: str = "entry1") -> PGECoordinator:
 
 
 def test_async_setup_websocket_idempotent():
-    hass = MagicMock()
-    hass.data = {}
+    hass = _spec_hass()
     with patch("custom_components.pge_energy.websocket.websocket_api.async_register_command") as register:
         async_setup_websocket(hass)
         async_setup_websocket(hass)
@@ -164,8 +175,7 @@ def test_websocket_sync_subscribe_pushes_and_tears_down():
 )
 def test_websocket_lists_only_loaded_entries(state: ConfigEntryState):
     """An entry that is not loaded keeps its coordinator in runtime_data; the panel must not see it."""
-    hass = MagicMock()
-    hass.data = {}
+    hass = _spec_hass()
     live = _make_coordinator(hass, "entry1")
     gone = _make_coordinator(hass, "entry2")
     gone.retire()
@@ -229,8 +239,7 @@ def test_tod_enrolled_from_programs_snapshot_dataclass():
 
 def test_tod_payload_survives_programs_snapshot_dataclass():
     """Regression: treating ProgramsSnapshot as a dict crashed /pge (Unknown error)."""
-    hass = MagicMock()
-    hass.data = {}
+    hass = _spec_hass()
     coord = _make_coordinator(hass)
     coord.programs_snapshot = ProgramsSnapshot(time_of_day_enrolled=False)
     payload = _tod_payload(coord)
@@ -310,8 +319,7 @@ def _pushed_entry_ids(connection) -> list[list[str]]:
 
 
 def test_sync_subscription_moves_to_the_new_coordinator_on_reload():
-    hass = MagicMock()
-    hass.data = {}
+    hass = _spec_hass()
     old = _make_coordinator(hass, "entry1")
     add_loaded_entry(hass, old)
     connection = MagicMock()
@@ -349,8 +357,7 @@ def test_sync_subscription_moves_to_the_new_coordinator_on_reload():
 
 def test_setup_signal_moves_the_listener_even_without_an_unload_signal():
     """A second setup of the same entry id must not leave the old listener behind."""
-    hass = MagicMock()
-    hass.data = {}
+    hass = _spec_hass()
     old = _make_coordinator(hass, "entry1")
     add_loaded_entry(hass, old)
     connection = MagicMock()
@@ -365,8 +372,7 @@ def test_setup_signal_moves_the_listener_even_without_an_unload_signal():
 
 
 def test_sync_subscription_follows_an_entry_added_while_open():
-    hass = MagicMock()
-    hass.data = {}
+    hass = _spec_hass()
     first = _make_coordinator(hass, "entry1")
     add_loaded_entry(hass, first)
     connection = MagicMock()
@@ -386,8 +392,7 @@ def test_sync_subscription_follows_an_entry_added_while_open():
 
 
 def test_sync_subscription_drops_a_removed_entry():
-    hass = MagicMock()
-    hass.data = {}
+    hass = _spec_hass()
     first = _make_coordinator(hass, "entry1")
     second = _make_coordinator(hass, "entry2")
     add_loaded_entry(hass, first)
@@ -403,8 +408,7 @@ def test_sync_subscription_drops_a_removed_entry():
 
 
 def test_unsubscribe_removes_every_listener_and_ignores_later_signals():
-    hass = MagicMock()
-    hass.data = {}
+    hass = _spec_hass()
     first = _make_coordinator(hass, "entry1")
     second = _make_coordinator(hass, "entry2")
     add_loaded_entry(hass, first)
