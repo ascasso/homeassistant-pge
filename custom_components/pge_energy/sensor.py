@@ -583,96 +583,115 @@ class PGEHourlyCompensationSensor(PGEBaseEntity, SensorEntity):
         }
 
 
-class PGECurrentDayEnergySensor(PGEBaseEntity, SensorEntity):
+class _PacificDayTotalSensor(PGEBaseEntity, SensorEntity):
+    """A TOTAL sensor whose value is the sum of one Pacific day (fork issue 99).
+
+    Home Assistant's statistics compile adds ``new_state - old_state`` to the sum
+    of a ``total`` sensor, decreases included, unless ``last_reset`` changed:
+    then it starts a new cycle. These sensors drop at every day change (30 kWh
+    yesterday, 25 kWh the day after), so each reports the start of the Pacific
+    day its value sums, ``_day_offset`` days before the current Pacific day, and
+    no ``last_reset`` while it has no value.
+    """
+
+    _day_offset: int
+    _attr_state_class = SensorStateClass.TOTAL
+
+    def _day_sum(self, intervals: list[UsageInterval]) -> float | None:
+        raise NotImplementedError
+
+    @property
+    def native_value(self) -> float | None:
+        start, end = _pacific_day_bounds_utc(self._day_offset)
+        return self._day_sum(_intervals_in_range(self.coordinator.recent_intervals, start, end))
+
+    @property
+    def last_reset(self) -> datetime | None:
+        if self.native_value is None:
+            return None
+        return _pacific_day_bounds_utc(self._day_offset)[0]
+
+
+class PGECurrentDayEnergySensor(_PacificDayTotalSensor):
     _attr_name = "Current day energy"
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
     _attr_device_class = SensorDeviceClass.ENERGY
-    _attr_state_class = SensorStateClass.TOTAL
+    _day_offset = 0
     _attr_unique_id: str
 
     def __init__(self, coordinator: PGECoordinator, account_key: str) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{account_key}_current_day_energy"
 
-    @property
-    def native_value(self) -> float | None:
-        start, end = _pacific_day_bounds_utc(0)
-        return _sum_kwh(_intervals_in_range(self.coordinator.recent_intervals, start, end))
+    def _day_sum(self, intervals: list[UsageInterval]) -> float | None:
+        return _sum_kwh(intervals)
 
 
-class PGECurrentDayCostSensor(PGEBaseEntity, SensorEntity):
+class PGECurrentDayCostSensor(_PacificDayTotalSensor):
     _attr_name = "Current day cost"
     _attr_native_unit_of_measurement = "USD"
     _attr_device_class = SensorDeviceClass.MONETARY
-    _attr_state_class = SensorStateClass.TOTAL
+    _day_offset = 0
     _attr_unique_id: str
 
     def __init__(self, coordinator: PGECoordinator, account_key: str) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{account_key}_current_day_cost"
 
-    @property
-    def native_value(self) -> float | None:
-        start, end = _pacific_day_bounds_utc(0)
-        return _sum_cost(_intervals_in_range(self.coordinator.recent_intervals, start, end))
+    def _day_sum(self, intervals: list[UsageInterval]) -> float | None:
+        return _sum_cost(intervals)
 
 
-class PGEYesterdayEnergySensor(PGEBaseEntity, SensorEntity):
+class PGEYesterdayEnergySensor(_PacificDayTotalSensor):
     _attr_name = "Yesterday energy"
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
     _attr_device_class = SensorDeviceClass.ENERGY
-    _attr_state_class = SensorStateClass.TOTAL
+    _day_offset = 1
     _attr_unique_id: str
 
     def __init__(self, coordinator: PGECoordinator, account_key: str) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{account_key}_{ENTITY_UNIQUE_YESTERDAY_ENERGY}"
 
-    @property
-    def native_value(self) -> float | None:
-        start, end = _pacific_day_bounds_utc(1)
-        return _sum_kwh(_intervals_in_range(self.coordinator.recent_intervals, start, end))
+    def _day_sum(self, intervals: list[UsageInterval]) -> float | None:
+        return _sum_kwh(intervals)
 
 
-class PGEYesterdayReturnSensor(PGEBaseEntity, SensorEntity):
+class PGEYesterdayReturnSensor(_PacificDayTotalSensor):
     _attr_name = "Yesterday return"
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
     _attr_device_class = SensorDeviceClass.ENERGY
-    _attr_state_class = SensorStateClass.TOTAL
+    _day_offset = 1
     _attr_unique_id: str
 
     def __init__(self, coordinator: PGECoordinator, account_key: str) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{account_key}_{ENTITY_UNIQUE_YESTERDAY_RETURN}"
 
-    @property
-    def native_value(self) -> float | None:
-        start, end = _pacific_day_bounds_utc(1)
-        return _sum_return_kwh(_intervals_in_range(self.coordinator.recent_intervals, start, end))
+    def _day_sum(self, intervals: list[UsageInterval]) -> float | None:
+        return _sum_return_kwh(intervals)
 
 
-class PGEYesterdayCostSensor(PGEBaseEntity, SensorEntity):
+class PGEYesterdayCostSensor(_PacificDayTotalSensor):
     _attr_name = "Yesterday cost"
     _attr_native_unit_of_measurement = "USD"
     _attr_device_class = SensorDeviceClass.MONETARY
-    _attr_state_class = SensorStateClass.TOTAL
+    _day_offset = 1
     _attr_unique_id: str
 
     def __init__(self, coordinator: PGECoordinator, account_key: str) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{account_key}_{ENTITY_UNIQUE_YESTERDAY_COST}"
 
-    @property
-    def native_value(self) -> float | None:
-        start, end = _pacific_day_bounds_utc(1)
-        return _sum_cost(_intervals_in_range(self.coordinator.recent_intervals, start, end))
+    def _day_sum(self, intervals: list[UsageInterval]) -> float | None:
+        return _sum_cost(intervals)
 
 
-class PGEYesterdayCompensationSensor(PGEBaseEntity, SensorEntity):
+class PGEYesterdayCompensationSensor(_PacificDayTotalSensor):
     _attr_name = "Yesterday compensation"
     _attr_native_unit_of_measurement = "USD"
     _attr_device_class = SensorDeviceClass.MONETARY
-    _attr_state_class = SensorStateClass.TOTAL
+    _day_offset = 1
     _attr_unique_id: str
     _attr_entity_registry_enabled_default = False
 
@@ -680,10 +699,8 @@ class PGEYesterdayCompensationSensor(PGEBaseEntity, SensorEntity):
         super().__init__(coordinator)
         self._attr_unique_id = f"{account_key}_{ENTITY_UNIQUE_YESTERDAY_COMPENSATION}"
 
-    @property
-    def native_value(self) -> float | None:
-        start, end = _pacific_day_bounds_utc(1)
-        return _sum_compensation(_intervals_in_range(self.coordinator.recent_intervals, start, end))
+    def _day_sum(self, intervals: list[UsageInterval]) -> float | None:
+        return _sum_compensation(intervals)
 
 
 class PGELastUpdateSensor(PGEBaseEntity, SensorEntity):
