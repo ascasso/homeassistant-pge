@@ -28,6 +28,7 @@
       "invalid_auth": "Invalid authentication credentials",
       "mfa_unsupported": "This PGE account requires MFA, which is not supported",
       "captcha_unsupported": "PGE login requires CAPTCHA/device challenge, which is not supported",
+      "rate_limited": "Too many sign-in attempts. Wait a few minutes and try again.",
       "no_accounts": "No PGE accounts were discovered for this login",
       "account_not_found": "That account number was not found for this login. Check the number, or add a separate entry with different credentials.",
       "unknown": "Unexpected error"
@@ -146,6 +147,7 @@
       "invalid_auth": "Invalid authentication credentials",
       "mfa_unsupported": "This PGE account requires MFA, which is not supported",
       "captcha_unsupported": "PGE login requires CAPTCHA/device challenge, which is not supported",
+      "rate_limited": "Too many sign-in attempts. Wait a few minutes and try again.",
       "history_start_required": "History start date is required when mode is From start date",
       "invalid_history_start": "History start date must be YYYY-MM-DD",
       "api_host_invalid": "API host must be an https origin on the PGE API domain with no path, query, or credentials",

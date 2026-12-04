@@ -23,7 +23,7 @@ class PGEAuthorizationError(PGEError):
 
 
 class PGERateLimitError(PGEError):
-    """GraphQL HTTP 429 or Cognito InitiateAuth throttle / password-attempt lockout."""
+    """PGE API HTTP 429 (GraphQL, token exchange, bill PDF) or Cognito throttle / password-attempt lockout."""
 
     def __init__(self, message: str, *, retry_after: float | None = None) -> None:
         super().__init__(message)

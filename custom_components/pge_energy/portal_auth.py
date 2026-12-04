@@ -27,7 +27,7 @@ from .api_host import (
     redirect_failure,
     token_exchange_url,
 )
-from .billing_api import account_detail_list_params
+from .billing_api import _parse_retry_after, account_detail_list_params
 from .const import (
     COGNITO_RATE_LIMIT_DEFAULT_SECONDS,
     COGNITO_RATE_LIMIT_LOCKOUT_SECONDS,
@@ -223,13 +223,28 @@ def _classify_cognito_error(payload: dict[str, Any], *, auth_flow: str, status: 
         raise PGEAuthenticationError("PGE login not authorized")
 
 
+# Answers whose meaning does not depend on the body. Apigee adds 403 and 429
+# (fork issue 113); Cognito keeps a non-JSON 403 or 429 a connection error.
+_BODY_OPTIONAL = frozenset({401})
+_APIGEE_BODY_OPTIONAL = frozenset({401, 403, 429})
+
+
 async def _post_json(
     session: aiohttp.ClientSession,
     url: str,
     *,
     headers: dict[str, str],
     body: dict[str, Any] | None,
+    apigee: bool = False,
 ) -> tuple[int, dict[str, Any]]:
+    """POST and return the status and the JSON object.
+
+    A non-JSON answer is a connection error, except a 401, and for an Apigee
+    call (``apigee=True``) also a 403 and a 429: those are returned with an
+    empty payload when the body is not JSON. An Apigee 429 raises
+    ``PGERateLimitError`` here, so no caller fails over on it.
+    """
+    body_optional = _APIGEE_BODY_OPTIONAL if apigee else _BODY_OPTIONAL
     try:
         # Never follow a redirect: aiohttp would resend the body and the
         # ``idp_access_token`` header to whatever host ``Location`` names.
@@ -239,7 +254,13 @@ async def _post_json(
         async with session.post(url, **request_kwargs) as resp:
             if is_redirect(resp.status):
                 raise redirect_failure(resp, url)
-            if resp.status == 401:
+            if apigee and resp.status == 429:
+                delay = _parse_retry_after(resp.headers.get("Retry-After"))
+                raise PGERateLimitError(
+                    host_detail(f"PGE API rate-limited the login (HTTP 429, retry after {delay:.0f}s)", url),
+                    retry_after=delay,
+                )
+            if resp.status in body_optional:
                 # Return the body so Cognito can still map MFA, CAPTCHA, and lockout.
                 try:
                     payload = await resp.json(content_type=None)
@@ -292,14 +313,29 @@ async def _cognito_initiate_auth(
     raise PGEAuthenticationError("PGE Cognito login returned no AuthenticationResult")
 
 
+class _StayOnHostError(PGEConnectionError):
+    """A PGE host answered, but with a refusal or an application error.
+
+    Not a host failure: another host would give the same answer, so the
+    caller neither marks the host failed nor fails over.
+    """
+
+
 async def _apigee_exchange_id_token(
     session: aiohttp.ClientSession,
     id_token: str,
     resolver: ApiHostResolver | None = None,
+    *,
+    exclude: set[str] | None = None,
+    last_error: PGEConnectionError | None = None,
 ) -> tuple[str, datetime | None]:
+    """Exchange the Cognito ID token for an Apigee bearer.
+
+    ``exclude`` and ``last_error`` carry hosts that already failed in this
+    login, and that failure, from an earlier round (account discovery).
+    """
     resolver = resolver or get_resolver()
-    exclude: set[str] = set()
-    last_error: PGEConnectionError | None = None
+    exclude = set() if exclude is None else exclude
     for _attempt in range(MAX_AUTH_ATTEMPTS):
         try:
             origin = await resolver.acquire(session, exclude=exclude)
@@ -315,6 +351,7 @@ async def _apigee_exchange_id_token(
                 url,
                 headers={"idp_access_token": id_token},
                 body=None,
+                apigee=True,
             )
         except PGEConnectionError as exc:
             exclude.add(origin)
@@ -322,10 +359,14 @@ async def _apigee_exchange_id_token(
             last_error = exc
             continue
         classify_challenge(payload)
-        # _post_json returns a JSON body here, except on a 401.
+        # _post_json returns a JSON body here, except on a 401 or a 403.
         kind = classify_http(status, content_type="application/json")
         if kind is FailureClass.AUTH:
             raise PGEAuthenticationError(host_detail("PGE auth rejected (HTTP 401)", url))
+        if kind is FailureClass.FORBIDDEN:
+            # A WAF or gateway refusal, not a refused credential and not a dead
+            # host: stay on this host and never open reauth (fork issue 113).
+            raise _StayOnHostError(host_detail("PGE Apigee token exchange refused (HTTP 403)", url))
         if status >= 500:
             # A JSON 5xx is the host failing, the same as a non-JSON one.
             exclude.add(origin)
@@ -333,7 +374,7 @@ async def _apigee_exchange_id_token(
             last_error = PGEConnectionError(host_detail(f"PGE Apigee token exchange failed (HTTP {status})", url))
             continue
         if kind is FailureClass.APPLICATION:
-            raise PGEConnectionError(host_detail(f"PGE Apigee token exchange failed (HTTP {status})", url))
+            raise _StayOnHostError(host_detail(f"PGE Apigee token exchange failed (HTTP {status})", url))
         token = payload.get("access_token")
         if kind is not FailureClass.OK or not isinstance(token, str) or not token:
             raise PGEAuthenticationError(f"PGE Apigee token exchange failed (HTTP {status})")
@@ -343,14 +384,18 @@ async def _apigee_exchange_id_token(
 
 
 def _discovery_status_error(status: int, what: str, url: str) -> PGEAuthenticationError | PGEConnectionError:
-    """Error for a discovery answer of HTTP 400 or more.
+    """Error for a discovery answer of HTTP 400 or more (a 429 never gets here).
 
     Only a 401 says the bearer was refused. Any other status is PGE failing,
     so it is a connection error and never starts a reauth (fork issue 102).
+    A 5xx is a host failure; a 403 or a JSON 4xx is an answer from a live
+    host and keeps the login on it (fork issue 113).
     """
     if classify_http(status, content_type="application/json") is FailureClass.AUTH:
         return PGEAuthenticationError(f"{what} failed (HTTP {status})")
-    return PGEConnectionError(host_detail(f"{what} failed (HTTP {status})", url))
+    if status >= 500:
+        return PGEConnectionError(host_detail(f"{what} failed (HTTP {status})", url))
+    return _StayOnHostError(host_detail(f"{what} failed (HTTP {status})", url))
 
 
 def _account_number_last4(value: str) -> str:
@@ -487,7 +532,7 @@ async def _enumerate_accounts_via_detail_list(
     }
     request_headers = {**headers, "Authorization": f"Bearer {access_token}"}
     url = graphql_url(origin)
-    status, payload = await _post_json(session, url, headers=request_headers, body=body)
+    status, payload = await _post_json(session, url, headers=request_headers, body=body, apigee=True)
     classify_challenge(payload)
     if status >= 400:
         raise _discovery_status_error(status, "PGE account detail list", url)
@@ -518,11 +563,12 @@ async def _discover_accounts(
         "variables": {"params": None},
     }
     url = graphql_url(origin)
-    status, payload = await _post_json(session, url, headers=headers, body=body)
+    status, payload = await _post_json(session, url, headers=headers, body=body, apigee=True)
     classify_challenge(payload)
     if status >= 400:
-        # No failover: the bearer came from ``origin``, and a 401 from another
-        # host could read as a refused credential.
+        # Never sent to another host here: the bearer came from ``origin``, and
+        # a 401 from another host could read as a refused credential. A host
+        # failure is retried by ``_exchange_and_discover`` with a new bearer.
         raise _discovery_status_error(status, "PGE account discovery", url)
     if payload.get("errors"):
         raise PGEAuthenticationError("PGE account discovery GraphQL errors")
@@ -564,6 +610,40 @@ async def _discover_accounts(
         detail_error=detail_error,
     )
     return person_id, merged
+
+
+async def _exchange_and_discover(
+    session: aiohttp.ClientSession,
+    id_token: str,
+    resolver: ApiHostResolver,
+) -> tuple[str, datetime | None, str | None, list[str]]:
+    """Token exchange, then account discovery on the host that issued the bearer.
+
+    A host failure in discovery (no answer, a redirect, a 5xx, a non-JSON
+    body) marks that host failed and repeats the exchange on the next host,
+    so the bearer is only ever sent to the host that issued it (fork issue
+    113). A 401, 403, 429, or a JSON 4xx stays on the host and propagates.
+    """
+    exclude: set[str] = set()
+    last_error: PGEConnectionError | None = None
+    for _attempt in range(MAX_AUTH_ATTEMPTS):
+        access_token, expires_at = await _apigee_exchange_id_token(
+            session, id_token, resolver, exclude=exclude, last_error=last_error
+        )
+        origin = resolver.sticky
+        try:
+            person_id, account_ids = await _discover_accounts(session, access_token, origin)
+        except _StayOnHostError:
+            raise
+        except PGEConnectionError as exc:
+            if origin is None:
+                raise
+            exclude.add(origin)
+            resolver.mark_failure(origin, status=None)
+            last_error = exc
+            continue
+        return access_token, expires_at, person_id, account_ids
+    raise last_error or PGEConnectionError("PGE account discovery failed")
 
 
 async def _cognito_password_auth(
@@ -632,8 +712,7 @@ async def _complete_password_login(
         raise PGEAuthenticationError("PGE Cognito response missing IdToken")
 
     resolver = host_resolver or get_resolver()
-    access_token, expires_at = await _apigee_exchange_id_token(session, id_token, resolver)
-    person_id, account_ids = await _discover_accounts(session, access_token, resolver.sticky)
+    access_token, expires_at, person_id, account_ids = await _exchange_and_discover(session, id_token, resolver)
     return PortalAuthResult(
         access_token=access_token,
         encrypted_person_id=person_id,
@@ -660,8 +739,7 @@ async def _refresh_with_cognito_token(
     # RefreshToken is often omitted on REFRESH_TOKEN_AUTH; keep the prior credential.
     new_refresh = auth_result.get("RefreshToken")
     resolver = host_resolver or get_resolver()
-    access_token, expires_at = await _apigee_exchange_id_token(session, id_token, resolver)
-    person_id, account_ids = await _discover_accounts(session, access_token, resolver.sticky)
+    access_token, expires_at, person_id, account_ids = await _exchange_and_discover(session, id_token, resolver)
     return PortalAuthResult(
         access_token=access_token,
         encrypted_person_id=person_id,
