@@ -285,6 +285,8 @@ class _Chunk:
     ``complete`` days already count toward ``sync_progress.done``, so the bar
     and the stall watchdog move while the chunk collects; ``unwind`` takes them
     back when the chunk is dropped unimported (cancel, stall abort, timeout).
+    They stay listed while the chunk's import runs, so a cancel that lands
+    while it waits for ``import_lock`` or the marker save still takes them back.
     """
 
     resolution: UsageResolution
@@ -304,8 +306,12 @@ class _Chunk:
         self.windows += 1
 
     def unwind(self, coordinator: PGECoordinator) -> None:
-        if self.complete:
-            _note_progress(coordinator, -len(self.complete))
+        # A day an import completed (this chunk's, or another importer's
+        # meanwhile) keeps its count.
+        completed = set(coordinator.import_store.completed_local_dates)
+        pending = [iso for iso in self.complete if iso not in completed]
+        if pending:
+            _note_progress(coordinator, -len(pending))
         self.complete.clear()
 
 
@@ -327,14 +333,17 @@ async def _async_flush_chunk(
     if not chunk.intervals:
         chunk.unwind(coordinator)
         return BATCH_OK
-    intervals, days, complete = chunk.intervals, chunk.days, chunk.complete
-    chunk.intervals, chunk.days, chunk.complete, chunk.windows = [], [], [], 0
+    intervals, days, complete = chunk.intervals, chunk.days, list(chunk.complete)
+    chunk.intervals, chunk.days, chunk.windows = [], [], 0
+    # ``chunk.complete`` stays filled until the import settles: a cancel while
+    # the import waits reaches the tier's unwind with these days still listed.
     # Held for minutes: a poll or retry may complete one of these days with
     # newer data meanwhile; the transaction drops it under import_lock. Its
     # fetch already counted once in progress, and it stays counted.
     result = await _async_import_batch(
         hass, entry_id, coordinator, intervals, complete_days=complete, skip_completed_days=days
     )
+    chunk.complete.clear()
     # The transaction settled the days of an import that ran: cost ack
     # failures are failed, the rest complete.
     store = coordinator.import_store

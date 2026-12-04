@@ -286,3 +286,32 @@ async def test_days_completed_meanwhile_are_not_imported_again(monkeypatch, reco
     assert coord.import_store.dirty_from is None
     assert coord.import_store.failed_local_dates == []
     assert coord.sync_progress.done == 4  # counted once, when fetched
+
+
+@pytest.mark.asyncio
+async def test_cancel_while_the_chunk_import_waits_takes_back_its_progress(monkeypatch, recorder):
+    """A cancel that lands while the flush waits for import_lock unwinds the chunk's days."""
+    coord = _coordinator()
+    days = _days(4)
+    _fake_fetch(monkeypatch)
+
+    await coord.import_lock.acquire()  # a poll holds the lock
+    task = asyncio.create_task(_async_backfill_hourly(coord.hass, "entry1", coord, days[0], days[-1]))
+    for _ in range(200):
+        if coord.sync_progress.done == len(days):
+            break
+        await asyncio.sleep(0)
+    for _ in range(20):  # let the end-of-tier flush reach the lock
+        await asyncio.sleep(0)
+    assert coord.sync_progress.done == len(days)
+    assert not task.done()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    coord.import_lock.release()
+
+    assert recorder.calls == []
+    store = coord.import_store
+    assert store.completed_local_dates == []
+    assert store.dirty_from is None
+    assert coord.sync_progress.done == 0  # the next tier cannot count these days twice
