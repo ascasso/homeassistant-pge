@@ -46,7 +46,7 @@ Capture logs allowlist interval timestamps, kWh, amount, usage status, interval 
 
 ## When PGE moves their API
 
-Probe a host before sending an account token. POST `{origin}/pg-token-implicit-aws/token` with the public portal client id from `custom_components/pge_energy/const.py` and header `idp_access_token: probe`. HTTP 401 means the host is up. HTTP 502, 503, or 504, or a non-JSON body on another status, means it is down. Do not put a real access token in the probe.
+Probe a host before sending an account token. POST `{origin}/pg-token-implicit-aws/token` with the public portal client id from `custom_components/pge_energy/const.py` and header `idp_access_token: probe`. HTTP 401 means the host is up. HTTP 502, 503, or 504, a 3xx redirect, or a non-JSON body on another status, means it is down. Do not follow a redirect. Do not put a real access token in the probe.
 
 If the preferred host stays down, set `PGE_API_HOST` to an `https://` origin on `portlandgeneral.com`, or enter that origin under Configure, Sync settings, API host. `PGE_API_HOST_ALLOW_FOREIGN=1` accepts a host outside that domain and is unsupported.
 

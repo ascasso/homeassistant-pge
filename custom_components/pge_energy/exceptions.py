@@ -34,6 +34,14 @@ class PGEConnectionError(PGEError):
     pass
 
 
+class PGERedirectError(PGEConnectionError):
+    """A PGE or Cognito host answered with a 3xx redirect.
+
+    Redirects are never followed, because a credential would go with them. It
+    is a host failure, and a retry on the same host gets the same answer.
+    """
+
+
 class PGEGraphQLError(PGEError):
     def __init__(self, message: str, errors: list[dict] | None = None) -> None:
         super().__init__(message)

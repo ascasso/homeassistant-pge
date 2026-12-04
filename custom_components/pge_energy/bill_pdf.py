@@ -20,7 +20,14 @@ import aiohttp
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import aiohttp_client
 
-from .api_host import MAX_AUTH_ATTEMPTS, bill_pdf_url, host_detail, resolver_from_client
+from .api_host import (
+    MAX_AUTH_ATTEMPTS,
+    bill_pdf_url,
+    host_detail,
+    is_redirect,
+    redirect_failure,
+    resolver_from_client,
+)
 from .auth import PGEAuthManager
 from .bill_pdf_models import BillPdfFileRecord, BillPdfForm
 from .const import BILL_PDF_MAX_BYTES, BILL_PDF_URL_BASE, PGE_PORTAL_ORIGIN, PGE_PORTAL_REFERER
@@ -166,7 +173,13 @@ async def async_download_bill_pdf(
                 json=payload,
                 headers=headers,
                 timeout=DEFAULT_TIMEOUT,
+                allow_redirects=False,
             ) as resp:
+                if is_redirect(resp.status):
+                    exclude.add(origin)
+                    hosts.mark_failure(origin, status=resp.status)
+                    last_error = redirect_failure(resp, url)
+                    continue
                 if resp.status == 404:
                     return None
                 if resp.status == 401:

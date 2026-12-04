@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
 import aiohttp
 
@@ -29,7 +29,7 @@ from .const import (
     PGE_API_HOSTS,
     PGE_API_TOKEN_PATH,
 )
-from .exceptions import PGEConnectionError
+from .exceptions import PGEConnectionError, PGERedirectError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -189,6 +189,8 @@ def classify_http(
     - HTTP 429 stays on the current host and uses the existing rate-limit path.
     - HTTP 501 on the credential-free probe is not a dead host. On an
       authenticated call, HTTP 501 with a non-JSON body is a host failure.
+    - A 3xx redirect is a host failure. Requests never follow redirects
+      (``allow_redirects=False``), so a redirect is never a success.
     - A connect error, DNS failure, or timeout is a host failure. Those have
       no status code, so callers pass them in separately and do not use this
       function.
@@ -199,13 +201,64 @@ def classify_http(
         return FailureClass.FORBIDDEN
     if status == 429:
         return FailureClass.RATE_LIMIT
-    if status in (502, 503, 504):
+    if status in (502, 503, 504) or is_redirect(status):
         return FailureClass.HOST
     if status < 400:
         return FailureClass.OK
     if _body_is_json(content_type, body):
         return FailureClass.APPLICATION
     return FailureClass.HOST
+
+
+def is_redirect(status: int) -> bool:
+    """True for any 3xx answer. Callers send ``allow_redirects=False``."""
+    return 300 <= status < 400
+
+
+_HOSTNAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789.-")
+
+
+def redirect_target_host(location: str | None, request_url: str) -> str:
+    """Hostname a redirect points to; never its path or query.
+
+    A relative ``Location`` points at the host that answered. A missing or
+    unparsable header gives ``none`` or ``invalid``.
+    """
+    if not location:
+        return "none"
+    try:
+        host = urlsplit(urljoin(request_url, location.strip())).hostname
+    except ValueError:
+        return "invalid"
+    if not host or len(host) > 253 or not set(host) <= _HOSTNAME_CHARS:
+        return "invalid"
+    return host
+
+
+def log_redirect(response: Any, request_url: str, *, level: int = logging.WARNING) -> str:
+    """Log one refused redirect with the status and the target hostname only.
+
+    Returns the target hostname. The operator can pin it under Configure, API
+    host when it is PGE's new address. Nothing from the request is logged.
+    """
+    headers = getattr(response, "headers", None)
+    location = headers.get("Location") if headers is not None else None
+    target = redirect_target_host(location if isinstance(location, str) else None, request_url)
+    _LOGGER.log(
+        level,
+        "PGE request to %s answered HTTP %s with a redirect to %s; redirects are not followed",
+        public_hostname(request_url),
+        getattr(response, "status", "?"),
+        target,
+    )
+    return target
+
+
+def redirect_failure(response: Any, request_url: str) -> PGERedirectError:
+    """Log a refused redirect once and return the host failure to raise."""
+    target = log_redirect(response, request_url)
+    status = getattr(response, "status", "?")
+    return PGERedirectError(host_detail(f"HTTP {status} redirect to {target} not followed", request_url))
 
 
 def host_detail(detail: str, url_or_host: str) -> str:
@@ -225,8 +278,8 @@ def probe_is_alive(
 
     Listed hosts and an operator override use the loose check: HTTP 401 even
     when the body is text/plain, HTTP 400 with JSON, any 2xx, and HTTP 403,
-    429, or 501. Dead: HTTP 502, 503, 504, or a non-JSON body on any other
-    status.
+    429, or 501. Dead: any 3xx, HTTP 502, 503, 504, or a non-JSON body on any
+    other status.
 
     A guessed label uses ``strict``. Only HTTP 401 counts. A CDN or marketing
     site that answers 403 or 200 never receives a token. Timeouts are dead
@@ -237,7 +290,7 @@ def probe_is_alive(
         if status != 401:
             return False
         return _body_is_json(content_type, body)
-    if status in (502, 503, 504):
+    if status in (502, 503, 504) or is_redirect(status):
         return False
     if status in (401, 403, 429, 501) or status < 400:
         return True
@@ -423,8 +476,14 @@ class ApiHostResolver:
                 token_exchange_url(origin),
                 headers={"idp_access_token": PROBE_IDP_TOKEN},
                 timeout=timeout,
+                allow_redirects=False,
             ) as resp:
                 status = resp.status
+                if is_redirect(status):
+                    # A guessed label that redirects (to a marketing site, say)
+                    # is expected; only a listed host or the pin is worth a warning.
+                    trusted = self.is_trusted_origin(origin)
+                    log_redirect(resp, token_exchange_url(origin), level=logging.WARNING if trusted else logging.DEBUG)
                 raw = await resp.read()
                 text = raw.decode("utf-8", errors="replace")[:300]
                 strict = origin not in self.origins and origin != self._override
