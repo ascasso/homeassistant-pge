@@ -17,6 +17,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -28,7 +29,7 @@ from homeassistant.core import HomeAssistant
 
 from custom_components.pge_energy import bill_pdf, bill_pdf_sync, portal_auth
 from custom_components.pge_energy.api import PGEApiClient
-from custom_components.pge_energy.api_host import PROBE_IDP_TOKEN, ApiHostResolver
+from custom_components.pge_energy.api_host import PREFERRED_RECHECK_SECONDS, PROBE_IDP_TOKEN, ApiHostResolver
 from custom_components.pge_energy.auth import PGEAuthManager
 from custom_components.pge_energy.bill_pdf_models import BillPdfForm
 from custom_components.pge_energy.billing_api import PGEBillingApiClient
@@ -42,6 +43,7 @@ from custom_components.pge_energy.const import (
     PGE_API_TOKEN_PATH,
 )
 from custom_components.pge_energy.exceptions import (
+    RATE_LIMIT_COGNITO,
     PGEAuthenticationError,
     PGEConnectionError,
     PGERateLimitError,
@@ -823,3 +825,231 @@ def test_rate_limited_has_text_in_every_shipped_translation() -> None:
         strings = json.loads(path.read_text())
         assert strings["config"]["error"]["rate_limited"]
         assert strings["options"]["error"]["rate_limited"]
+
+
+# -- Fork issue 125: after a discovery failover, the sick host is not tried again at once --
+
+
+async def test_after_a_discovery_failover_the_next_login_stays_on_the_other_host(
+    hosts: Any, session: aiohttp.ClientSession
+) -> None:
+    # The sick host's token route works (so its probe passes); its GraphQL fails.
+    sick = await hosts(_login_host(_text(503)))
+    healthy = await hosts(_login_host(_account_info))
+    clock = {"now": 1_000_000.0}
+    resolver = ApiHostResolver(origins=(sick.origin, healthy.origin), now=lambda: clock["now"])
+    one_login = [PGE_API_TOKEN_PATH, PGE_API_GRAPHQL_PATH]
+
+    await _complete(session, resolver)
+    assert sick.seen == one_login
+    assert healthy.seen == one_login
+    assert resolver.sticky == healthy.origin
+
+    clock["now"] += 60
+    result = await _complete(session, resolver)
+
+    # Before the fix, the preferred-host recheck ran at once: its probe passed,
+    # the login went back to the sick host and failed over again.
+    assert result.account_ids == ["1111111111"]
+    assert sick.seen == one_login
+    assert healthy.seen == one_login * 2
+    assert resolver.sticky == healthy.origin
+
+    # The documented 24-hour recheck still returns to the preferred host.
+    clock["now"] += PREFERRED_RECHECK_SECONDS
+    await _complete(session, resolver)
+    assert sick.seen == one_login * 2
+    assert healthy.seen == one_login * 3
+    assert resolver.sticky == healthy.origin
+
+
+# -- Fork issue 125: a Cognito 403 or 429 is read by status and sends the password once --
+
+
+def _forbidden_exception(_request: web.Request) -> web.StreamResponse:
+    return web.json_response(
+        {"__type": "ForbiddenException", "message": "Request not allowed due to WAF block."},
+        status=403,
+        content_type="application/x-amz-json-1.1",
+    )
+
+
+# (status, answer, expected retry_after of a 429)
+_COGNITO_REFUSALS = [
+    (403, _status(403, as_json=False), None),
+    (403, _forbidden_exception, None),
+    (429, _status(429, as_json=False, retry_after="30"), 30.0),
+    (429, _status(429, as_json=True), 60.0),
+]
+_COGNITO_REFUSAL_IDS = ["403-text", "403-forbidden-exception", "429-text", "429-json"]
+
+
+@pytest.fixture
+async def cognito_retrying(hosts: Any, monkeypatch: pytest.MonkeyPatch) -> Callable[[Responder], Any]:
+    """A local Cognito with the connection retries left on (their sleeps are skipped).
+
+    So a refusal that were still read as a connection error would be sent
+    again, and the request count shows it.
+    """
+
+    async def start(respond: Responder) -> _Cognito:
+        flows: list[str] = []
+
+        def record(request: web.Request) -> web.StreamResponse:
+            flows.append(json.loads(request["body"])["AuthFlow"])
+            return respond(request)
+
+        host = await hosts(record)
+        monkeypatch.setattr(portal_auth, "COGNITO_URL", f"{host.origin}/")
+        monkeypatch.setattr(portal_auth, "asyncio", SimpleNamespace(sleep=AsyncMock()))
+        return _Cognito(host, flows)
+
+    return start
+
+
+def _assert_cognito_refusal(caught: pytest.ExceptionInfo[Exception], status: int, retry_after: float | None) -> None:
+    # Neither proves the password wrong, so neither can open reauth.
+    assert not isinstance(caught.value, PGEAuthenticationError)
+    if status == 429:
+        assert isinstance(caught.value, PGERateLimitError)
+        assert caught.value.retry_after == retry_after
+        assert caught.value.service == RATE_LIMIT_COGNITO
+    else:
+        assert isinstance(caught.value, PGEConnectionError)
+    assert f"HTTP {status}" in str(caught.value)
+
+
+@pytest.mark.parametrize(("status", "respond", "retry_after"), _COGNITO_REFUSALS, ids=_COGNITO_REFUSAL_IDS)
+async def test_cognito_403_or_429_sends_the_password_once(
+    cognito_retrying: Any,
+    caplog: pytest.LogCaptureFixture,
+    status: int,
+    respond: Responder,
+    retry_after: float | None,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    idp = await cognito_retrying(respond)
+    rejected = MagicMock()
+
+    with pytest.raises(Exception) as caught:
+        await portal_auth.async_login_or_refresh(
+            email=EMAIL, password="pw-SENTINEL", refresh_credential=REFRESH, on_password_rejected=rejected
+        )
+
+    _assert_cognito_refusal(caught, status, retry_after)
+    # One password request: no retry, and no refresh behind the same firewall.
+    assert idp.flows == ["USER_PASSWORD_AUTH"]
+    rejected.assert_not_called()
+    assert "refused the password login" not in caplog.text
+    assert "pw-SENTINEL" not in caplog.text
+
+
+@pytest.mark.parametrize(("status", "respond", "retry_after"), _COGNITO_REFUSALS, ids=_COGNITO_REFUSAL_IDS)
+async def test_cognito_403_or_429_on_the_refresh_step_is_read_the_same_way(
+    cognito_retrying: Any, status: int, respond: Responder, retry_after: float | None
+) -> None:
+    idp = await cognito_retrying(respond)
+
+    with pytest.raises(Exception) as caught:
+        await portal_auth.async_login_or_refresh(email=EMAIL, password=None, refresh_credential=REFRESH)
+
+    _assert_cognito_refusal(caught, status, retry_after)
+    assert idp.flows == ["REFRESH_TOKEN_AUTH"]
+
+
+async def test_cognito_429_retry_after_is_capped(cognito_retrying: Any) -> None:
+    await cognito_retrying(_status(429, as_json=False, retry_after="9999"))
+
+    with pytest.raises(PGERateLimitError) as caught:
+        await portal_auth.async_login_or_refresh(email=EMAIL, password="pw-SENTINEL", refresh_credential=None)
+
+    assert caught.value.retry_after == 300.0
+
+
+@pytest.mark.parametrize(("status", "respond", "retry_after"), _COGNITO_REFUSALS, ids=_COGNITO_REFUSAL_IDS)
+async def test_cognito_403_or_429_soft_fails_the_poll_without_reauth(
+    cognito_retrying: Any,
+    caplog: pytest.LogCaptureFixture,
+    status: int,
+    respond: Responder,
+    retry_after: float | None,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    idp = await cognito_retrying(respond)
+    mgr = _manager()
+    coord = _coordinator(mgr)
+    prior = _retain(coord)
+
+    data = await _poll(coord)
+
+    assert idp.flows == ["USER_PASSWORD_AUTH"]
+    assert data["stale"] is True
+    assert data["intervals"] == prior
+    coord.hass.config_entries.flow.async_init.assert_not_called()
+    assert coord._reauth_requested is False
+    assert mgr.password_rejected is False
+    assert coord.entry.data.get("password_rejected") is not True
+    assert "Authentication failed" not in (coord._last_api_error or "")
+    assert EMAIL not in caplog.text
+    if retry_after is not None:
+        assert 0 < mgr.cognito_rate_limit_remaining_seconds() <= retry_after
+        # Item 4: the log names the service that sent the 429.
+        assert (coord._last_api_error or "").startswith("Cognito rate limited:")
+        assert "after a Cognito rate limit" in caplog.text
+        # The cooldown holds the next poll back without a Cognito request.
+        await _poll(coord)
+        assert idp.flows == ["USER_PASSWORD_AUTH"]
+    else:
+        assert mgr.cognito_rate_limit_remaining_seconds() == 0
+
+
+# -- Fork issue 125: a bill PDF 403 stops the PDF sync like a 429 --
+
+
+async def test_bill_pdf_403_stops_the_sync_and_keeps_what_it_has(
+    hosts: Any, session: aiohttp.ClientSession, tmp_path: Any
+) -> None:
+    refusing = await hosts(_status(403, as_json=False))
+    other = await hosts(lambda _request: web.Response(body=PDF, content_type="application/pdf"))
+    hass = _pdf_hass(tmp_path)
+    coordinator = _pdf_coordinator(
+        {"include_billing": True, "download_bill_pdfs": True, "bill_pdf_retention": "all_imported"}
+    )
+    _pdf_index(coordinator, OLD)
+    await _pdf_retain(hass, coordinator, OLD)
+    _pdf_index(coordinator, NEW, "2026-08-13")
+    coordinator.auth_manager = _auth(_resolver(refusing.origin, other.origin))
+
+    with patch.object(bill_pdf.aiohttp_client, "async_get_clientsession", return_value=session):
+        stats = await bill_pdf_sync.async_sync_bill_pdfs(hass, coordinator)
+
+    # One request on the host that refused, then the sync stopped: no request
+    # per remaining bill, and no failover.
+    assert refusing.seen == [PGE_API_BILL_PDF_PATH]
+    assert other.seen == []
+    assert stats["failed"] == 1
+    assert coordinator.import_store.bill_pdf_last_error == "forbidden"
+    # No retry wait was recorded, so the next sync tries again.
+    assert all(not e.attempts_by_form for e in coordinator.import_store.bill_pdf_index.values())
+    assert _pdf_on_disk(tmp_path) == [f"{OLD}_detailed.pdf"]
+
+
+# -- Fork issue 125: a PGE API 429 at login is not logged as a Cognito one --
+
+
+async def test_pge_api_429_at_login_names_the_pge_api(hosts: Any, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    limited = await hosts(_status(429, as_json=False))
+    mgr = _manager()
+    mgr.host_resolver = _resolver(limited.origin)
+    coord = _coordinator(mgr)
+    _retain(coord)
+
+    cognito = AsyncMock(return_value={"IdToken": ID_TOKEN, "RefreshToken": "synthetic-refresh"})
+    with patch.object(portal_auth, "_cognito_password_auth", cognito):
+        await _poll(coord)
+
+    assert (coord._last_api_error or "").startswith("PGE API rate limited:")
+    assert "after a PGE API rate limit" in caplog.text
+    assert "Cognito" not in caplog.text
+    assert EMAIL not in caplog.text

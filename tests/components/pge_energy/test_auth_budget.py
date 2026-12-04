@@ -167,7 +167,7 @@ async def test_budget_and_cooldown_warnings_do_not_name_the_login(clock, caplog)
     warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
     assert any("PGE rejected a token obtained" in message for message in warnings)
     assert any("pausing logins" in message for message in warnings)
-    assert any("rate-limit cooldown until" in message for message in warnings)
+    assert any("login cooldown until" in message for message in warnings)
     logged = caplog.text.lower()
     assert "owner.name" not in logged
     assert "example.com" not in logged

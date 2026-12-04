@@ -346,6 +346,8 @@ def _coordinator(mgr: PGEAuthManager, *, data: dict | None = None) -> PGECoordin
         return task
 
     hass.async_create_task = MagicMock(side_effect=_schedule)
+    # The login cooldown save is not under test; close it so it is not left unawaited.
+    hass.async_create_background_task = MagicMock(side_effect=lambda coro, **_kwargs: coro.close())
     hass.config_entries.flow.async_init = AsyncMock()
     coord = PGECoordinator(hass, entry, mgr, MagicMock())
     # The record of parked totals is built: these tests are not about its migration.

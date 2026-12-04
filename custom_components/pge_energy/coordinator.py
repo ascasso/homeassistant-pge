@@ -1363,9 +1363,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 hard_exc=exc,
             )
         except PGERateLimitError as exc:
-            # Cognito throttle / password-attempt lockout — retain sensors, no reauth.
+            # Login rate limit (Cognito or PGE API) or its cooldown — retain sensors, no reauth.
             return await self._async_soft_fail_poll(
-                f"Cognito rate limited: {exc}",
+                f"{exc.service} rate limited: {exc}" if exc.service else f"Rate limited: {exc}",
                 tracking=tracking,
                 auth_failed=False,
                 hard_exc=exc,
