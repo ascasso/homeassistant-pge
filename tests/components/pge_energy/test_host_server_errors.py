@@ -744,10 +744,7 @@ async def test_bill_pdf_429_stops_the_sync_and_keeps_what_it_has(
     _pdf_index(coordinator, NEW, "2026-08-13")
     coordinator.auth_manager = _auth(_resolver(limited.origin))
 
-    with (
-        patch.object(bill_pdf.aiohttp_client, "async_get_clientsession", return_value=session),
-        patch.object(bill_pdf_sync, "async_save_import_state", AsyncMock()),
-    ):
+    with patch.object(bill_pdf.aiohttp_client, "async_get_clientsession", return_value=session):
         stats = await bill_pdf_sync.async_sync_bill_pdfs(hass, coordinator)
 
     # One request, then the sync stopped: no sweep per remaining bill.
