@@ -52,7 +52,10 @@ jobs:
           key: mypy-${{ runner.os }}-${{ hashFiles('requirements_test.txt', 'pyproject.toml') }}-${{ hashFiles('custom_components/**/*.py') }}
           restore-keys: |
             mypy-${{ runner.os }}-${{ hashFiles('requirements_test.txt', 'pyproject.toml') }}-
+      # The suite step takes about a minute. A hang fails here instead of
+      # running into the 6-hour job default (fork issue 110).
       - name: Full test suite
+        timeout-minutes: 15
         run: bash scripts/run_tests.sh
 
   # The compiler comes from npm at run time (`npx`), so this check is not part of scripts/run_tests.sh, which
