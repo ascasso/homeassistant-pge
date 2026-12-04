@@ -165,6 +165,13 @@ async def async_load_panel_settings(hass: HomeAssistant) -> PanelSettings:
     return normalize_panel_settings(raw, strict=False)
 
 
+async def async_remove_panel_settings(hass: HomeAssistant) -> None:
+    """Delete the domain panel Store; called when the last entry is removed."""
+    store = _get_store(hass)
+    hass.data.pop(PANEL_STORE_DATA_KEY, None)
+    await store.async_remove()
+
+
 async def async_save_panel_settings(hass: HomeAssistant, settings: PanelSettings) -> None:
     """Persist normalized panel settings to the domain Store."""
     store = _get_store(hass)

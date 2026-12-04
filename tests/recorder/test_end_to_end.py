@@ -77,6 +77,7 @@ from custom_components.pge_energy.auth import generate_stable_account_key
 from custom_components.pge_energy.const import DOMAIN, VERSION
 from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
 from custom_components.pge_energy.diagnostics import async_get_config_entry_diagnostics
+from custom_components.pge_energy.panel_settings import PanelSettings, async_save_panel_settings
 from custom_components.pge_energy.websocket import websocket_sync_subscribe
 from tests.recorder.pge_fake_backend import (
     API_HOST,
@@ -860,8 +861,13 @@ async def test_three_reloads_in_a_row_log_one_reload_loop_error(
     await async_wait_recording_done(hass)
 
 
-async def test_remove_entry_clears_its_statistics(e2e: EndToEnd) -> None:
+async def test_remove_entry_clears_its_statistics(e2e: EndToEnd, hass_storage: dict[str, Any]) -> None:
     hass, entry = e2e.hass, e2e.entry
+    import_state_key = f"{DOMAIN}.import_state.{entry.entry_id}"
+    panel_key = f"{DOMAIN}.panel"
+    await async_save_panel_settings(hass, PanelSettings(show_sidebar=False))
+    assert import_state_key in hass_storage
+    assert panel_key in hass_storage
     sensor_id = e2e.entity_id("sensor", "energy")
     assert await _statistics(hass, _external("consumption"))
     # Home Assistant's own compile of the Lifetime import sensor: the 19:55
@@ -881,4 +887,8 @@ async def test_remove_entry_clears_its_statistics(e2e: EndToEnd) -> None:
         assert await _statistics(hass, _external(suffix)) == [], suffix
     # The entity statistics belong to Home Assistant's sensor and stay.
     assert await _statistics(hass, sensor_id) == compiled
+    # The entry's import state goes with it, and the last entry takes the
+    # panel settings, so a new install starts with the sidebar link shown.
+    assert import_state_key not in hass_storage
+    assert panel_key not in hass_storage
     assert _pending_pge_tasks() == []

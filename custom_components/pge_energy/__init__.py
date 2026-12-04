@@ -9,7 +9,7 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.components import persistent_notification
-from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.config_entries import SOURCE_IGNORE, ConfigEntry, ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
@@ -79,6 +79,7 @@ from .options import (
     resolve_history_bounds,
 )
 from .panel import async_setup_panel, async_teardown_panel
+from .panel_settings import async_remove_panel_settings
 from .ptr_events import validate_ptr_event_window
 from .statistics import (
     async_clear_entry_statistics,
@@ -86,7 +87,7 @@ from .statistics import (
     async_migrate_signed_usage_split,
     setup_statistics_sensors,
 )
-from .store import async_flush_import_state, discard_store_cache
+from .store import async_flush_import_state, async_remove_import_state, discard_store_cache
 from .tariff_cleanup import async_remove_legacy_tariff_store
 from .time_util import iter_local_days, parse_pacific_bound, today_local
 from .websocket import async_announce_entry_setup, async_announce_entry_unloaded, async_setup_websocket
@@ -924,14 +925,30 @@ async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Purge this entry's external statistics so delete/re-add does not orphan history."""
+    """Remove what this entry left: its external statistics and its import-state file.
+
+    The last entry also takes the domain panel settings with it, so a later
+    install starts from the defaults (a hidden sidebar link would otherwise
+    stay hidden). Bill PDFs on disk are kept (``SECURITY.md``). Each step
+    soft-fails: removal of the entry must succeed.
+    """
     _cancel_post_setup_resume(entry.entry_id)
     clear_refresh_admission(entry.entry_id)
     _UPDATE_LISTENER_GENERATION.pop(entry.entry_id, None)
     account_key = entry.data.get(CONF_ACCOUNT_KEY)
-    if not account_key:
-        return
-    await async_clear_entry_statistics(hass, str(account_key))
+    if account_key:
+        await async_clear_entry_statistics(hass, str(account_key))
+    await async_remove_import_state(hass, entry.entry_id)
+    others = [
+        other
+        for other in hass.config_entries.async_entries(DOMAIN)
+        if other.entry_id != entry.entry_id and other.source != SOURCE_IGNORE
+    ]
+    if not others:
+        try:
+            await async_remove_panel_settings(hass)
+        except Exception as exc:  # noqa: BLE001 - removal of the entry must still succeed
+            _LOGGER.warning("Could not delete the PGE panel settings: %s", exc)
 
 
 async def _async_post_setup_body(

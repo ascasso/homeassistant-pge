@@ -35,6 +35,7 @@ from custom_components.pge_energy.store import (
     ImportStoreData,
     async_flush_import_state,
     async_load_import_state,
+    async_remove_import_state,
     async_save_import_state,
     discard_store_cache,
     reset_import_progress,
@@ -83,6 +84,9 @@ class _FakeStore:
 
     async def async_load(self):
         return self.saves[-1] if self.saves else None
+
+    async def async_remove(self):
+        self.saves.append(None)
 
 
 @pytest.fixture(autouse=True)
@@ -1064,3 +1068,46 @@ def test_only_the_coordinator_saves_the_import_store():
         if path.name != "store.py" and (refs := _save_references(ast.parse(path.read_text())))
     }
     assert found == {"coordinator.py": ["import", "async_save_store"]}
+
+
+async def test_removal_deletes_the_file_after_a_running_write(held_store, monkeypatch):
+    """A write still running at removal lands first; the delete comes after it."""
+    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 5.0)
+    hass = _FakeHass()
+    data = ImportStoreData(account_key="k", sync_done=1)
+    first = asyncio.ensure_future(async_save_import_state(hass, "entry1", data, critical=True))
+    await asyncio.sleep(0.01)  # the write holds the lock
+    data.sync_done = 2
+    await async_save_import_state(hass, "entry1", data, critical=False)  # debounce timer
+
+    removal = asyncio.ensure_future(async_remove_import_state(hass, "entry1"))
+    await asyncio.sleep(0.01)
+    assert not removal.done()  # waits behind the running write
+    held_store.release.set()
+    assert await removal is True
+    await first
+    await asyncio.sleep(0.05)  # past the cancelled debounce
+
+    # The running write landed, then the file was deleted; nothing wrote after it.
+    assert held_store.saves[-1] is None
+    assert held_store.order == ["start:1", "done:1"]
+    assert "entry1" not in store_mod._SAVE_STATES
+    assert "entry1" not in store_mod._STORES
+
+
+async def test_removal_leaves_the_file_when_a_write_stalls(held_store, caplog):
+    hass = _FakeHass()
+    data = ImportStoreData(account_key="k", sync_done=1)
+    with pytest.raises(TimeoutError):
+        await async_save_import_state(hass, "entry1", data, critical=True)
+
+    assert await async_remove_import_state(hass, "entry1") is False
+    assert "left the file of removed entry" in caplog.text
+    assert None not in held_store.saves
+    held_store.release.set()
+    await _drain()
+
+
+async def test_removal_with_no_state_in_memory_deletes_the_file(patched_store):
+    assert await async_remove_import_state(_FakeHass(), "entry1") is True
+    assert patched_store.saves == [None]

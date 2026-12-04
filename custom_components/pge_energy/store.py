@@ -367,6 +367,41 @@ def discard_store_cache(entry_id: str) -> None:
     pending.add_done_callback(_release)
 
 
+async def async_remove_import_state(hass: HomeAssistant, entry_id: str) -> bool:
+    """Delete the entry's import-state file when the entry is removed.
+
+    Runs after unload, so the coordinator is retired and no new save can land.
+    A write still running finishes first: the file is deleted under the same
+    per-entry lock, so that write cannot bring the file back. A write still
+    queued finds nothing to write. True when the file is gone; False when a
+    stalled write held the lock past one timeout window or the delete failed,
+    and the file stays.
+    """
+    state = _SAVE_STATES.get(entry_id)
+    if state is not None:
+        if state.timer is not None and not state.timer.done():
+            state.timer.cancel()
+        state.data = None
+        state.retiring = None
+        try:
+            await asyncio.wait_for(state.lock.acquire(), timeout=IMPORT_STATE_SAVE_TIMEOUT)
+        except TimeoutError:
+            _LOGGER.warning("PGE import state write still in flight; left the file of removed entry %s", entry_id[:8])
+            return False
+    try:
+        await _store_for_entry(hass, entry_id).async_remove()
+    except Exception as exc:  # noqa: BLE001 - removal of the entry must still succeed
+        _LOGGER.warning("Could not delete the import state of removed entry %s: %s", entry_id[:8], exc)
+        return False
+    finally:
+        _STORES.pop(entry_id, None)
+        if state is not None:
+            state.lock.release()
+            if _SAVE_STATES.get(entry_id) is state and _pending_write(state) is None:
+                _SAVE_STATES.pop(entry_id, None)
+    return True
+
+
 def import_state_backoff_remaining(entry_id: str) -> float:
     """Seconds automatic poll/backfill should wait before touching a stalled write."""
     state = _SAVE_STATES.get(entry_id)
