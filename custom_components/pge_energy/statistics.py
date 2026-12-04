@@ -819,6 +819,10 @@ async def _async_get_stats_map(
     return mapped
 
 
+_ANCHOR_FLOOR = datetime(2019, 1, 1, tzinfo=UTC)
+_ANCHOR_LOOKBACKS: tuple[timedelta | None, ...] = (timedelta(days=1), timedelta(days=40), None)
+
+
 async def _async_anchor_sum(
     hass: HomeAssistant,
     statistic_id: str,
@@ -835,14 +839,18 @@ async def _async_anchor_sum(
     if last_start < changed_from:
         return last_sum
 
-    # Otherwise load [epoch_floor, changed_from) and take the latest predecessor.
-    lookback_start = datetime(2019, 1, 1, tzinfo=UTC)
-    existing = await _async_get_stats_map(hass, statistic_id, lookback_start, changed_from)
-    predecessors = [s for s in existing if s < changed_from]
-    if not predecessors:
-        return 0.0
-    last_pred = max(predecessors)
-    return float(existing[last_pred]["sum"])
+    # Otherwise look back in growing windows ending at changed_from, so a poll
+    # does not read all stored history. 40 days covers a MONTHLY total on the
+    # 1st followed by an empty month; the last window is the whole history.
+    for lookback in _ANCHOR_LOOKBACKS:
+        lookback_start = _ANCHOR_FLOOR if lookback is None else max(_ANCHOR_FLOOR, changed_from - lookback)
+        existing = await _async_get_stats_map(hass, statistic_id, lookback_start, changed_from)
+        predecessors = [s for s in existing if s < changed_from]
+        if predecessors:
+            return float(existing[max(predecessors)]["sum"])
+        if lookback_start == _ANCHOR_FLOOR:
+            break
+    return 0.0
 
 
 async def async_wait_recorder_queue(hass: HomeAssistant) -> None:
@@ -1795,36 +1803,19 @@ async def _async_import_temperature_overlay(
 ) -> set[str]:
     """Upsert PGE outdoor temperature (°F). Mean-only; no cumulative sum.
 
+    Only the incoming rows are written: no later row depends on them, so the
+    stored rows after them are neither read nor rewritten.
+
     Returns Pacific local dates whose ack failed (empty on success / no data).
     """
-    temp_intervals = [iv for iv in intervals if iv.temperature is not None]
-    if not temp_intervals:
+    overlay = {iv.start.astimezone(UTC): float(iv.temperature) for iv in intervals if iv.temperature is not None}
+    if not overlay:
         return set()
 
     temp_id = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_TEMPERATURE)
-    changed_from = min(iv.start for iv in temp_intervals).astimezone(UTC)
-    changed_to = max(iv.start for iv in temp_intervals).astimezone(UTC)
-    last = await _async_get_last_stats(hass, temp_id)
-    suffix_end = changed_to
-    if last and last[1] is not None and last[1] > suffix_end:
-        suffix_end = last[1]
-
-    existing = await _async_get_stats_map(
-        hass,
-        temp_id,
-        changed_from,
-        suffix_end + timedelta(hours=1),
-    )
-    overlay = {iv.start.astimezone(UTC): float(iv.temperature) for iv in temp_intervals if iv.temperature is not None}
-    starts = sorted(set(existing) | set(overlay))
-    stats: list[dict] = []
-    for start in starts:
-        if start < changed_from:
-            continue
-        value = overlay[start] if start in overlay else float(existing[start]["state"])
-        stats.append(_mean_stat_row(start, value))
-    if not stats:
-        return set()
+    changed_from = min(overlay)
+    changed_to = max(overlay)
+    stats = [_mean_stat_row(start, overlay[start]) for start in sorted(overlay)]
     temp_meta = _build_temperature_metadata(account_key, account_id)
     async_add_external_statistics(hass, temp_meta, stats)
     _async_mirror_entity_statistics(
@@ -1845,7 +1836,7 @@ async def _async_import_temperature_overlay(
             stats=stats,
             expected_states=_expected_from_stats(stats),
             start=changed_from,
-            end=suffix_end + timedelta(hours=1),
+            end=changed_to + timedelta(hours=1),
         )
     except RuntimeError as exc:
         failed = set(_local_dates_from_starts(list(overlay)))
