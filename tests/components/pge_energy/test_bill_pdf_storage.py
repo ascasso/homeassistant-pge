@@ -31,7 +31,7 @@ from custom_components.pge_energy.bill_pdf_view import (
     retained_bill_pdf_record,
     retained_bill_pdf_url,
 )
-from custom_components.pge_energy.const import BILL_PDF_SIGNED_URL_TTL, DOMAIN
+from custom_components.pge_energy.const import BILL_PDF_SIGNED_URL_TTL, DOMAIN, LOGIN_BUDGET_DATA_KEY
 from custom_components.pge_energy.coordinator import PGECoordinator
 from custom_components.pge_energy.store import ImportStoreData
 from custom_components.pge_energy.websocket import websocket_bill_pdf_sign
@@ -461,10 +461,10 @@ def test_retained_record_defaults_to_the_summary_file():
 
 def test_retained_url_needs_a_loaded_pge_entry():
     hass = MagicMock()
-    hass.data = {DOMAIN: {ENTRY_ID: _coordinator(), f"{DOMAIN}_tariff_updater": MagicMock()}}
+    hass.data = {DOMAIN: {ENTRY_ID: _coordinator(), LOGIN_BUDGET_DATA_KEY: MagicMock()}}
     assert retained_bill_pdf_url(hass, ENTRY_ID, FILENAME) == f"/api/pge_energy/bill_pdf/{ENTRY_ID}/{FILENAME}"
     assert retained_bill_pdf_url(hass, OTHER_ENTRY_ID, FILENAME) is None
-    assert retained_bill_pdf_url(hass, f"{DOMAIN}_tariff_updater", FILENAME) is None
+    assert retained_bill_pdf_url(hass, LOGIN_BUDGET_DATA_KEY, FILENAME) is None
     hass.data = {}
     assert retained_bill_pdf_url(hass, ENTRY_ID, FILENAME) is None
 

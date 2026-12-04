@@ -142,7 +142,3 @@ acknowledge_ptr_event:
       required: true
       selector:
         text:
-
-refresh_tariffs:
-  name: Refresh tariff sources
-  description: Check the PGE tariff pages now for a new Time of Day or Basic Service rate. Applies to all entries.

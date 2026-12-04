@@ -124,18 +124,3 @@ disable_error_code = [
   "return-value",  # 5
   "union-attr",  # 2
 ]
-
-[[tool.mypy.overrides]]
-module = "custom_components.pge_energy.tariff_store"
-disable_error_code = [
-  "arg-type",  # 1
-  "return-value",  # 1
-]
-
-[[tool.mypy.overrides]]
-module = "custom_components.pge_energy.tariff_updater"
-disable_error_code = [
-  "arg-type",  # 2
-  "assignment",  # 2
-  "union-attr",  # 6
-]

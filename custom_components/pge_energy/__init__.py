@@ -86,7 +86,7 @@ from .store import (
     clear_retired_import_object,
     discard_store_cache,
 )
-from .tariff_updater import TariffUpdaterCoordinator
+from .tariff_cleanup import async_remove_legacy_tariff_store
 from .time_util import iter_local_days, parse_pacific_bound, today_local
 from .websocket import async_setup_websocket
 
@@ -323,13 +323,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
     async_setup_bill_pdf_view(hass)
     await async_setup_panel(hass)
 
-    # Domain-global tariff updater (shared by all PGE entries).
-    tariff_key = f"{DOMAIN}_tariff_updater"
-    tariff_coord = hass.data.get(DOMAIN, {}).get(tariff_key)
-    if tariff_coord is None:
-        tariff_coord = TariffUpdaterCoordinator(hass)
-        hass.data[DOMAIN][tariff_key] = tariff_coord
-    await tariff_coord.async_start(entry)
+    # Rates ship with releases (fork issue 50): drop the old tariff updater's
+    # Store file once per start. Local file work only; never raises.
+    await async_remove_legacy_tariff_store(hass)
 
     # Never await PGE network / recorder drains inside async_setup_entry —
     # that deadlocks HA bootstrap (entry waits on I/O; bootstrap waits on entry).
@@ -458,8 +454,8 @@ def _start_backfill_task(
 
 
 def _coordinator_for_entry(hass: HomeAssistant, entry_id: str) -> PGECoordinator | None:
-    # The domain dict also holds the tariff updater, so only an account
-    # coordinator counts as a match.
+    # Only an account coordinator counts as a match: an entry_id from a service
+    # call is user input, and a key that is not an entry must not pass.
     coordinator = hass.data.get(DOMAIN, {}).get(entry_id)
     return coordinator if isinstance(coordinator, PGECoordinator) else None
 
@@ -545,7 +541,7 @@ def _async_setup_services(hass: HomeAssistant) -> None:
                 _LOGGER.error("Unknown entry_id for refresh: %s", entry_id)
             return
         for eid, coordinator in list(hass.data.get(DOMAIN, {}).items()):
-            # Skip the tariff updater, which shares this dict.
+            # Only account coordinators (the dict is keyed by entry_id).
             if not isinstance(coordinator, PGECoordinator) or coordinator.sync_job_in_progress:
                 continue
             await async_start_manual_refresh(hass, eid)
@@ -967,11 +963,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool
     if coordinator is not None and not unload_ok:
         coordinator.unretire()
     if unload_ok:
-        # Stop domain-global tariff updater after platforms unload successfully.
-        tariff_key = f"{DOMAIN}_tariff_updater"
-        tariff_coord = hass.data.get(DOMAIN, {}).get(tariff_key)
-        if tariff_coord is not None:
-            await tariff_coord.async_stop(entry)
         with contextlib.suppress(Exception):
             # Land any coalesced write before the store cache is dropped. The
             # coordinator is already retired, so name its store object as the
@@ -986,10 +977,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool
         hass.data[DOMAIN].pop(entry.entry_id, None)
         remaining = [key for key, value in hass.data.get(DOMAIN, {}).items() if isinstance(value, PGECoordinator)]
         if not remaining:
-            # Clean up domain-global tariff updater when last entry unloads.
-            tariff_coord = hass.data.get(DOMAIN, {}).get(tariff_key)
-            if tariff_coord is not None:
-                hass.data[DOMAIN].pop(tariff_key, None)
             # The login budget and Cognito cooldown live under their own key
             # (LOGIN_BUDGET_DATA_KEY) and are kept, so a reload cannot reset them.
             hass.data.pop(DOMAIN, None)
@@ -999,8 +986,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool
                 hass.services.async_remove(DOMAIN, "backfill")
                 hass.services.async_remove(DOMAIN, "retry_failed_ranges")
                 hass.services.async_remove(DOMAIN, "reset_import_checkpoint")
-            if hass.services.has_service(DOMAIN, "refresh_tariffs"):
-                hass.services.async_remove(DOMAIN, "refresh_tariffs")
             for service in (
                 "set_ptr_event",
                 "clear_ptr_event",

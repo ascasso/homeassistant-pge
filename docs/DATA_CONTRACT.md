@@ -270,7 +270,7 @@ Backs the portal “Current Use” card (est. current charges, billing-cycle day
 
 This speculative GraphQL operation was never verified against a live portal and has been removed. The `get_tod_pricing` API method and its billing-sync caller `_async_fetch_tod_snapshot` no longer exist.
 
-- **Resolution chain (v0.10.0):** account overrides (`tod_rate_off_peak`/`_mid_peak`/`_on_peak`/`_basic_service`) → effective-dated on-device catalog (auto-discovered from PGE public sources, domain-global `TariffUpdaterCoordinator`) → retained last-good portal `TodSnapshot` → built-in defaults (`DEFAULT_TOD_RATES`; `DEFAULT_BASIC_RATE` removed). Period definitions, holiday rules, and the offline engine live in `tod_schedule.py`; resolution in `tod_pricing.resolve_tod_rates` (legacy), `resolve_tod_rates_from_catalog` (new), and `resolve_basic_from_catalog`. On-device catalogs in `tod_tariff.py` with bundled seed rates (verified 2026-08-16 from official PGE PDFs/pages); `tariff_sources.py` fetches from PGE Gatsby page-data endpoints; `tariff_store.py` persists to domain-global Store; `tariff_updater.py` coordinates discovery with conditional requests and retry backoff. PGE no longer publishes an "As of" date on the TOD page (issue 49): the parser accepts a fallback effective date and does not log. The updater dates a new row from the newest `effective_date_str` on the tariff page (kept in Store across a 304) and skips the row when the off/mid/on triple already matches the newest catalog row. `prune_redundant_tod_rows` drops consecutive duplicates so observation-dated junk from 0.12.4 does not survive the next load.
+- **Resolution (0.14, fork issues 20 and 50):** `tod_pricing.resolve_rate_card(overrides, now)` is the only resolver. Per TOD period: a positive account override (`tod_rate_off_peak`/`_mid_peak`/`_on_peak`), then the bundled catalog row effective on the Pacific date of `now` (source `catalog`); before the first row (a wrong clock) the earliest row with source `default`. Basic (`_basic_service`): override, then the catalog row, then none. The portal `TodSnapshot` is no longer a rate source (it still feeds `savings_total`, see fork issue 57), and `DEFAULT_TOD_RATES` is gone. Period definitions, holiday rules, and the offline engine live in `tod_schedule.py`; the catalog is in `tod_tariff.py` (see Bundled rate catalog below).
 - **Replacement ops:** `getTimeOfDayEnrollmentDetails` now carries `annualLookBackEarnedCredit`, `offPeakCharges`, `midPeakCharges`, `onPeakCharges`, `planSavings` as diagnostic attributes on the TOD binary sensor. `getRateCompare` (params: `{ accountNumber }`) returns `touTotal`, `basicTotal`, `savings`, `comparisonPeriod` — persisted as a diagnostic `RateCompareSnapshot` on the coordinator; its `savings` aggregate powers the `tod_vs_basic_savings` sensor fallback and the panel's official “PGE TOD vs Basic savings” block (see below). Neither op is used to derive per-period ¢/kWh rates.
 
 ### `getRateCompare` (`RateCompareParams!`) — v0.9.1+
@@ -279,7 +279,7 @@ This speculative GraphQL operation was never verified against a live portal and 
 - **Variables:** `{ params: { accountNumber } }` — plaintext account number (not encrypted).
 - **Fields:** `touTotal`, `basicTotal`, `savings`, `comparisonPeriod`.
 - **Consumers (v0.9.1):** `savings` feeds `sensor.pge_*_tod_vs_basic_savings` when the legacy pricing-plan `savings_total` snapshot is absent, the `tod.rate_compare` block of the `pge_energy/accounts` websocket payload, and the official “PGE TOD vs Basic savings” card on `/pge#tod`. Per-period rates are never derived from these aggregates.
-- **Panel local estimate (v0.10.0):** `/pge#tod` uses `estimatePlanCostSeries` with effective-dated catalog rates for a dual-source local estimate (TOD vs Basic). `reconcilePlanComparison` compares the local estimate against `getRateCompare` official totals for the same range. `detectFlatPortalRates` provides diagnostic flat-rate warnings. `todEnrollmentVerdict` drives the hero. Tariff status block shows catalog freshness and discovery state. Energy charges only — fees/taxes/adjustments omitted. Official portal savings remain the separate green card.
+- **Panel local estimate (v0.10.0):** `/pge#tod` uses `estimatePlanCostSeries` with effective-dated catalog rates for a dual-source local estimate (TOD vs Basic). `reconcilePlanComparison` compares the local estimate against `getRateCompare` official totals for the same range. `detectFlatPortalRates` provides diagnostic flat-rate warnings. `todEnrollmentVerdict` drives the hero. A **Rates used** disclosure lists each bundled catalog row (effective date, off/mid/on and Basic ¢, source link with `verified_on`). Energy charges only — fees/taxes/adjustments omitted. Official portal savings remain the separate green card.
 - **Failure policy:** best-effort; soft-fails to last-good `RateCompareSnapshot`. A null/missing payload, or a payload whose fields are all null, parses as an empty/blank snapshot and **does not** overwrite a previously valid snapshot.
 
 ### `getSmartChargingEnrollmentDetails` (`SmartChargingEnrollmentDetailsParams!`) — v0.9.1+
@@ -328,26 +328,35 @@ This speculative GraphQL operation was never verified against a live portal and 
 
 External `pge_energy:<account_key>_*` series: `_account_balance`, `_amount_due`, `_last_payment_amount`, `_bill_avg_temperature`, `_ytd_program_savings` (mean); `_bill_amount`, `_bill_kwh`, `_payment_amount` (sum from ledger). Mean series are **external-only** — snapshot-stamped rows are never mirrored onto recorder entity statistics because HA Core's `compile_statistics` does a plain INSERT for the same hour and logs `UNIQUE constraint failed: statistics.metadata_id, statistics.start_ts` ("Blocked attempt to insert duplicated statistic rows") against a pre-seeded slot. The `_bill_amount` / `_payment_amount` sum series still mirror onto `sensor.pge_*_lifetime_billed` / `_lifetime_payments` entity stats. Every entity mirror (usage energy/cost/outdoor temperature + bill/payment sums) goes through `_async_mirror_entity_statistics`, which drops rows newer than `utcnow` floored − 2h so it can never race the recorder's compile INSERT; HA natively compiles those newest hours and the mirror re-curates them once they age past the cutoff.
 
-### On-device tariff catalogs (v0.10.0+)
+### Bundled rate catalog (0.14+, fork issue 50)
 
-- **Purpose:** effective-dated TOD and Basic comparison rates, independently discovered by each HA instance from PGE public sources.
-- **Sources:** PGE Gatsby page-data endpoints (`/page-data/about/info/pricing-plans/time-of-day/page-data.json`, `/page-data/about/info/rates-and-regulatory/tariff/page-data.json`) and Standard Service PDFs linked from the tariff catalog. No Cognito/Apigee authentication required.
-- **Bundled seeds:** TOD rates (off=0.0893, mid=0.1670, on=0.4313) and Basic comparison (base=0.11289, schedule_125=0.05619, rate=0.16908) verified 2026-08-16 from official PGE PDFs/pages.
-- **Storage:** domain-global `TariffStore(Store)` v1 (`tariff_store.py`), shared by all PGE entries. Active merged rows are persisted; same-date supersessions replace the previous row (audit fields are reserved for future use).
-- **Coordinator:** `TariffUpdaterCoordinator` (`tariff_updater.py`) runs domain-globally, started on first entry setup, stopped on last entry unload. Conditional requests (ETag/Last-Modified), retry backoff, effective-date wake scheduling. Service `pge_energy.refresh_tariffs` for manual trigger.
-- **Resolution:** manual overrides → effective-dated catalog → portal snapshot → bundled defaults. `resolve_tod_rates_from_catalog` and `resolve_basic_from_catalog` in `tod_pricing.py`.
-- **Models:** `TodTariffRow`, `BasicComparisonRow`, `SourceInfo` in `tod_tariff.py`. Catalog lookup via `tod_rate_card_at` / `basic_comparison_rate_at`. Merge via `merge_validated_catalog`. Serialization/deserialization for Store persistence.
+- **Purpose:** effective-dated TOD and Basic comparison rates for the TOD sensors and the panel's local estimate. They ship only with integration releases. Nothing fetches or stores rates at runtime: the tariff updater (`tariff_updater.py`, `tariff_sources.py`, `tariff_store.py`), the `pge_energy.refresh_tariffs` action, and the `pge_energy_tariff_update` event were removed, and with them every request to the portlandgeneral.com page-data URLs and to `assets.ctfassets.net`. Do not reintroduce fetching.
+- **Rows:** `_TOD_ROWS` (consumer USD/kWh including Schedule 125, as on PGE's Time of Day page) and `_BASIC_ROWS` (one flat rate per row: Schedule 7 base energy plus Schedule 125, not tiered) in `tod_tariff.py`. Each row carries `SourceInfo(url, title, verified_on)`. Lookup: `tod_rate_card_at` / `basic_comparison_rate_at` pick the newest row effective on the Pacific date.
+- **Upgrade clean-up:** `tariff_cleanup.async_remove_legacy_tariff_store` deletes `.storage/pge_energy.tariffs` once per start (top-level `hass.data` guard, soft-fail at debug). If that file held a TOD or Basic row dated after the newest bundled row, one WARNING names the date and its rates (no account data), so the owner can enter them under Configure until a release carries them.
+- **Sensor wake:** `TodPricingCoordinator` recomputes at the earlier of the next period transition and the next Pacific midnight, scheduled with `async_track_point_in_utc_time` on the UTC instant, so a row effective at midnight and the weekend/holiday flags apply at the start of the day, and a daylight-saving night does not shift the wake.
+- **Overrides:** Configure → Sync settings → Time of Day rates. On the sensors each period override replaces only that period; the panel estimate uses overrides only when all four (three periods and Basic) are set (`override_scope: "entire_range"`).
+
+**Maintainer procedure for a PGE price change**
+
+1. Rates live only in `custom_components/pge_energy/tod_tariff.py`: `_TOD_ROWS` and `_BASIC_ROWS`. Nothing fetches them. When PGE announces new prices, add rows in a release.
+2. **Time of Day:** append a `TodTariffRow` with `effective_from` (the PGE effective date, `YYYY-MM-DD`, Pacific); `off_peak`, `mid_peak`, `on_peak` in USD/kWh as published on PGE's Time of Day page (consumer price including Schedule 125, not the Schedule 7 base); `source=SourceInfo(url=<https PGE page or PDF>, title=..., verified_on=<today>)`.
+3. **Basic:** if it changed, append a `BasicComparisonRow` with `base_rate` (Schedule 7 base energy), `schedule_125`, and `rate` = their sum, from that date's Standard Service price-summary PDF.
+4. Rows stay in ascending date order. Never edit or delete an older row, because past hours are priced with it. A correction for the same date replaces that row in the same pull request, with a note.
+5. Add the same tuple to the pinned list in `tests/components/pge_energy/test_tod_tariff.py`. That deliberate double entry catches typos. Then run `pytest tests/components/pge_energy/test_tod_tariff.py tests/components/pge_energy/test_tod_pricing.py`.
+6. Add a release-notes line. The usual version bump on `develop` covers it; the panel needs no change, because rates arrive over the websocket.
+7. Until the release ships, users can enter the new rates under Configure, Sync settings.
 
 ### Websocket `tod` payload (v0.10.0+)
 
 The `tod` block in `pge_energy/accounts` is enriched with:
 
 - `enrolled` — boolean | null from `ProgramsSnapshot.time_of_day_enrolled` (dataclass field; not a dict `.get`)
-- `catalogs` — `{ tod: [...], basic: [...] }` serialized from domain-global tariff updater
-- `tariff_status` — `{ last_attempt, last_success, next_check, is_stale, last_error }`
-- `basic_comparison_rate`, `basic_comparison_source`, `basic_comparison_effective_from`, `basic_comparison_component_basis`, `basic_comparison_exclusions`
+- `catalogs` — `{ tod: [...], basic: [...] }`, always the bundled catalog rows; each row's `source` is `{ url, title, verified_on }` (0.14 dropped `effective_date`, `observed_at`, `sha256`, `parser_version`)
+- `basic_comparison_rate`, `basic_comparison_source`, `basic_comparison_effective_from`, `basic_comparison_component_basis`, `basic_comparison_exclusions` — from the same rate card as the sensors (`basic_comparison_rate` equals `basic_rate`)
+- `rate_source`, `sources` — `override` | `catalog` | `default` (no `portal` since 0.14)
 - `override_rates` — only valid configured period overrides (positive values)
-- `override_scope` — `"entire_range"` when any override is active, else null
+- `override_scope` — `"entire_range"` when all four overrides (three periods and Basic) are set, else null
+- `tariff_status` was removed in 0.14 (fork issue 50)
 
 ## Panel websocket API (`/pge`)
 

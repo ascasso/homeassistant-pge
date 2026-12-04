@@ -1436,8 +1436,10 @@ class _TodSensor(PGEBaseEntity, SensorEntity):
         attrs: dict[str, Any] = {
             "account_key": self._account_key,
             "rate_source": tod.current_rate_source,
+            "rate_effective_from": rate_card.tod_effective_from,
             "basic_rate": rate_card.basic_rate,
             "basic_rate_source": rate_card.basic_source,
+            "basic_rate_effective_from": rate_card.basic_effective_from,
         }
         for period in E_TOU_PERIODS:
             attrs[f"{period}_rate"] = rate_card.rates.get(period)

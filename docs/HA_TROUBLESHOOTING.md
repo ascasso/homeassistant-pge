@@ -2,7 +2,7 @@
 
 ## Quiet expected log warnings
 
-The integration logs some caught-and-retried soft-failures at warning level that resolve on the next poll. Bill PDFs are no longer parsed (0.13), so the `pypdf` layout warnings of bill-PDF parsing no longer appear; `pypdf` is still used to read the tariff price summary.
+The integration logs some caught-and-retried soft-failures at warning level that resolve on the next poll. Bill PDFs are no longer parsed (0.13) and tariff pages are no longer fetched (0.14), so the integration no longer uses `pypdf` and its layout warnings no longer appear.
 
 To keep Settings → System → Logs focused on actionable entries, filter remaining noise with HA's native `logger` integration in `configuration.yaml` (config-only — survives HACS updates and is easily reversible):
 

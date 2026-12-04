@@ -122,10 +122,10 @@
           "bill_pdf_retention": "Which downloaded PDF files to keep on disk. Latest keeps the newest downloaded file until a newer one is downloaded.",
           "bill_pdf_rolling_count": "When retention is Rolling count, keep this many newest statement PDF files.",
           "backfill_concurrency": "Parallel day fetches for the hourly tier (1–4).",
-          "tod_rate_off_peak": "Leave blank to use the on-device catalog (or a saved override) for each Pacific hour.",
-          "tod_rate_mid_peak": "Leave blank to use the on-device catalog (or a saved override) for each Pacific hour.",
-          "tod_rate_on_peak": "Leave blank to use the on-device catalog (or a saved override) for each Pacific hour.",
-          "tod_rate_basic_service": "Whole-range Basic comparison rate (Schedule 7 base + Schedule 125). Leave blank to use the on-device catalog effective for each hour.",
+          "tod_rate_off_peak": "Leave blank to use the PGE rate shipped with this version for the date. A value here replaces only this period on the sensors. The panel estimate uses your rates only when all four rates are set.",
+          "tod_rate_mid_peak": "Leave blank to use the PGE rate shipped with this version for the date. A value here replaces only this period on the sensors. The panel estimate uses your rates only when all four rates are set.",
+          "tod_rate_on_peak": "Leave blank to use the PGE rate shipped with this version for the date. A value here replaces only this period on the sensors. The panel estimate uses your rates only when all four rates are set.",
+          "tod_rate_basic_service": "Flat Basic comparison rate (Schedule 7 base + Schedule 125). Leave blank to use the PGE rate shipped with this version for the date. The panel estimate uses your rates only when all four rates are set.",
           "api_host": "Optional https origin for the PGE API. Leave blank to use automatic host failover. The PGE_API_HOST environment variable wins when it is set."
         }
       },

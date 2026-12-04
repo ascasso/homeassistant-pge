@@ -660,7 +660,6 @@ All long-running services require `entry_id`. Every service is **admin only**: a
 | `pge_energy.set_ptr_event`           | Schedule a manual Peak Time Rebate window (`start_date`, `end_date`)     |
 | `pge_energy.clear_ptr_event`         | Remove the scheduled Peak Time Rebate window                             |
 | `pge_energy.acknowledge_ptr_event`   | Acknowledge a detected Peak Time Rebate event                            |
-| `pge_energy.refresh_tariffs`         | Check the tariff sources now (takes no `entry_id`)                       |
 
 ---
 
@@ -668,7 +667,7 @@ All long-running services require `entry_id`. Every service is **admin only**: a
 
 Settings → Devices & Services → PGE Energy → **Configure** (from any account entry):
 
-- **Sync settings** — polling (value + minutes/hours/days unit, default **every 4 hours**), **Sync clock** (Pacific, default **12:00 AM**), correction window, history mode/start, hourly history days, auto backfill, cost/diagnostics, **Import billing & programs** (default on), **Download bill PDFs** (default off), **Time of Day rates** (optional overrides for the portal/`basic_service` rate card), concurrency, and the default-off diagnostic capture below.
+- **Sync settings** — polling (value + minutes/hours/days unit, default **every 4 hours**), **Sync clock** (Pacific, default **12:00 AM**), correction window, history mode/start, hourly history days, auto backfill, cost/diagnostics, **Import billing & programs** (default on), **Download bill PDFs** (default off), **Time of Day rates** (optional overrides for the rates shipped with the release), concurrency, and the default-off diagnostic capture below.
 - **Panel** — integration-wide chrome for `/pge`: show in sidebar (default on), sidebar title (default `PGE`), icon (default `mdi:transmission-tower`), admin-only (default on), default landing section. Sidebar _order_ stays with Home Assistant's sidebar editor / [Browser Mod](https://github.com/thomasloven/hass-browser_mod).
 - **Update credentials** — email/password only; the account number is read-only and statistic IDs are unchanged.
 - **Manual sync** — force **Refresh now** or **Backfill missing history** (uses your Sync settings). Stays available when the sidebar link is hidden.
@@ -700,13 +699,13 @@ Every usage series is available in **both** forms:
 | Latest available interval                  | Newest PGE interval end                                   |
 | Time of Day period / rate                  | Current E-TOU period (`off_peak`/`mid_peak`/`on_peak`) + ¢/kWh rate (v0.9.0+) |
 | TOD vs Basic savings                      | Cumulative $ saved vs basic rate (v0.9.0+)                |
-| On-device tariff catalogs                 | Effective-dated TOD + Basic rates auto-discovered from PGE public sources (v0.10.0+) |
+| Bundled rate catalog                      | Effective-dated TOD + Basic rates that ship with each release (no runtime fetch since 0.14) |
 | Local plan estimates                      | Dual-source TOD vs Basic cost estimates with official reconciliation (v0.10.0+) |
 | Authentication expiration / Last API error | Diagnostics (disabled by default)                         |
 
 Billing sensors expose `external_statistic_id` and `entity_statistic_id` for automations and custom cards. Full billing/programs sensor and PDF-statistics catalogs: [`docs/DATA_CONTRACT.md`](docs/DATA_CONTRACT.md).
 
-Time-of-Day rates are resolved per poll: manual overrides → effective-dated on-device catalog (auto-discovered from PGE public sources) → last portal rate card (best-effort GraphQL) → built-in defaults. Set overrides under Configure → **Sync settings** → **Time of Day rates** (`tod_rate_off_peak` / `_mid_peak` / `_on_peak` / `_basic_service`).
+Time of Day and Basic rates ship with integration releases, in an effective-dated catalog: each Pacific day uses the newest row effective on that date. The integration makes no request for rates (no portlandgeneral.com page-data, no PDF download). The TOD sensors resolve each period as manual override, then the catalog row for today; `rate_source` is `override` or `catalog` (`default` only when the clock is before the first row), and the attributes `rate_effective_from` and `basic_rate_effective_from` name the row in use. The Basic comparison rate is one flat rate (Schedule 7 base plus Schedule 125): override, then catalog. If PGE changes prices before a release carries them, set them under Configure → **Sync settings** → **Time of Day rates** (`tod_rate_off_peak` / `_mid_peak` / `_on_peak` / `_basic_service`). Each period override replaces only that period on the sensors; the panel estimate uses your rates only when all four are set.
 
 ---
 

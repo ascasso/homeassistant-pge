@@ -490,7 +490,7 @@ def _clean_tod_rate(raw: Any) -> float | None:
 
 
 def _optional_tod_rate_selector() -> OptionalNumberSelector:
-    """TOD rate override number box; blank keeps portal/default rates."""
+    """TOD rate override number box; blank keeps the bundled catalog rate."""
     return OptionalNumberSelector(
         NumberSelectorConfig(
             min=0.01,
@@ -668,9 +668,9 @@ def _options_schema(entry: config_entries.ConfigEntry) -> vol.Schema:
                     mode=NumberSelectorMode.BOX,
                 )
             ),
-            # Optional Time of Day manual rate overrides. Blank = on-device
-            # catalog (never a hidden 10¢ Basic default). Omit default=None so
-            # HA still renders empty number boxes.
+            # Optional Time of Day manual rate overrides. Blank = the bundled
+            # rate catalog shipped with the release (never a hidden 10¢ Basic
+            # default). Omit default=None so HA still renders empty number boxes.
             **dict(
                 [
                     _optional_tod_rate_schema_item(entry, CONF_TOD_RATE_OFF_PEAK),
