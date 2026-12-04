@@ -2518,9 +2518,6 @@ class PgeEnergyPanel extends HTMLElement {
     const rateUsd = Number(tod.rates?.[period]);
     const rateCents = Number.isFinite(rateUsd) ? rateUsd * 100 : null;
     const sourceLabel = TOD_RATE_SOURCE_LABELS[tod.rate_source] || tod.rate_source || "—";
-    const fetched = tod.portal_fetched_at
-      ? ` · updated ${this._fmtDate(tod.portal_fetched_at)}`
-      : "";
     const nextAt = tod.next_transition_at;
     let nextValue = "—";
     let nextDelta = "—";
@@ -2541,7 +2538,7 @@ class PgeEnergyPanel extends HTMLElement {
       : tod.is_weekend
         ? "Weekend — off-peak all day"
         : "Weekday schedule";
-    const sourceHint = `Live rate: ${sourceLabel}${fetched}`;
+    const sourceHint = `Live rate: ${sourceLabel}`;
     this._ensureTodRangeKey();
 
     // Effective-dated rate catalog bundled with each release (issue 50).
@@ -2685,7 +2682,6 @@ class PgeEnergyPanel extends HTMLElement {
           ? ` for ${this._escape(rateCompare.comparison_period)}`
           : "";
       const savingsSourceLabels = {
-        pricing_plan: "PGE pricing plan",
         rate_compare: "PGE rate comparison",
       };
       const savingsSourceLabel = savingsSourceLabels[tod.savings_source] || "PGE portal";

@@ -9,8 +9,7 @@
   Pacific midnight, so sensors flip on time between usage polls and a catalog
   row (or a weekend/holiday flag) takes effect at the start of its day.
 
-All rate values are USD/kWh. The portal ``TodSnapshot`` is no longer a rate
-source; it only still feeds ``savings_total`` (left to fork issue 57).
+All rate values are USD/kWh.
 """
 
 from __future__ import annotations
@@ -26,7 +25,6 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
-from .billing_models import TodSnapshot
 from .const import (
     CONF_TOD_RATE_BASIC_SERVICE,
     CONF_TOD_RATE_MID_PEAK,
@@ -180,47 +178,6 @@ def resolve_rate_card(
     )
 
 
-def tod_snapshot_to_dict(snapshot: TodSnapshot | None) -> dict[str, Any] | None:
-    """Serialize a TodSnapshot for the import Store (JSON-safe)."""
-    if snapshot is None:
-        return None
-    return {
-        "rates": dict(snapshot.rates),
-        "basic_rate": snapshot.basic_rate,
-        "savings_total": snapshot.savings_total,
-        "fetched_at": snapshot.fetched_at.isoformat() if snapshot.fetched_at else None,
-        "attributes": dict(snapshot.attributes),
-    }
-
-
-def tod_snapshot_from_dict(data: dict[str, Any] | None) -> TodSnapshot | None:
-    """Rebuild a TodSnapshot from Store dict; malformed data → None."""
-    if not isinstance(data, dict):
-        return None
-    fetched_raw = data.get("fetched_at")
-    fetched_at: datetime | None = None
-    if isinstance(fetched_raw, str):
-        try:
-            fetched_at = datetime.fromisoformat(fetched_raw.replace("Z", "+00:00"))
-        except ValueError:
-            fetched_at = None
-    rates = data.get("rates") or {}
-    if not isinstance(rates, dict):
-        rates = {}
-    if not rates and data.get("basic_rate") is None and data.get("savings_total") is None:
-        return None
-    try:
-        return TodSnapshot(
-            rates={str(k): float(v) for k, v in rates.items() if isinstance(v, (int, float))},
-            basic_rate=(float(data["basic_rate"]) if data.get("basic_rate") is not None else None),
-            savings_total=(float(data["savings_total"]) if data.get("savings_total") is not None else None),
-            fetched_at=fetched_at,
-            attributes=dict(data.get("attributes") or {}),
-        )
-    except (TypeError, ValueError):
-        return None
-
-
 class TodPricingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Recompute E-TOU period/rates at Pacific now and at each transition.
 
@@ -286,10 +243,6 @@ class TodPricingCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @property
     def current_rate_source(self) -> str:
         return self._rate_card.sources.get(self._period.value, RATE_SOURCE_DEFAULT)
-
-    @property
-    def tod_snapshot(self) -> TodSnapshot | None:
-        return self._parent.tod_snapshot
 
     # -- coordinator lifecycle --------------------------------------------
 

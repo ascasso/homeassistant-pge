@@ -171,9 +171,6 @@ class ImportStoreData:
     # One-time removal of the bill PDF parser's 17 entities and 18 external
     # statistics after 0.13 dropped the parser (fork issue 51).
     bill_pdf_parse_cleanup_done: bool = False
-    # Last-good portal Time of Day pricing snapshot (rates/savings). Additive:
-    # keeps the offline rates card warm across reloads without a version bump.
-    tod_snapshot: dict[str, Any] | None = None
     # Last-good net-metering statement fields (diagnostic strings until UAT).
     net_metering_snapshot: dict[str, Any] | None = None
     # Last-good TOD vs Basic rate-compare aggregates (diagnostic).
@@ -248,7 +245,6 @@ class ImportStoreData:
             bill_pdf_last_success=data.get("bill_pdf_last_success"),
             bill_pdf_last_error=data.get("bill_pdf_last_error"),
             bill_pdf_parse_cleanup_done=bool(data.get("bill_pdf_parse_cleanup_done", False)),
-            tod_snapshot=_load_tod_snapshot(data),
             net_metering_snapshot=_load_dict_snapshot(data, "net_metering_snapshot"),
             rate_compare_snapshot=_load_dict_snapshot(data, "rate_compare_snapshot"),
             account_snapshot=_load_dict_snapshot(data, "account_snapshot"),
@@ -273,10 +269,6 @@ def _load_bill_pdf_index(data: dict[str, Any]) -> dict[str, BillPdfIndexEntry]:
     if not isinstance(raw, dict):
         return {}
     return {str(k): BillPdfIndexEntry.from_dict(v) for k, v in raw.items()}
-
-
-def _load_tod_snapshot(data: dict[str, Any]) -> dict[str, Any] | None:
-    return _load_dict_snapshot(data, "tod_snapshot")
 
 
 def _load_ptr_detection_initialized(data: dict[str, Any]) -> bool:

@@ -11,7 +11,6 @@ from freezegun import freeze_time
 from homeassistant.core import HomeAssistant
 
 from custom_components.pge_energy import tod_pricing
-from custom_components.pge_energy.billing_models import TodSnapshot
 from custom_components.pge_energy.const import (
     CONF_TOD_RATE_BASIC_SERVICE,
     CONF_TOD_RATE_MID_PEAK,
@@ -26,8 +25,6 @@ from custom_components.pge_energy.tod_pricing import (
     TodPricingCoordinator,
     resolve_rate_card,
     tod_overrides_from_entry,
-    tod_snapshot_from_dict,
-    tod_snapshot_to_dict,
 )
 from custom_components.pge_energy.tod_tariff import BasicComparisonRow, SourceInfo, TodTariffRow
 
@@ -50,19 +47,6 @@ def _pacific(*args: int) -> datetime:
 
 def _card(overrides: dict[str, float | None] | None, now: datetime):
     return resolve_rate_card(overrides, now, tod_rows=TOD_ROWS, basic_rows=BASIC_ROWS)
-
-
-def _portal(*, partial: bool = False) -> TodSnapshot:
-    rates = {"off_peak": 0.09, "mid_peak": 0.16, "on_peak": 0.42}
-    if partial:
-        rates = {"off_peak": 0.09}
-    return TodSnapshot(
-        rates=rates,
-        basic_rate=0.11,
-        savings_total=12.5,
-        fetched_at=datetime(2026, 7, 13, 7, tzinfo=UTC),
-        attributes={"op": "tod"},
-    )
 
 
 def _entry(**options: Any) -> MagicMock:
@@ -151,15 +135,6 @@ class TestResolveRateCard:
         assert card.basic_rate == 0.16908
         assert card.basic_source == RATE_SOURCE_CATALOG
 
-    def test_portal_snapshot_is_not_a_rate_source(self):
-        # Fork issue 50: the resolver takes no portal snapshot at all.
-        coordinator = _coordinator(_pacific(2026, 8, 1, 12))
-        coordinator._parent.tod_snapshot = _portal()
-        with freeze_time(_pacific(2026, 8, 3, 12)):
-            _update(coordinator)
-        assert coordinator.rate_card.rates == {"off_peak": 0.0893, "mid_peak": 0.1670, "on_peak": 0.4313}
-        assert coordinator.rate_card.basic_rate == 0.16908
-
 
 # --- TodPricingCoordinator wake (fork issue 50, question 7) -----------------
 
@@ -169,7 +144,6 @@ def _coordinator(now: datetime, **options: Any) -> TodPricingCoordinator:
     coordinator.hass = MagicMock(spec=HomeAssistant)
     coordinator._entry = _entry(**options)
     coordinator._parent = MagicMock()
-    coordinator._parent.tod_snapshot = None
     coordinator._wake_unsub = None
     coordinator._next_wake_at = None
     coordinator._next_transition_at = None
@@ -305,32 +279,3 @@ class TestTodOverridesFromEntry:
             TodPeriod.ON_PEAK.value: None,
             "basic_service": None,
         }
-
-
-class TestSnapshotSerialization:
-    def test_round_trip(self):
-        snap = _portal()
-        rebuilt = tod_snapshot_from_dict(tod_snapshot_to_dict(snap))
-        assert rebuilt == snap
-
-    def test_none_round_trip(self):
-        assert tod_snapshot_to_dict(None) is None
-        assert tod_snapshot_from_dict(None) is None
-        assert tod_snapshot_from_dict({}) is None
-
-    def test_malformed_is_none(self):
-        assert tod_snapshot_from_dict({"rates": "nope", "basic_rate": "bogus"}) is None
-
-    def test_zulu_timestamp_accepted(self):
-        data = tod_snapshot_to_dict(_portal())
-        data["fetched_at"] = "2026-07-13T07:00:00Z"
-        rebuilt = tod_snapshot_from_dict(data)
-        assert rebuilt is not None
-        assert rebuilt.fetched_at == datetime(2026, 7, 13, 7, tzinfo=UTC)
-
-    def test_savings_only_snapshot_persists(self):
-        rebuilt = tod_snapshot_from_dict({"savings_total": 12.34})
-        assert rebuilt is not None
-        assert rebuilt.savings_total == 12.34
-        assert rebuilt.rates == {}
-        assert rebuilt.basic_rate is None

@@ -23,7 +23,6 @@ from .billing_models import (
     NetMeteringSnapshot,
     ProgramsSnapshot,
     RateCompareSnapshot,
-    TodSnapshot,
 )
 from .billing_statistics import async_refresh_billing_lifetime_totals
 from .billing_sync import async_run_billing_sync
@@ -50,7 +49,6 @@ from .exceptions import (
     PGEAuthenticationError,
     PGECaptchaUnsupportedError,
     PGEConnectionError,
-    PGEDiscoveryIncompleteError,
     PGEGraphQLError,
     PGEMfaUnsupportedError,
     PGEPasswordRejectedError,
@@ -93,7 +91,7 @@ from .sync_progress import (
     snapshot_to_store_fields,
 )
 from .time_util import iter_local_days, local_day_bounds, today_local
-from .tod_pricing import TodPricingCoordinator, tod_snapshot_from_dict, tod_snapshot_to_dict
+from .tod_pricing import TodPricingCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -285,8 +283,6 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.lifetime_payments_usd: float | None = None
         self.lifetime_billed_usd: float | None = None
         self.bill_pdf_summary: dict[str, Any] = {}
-        # Last-good portal Time of Day pricing snapshot (soft-fail, never blanked).
-        self.tod_snapshot: TodSnapshot | None = None
         self.net_metering_snapshot: NetMeteringSnapshot | None = None
         self.rate_compare_snapshot: RateCompareSnapshot | None = None
         # Set for the whole unload, including the gap before a replacement is registered.
@@ -648,7 +644,6 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._import_store = await async_load_import_state(self.hass, self.entry.entry_id)
         if not self._import_store.account_key:
             self._import_store.account_key = self.account_key
-        self.tod_snapshot = tod_snapshot_from_dict(self._import_store.tod_snapshot)
         self.net_metering_snapshot = NetMeteringSnapshot.from_dict(self._import_store.net_metering_snapshot)
         self.rate_compare_snapshot = RateCompareSnapshot.from_dict(self._import_store.rate_compare_snapshot)
         self._hydrate_sensor_snapshots_from_store()
@@ -754,13 +749,6 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_stop_ptr(self) -> None:
         await self.ptr.async_stop()
-
-    async def async_set_tod_snapshot(self, snapshot: TodSnapshot | None) -> None:
-        """Replace the portal TOD snapshot, persist, and refresh the rate card."""
-        self.tod_snapshot = snapshot
-        self._import_store.tod_snapshot = tod_snapshot_to_dict(snapshot)
-        await async_save_import_state(self.hass, self.entry.entry_id, self._import_store, critical=False)
-        await self.tod.async_refresh()
 
     def update_sync_progress(
         self,
@@ -1407,13 +1395,6 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._captcha_failure_message(exc),
                 tracking=tracking,
                 auth_failed=False,
-                hard_exc=exc,
-            )
-        except PGEDiscoveryIncompleteError as exc:
-            return await self._async_soft_fail_poll(
-                str(exc),
-                tracking=tracking,
-                auth_failed=self.auth_manager.auth_mode != "credential",
                 hard_exc=exc,
             )
         except PGERateLimitError as exc:

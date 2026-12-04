@@ -47,6 +47,7 @@
 - The sensors also update at Pacific midnight. A new rate, a weekend or a holiday now applies from the start of the day. Before, the weekend and holiday flags were stale from Friday 21:00 to Monday 07:00, so the panel said "Weekday schedule" on weekends.
 - The update after a daylight-saving change no longer happens an hour off.
 - The `tod_price` value does not change in this version.
+- The `portal_fetched_at` attribute is removed. It showed when a portal rate snapshot was fetched, and nothing fetches one any more. The Time of Day vs Basic savings sensor reads PGE's rate comparison only.
 
 **Panel**
 - The "Tariff sources" block in Time of Day is replaced by **Rates used**: each rate entry with its effective date, its off-peak, mid-peak, on-peak and Basic prices in ¢/kWh, and the PGE page it came from.
@@ -88,4 +89,4 @@
   - `test_redirects.py` and `test_host_server_errors.py` run against local servers that stand in for PGE and Cognito.
 - The mypy baseline is down to 51 known errors.
 
-Tracked as #4, #6, #7, #8, #9, #20, #35, #38, #39, #50, #53 and #102, and steps of #52.
+Tracked as #4, #6, #7, #8, #9, #20, #35, #38, #39, #50, #53, #57 and #102, and steps of #52.

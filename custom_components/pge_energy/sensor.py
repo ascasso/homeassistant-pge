@@ -1444,9 +1444,6 @@ class _TodSensor(PGEBaseEntity, SensorEntity):
             attrs[f"{period}_source"] = rate_card.sources.get(period)
         if tod.next_transition_at is not None:
             attrs["next_transition_at"] = tod.next_transition_at.isoformat()
-        snapshot = tod.tod_snapshot
-        if snapshot is not None and snapshot.fetched_at is not None:
-            attrs["portal_fetched_at"] = snapshot.fetched_at.isoformat()
         return attrs
 
 
@@ -1495,8 +1492,7 @@ class PGETodVsBasicSavingsSensor(_TodSensor):
 
     ``None`` until the portal exposes a savings figure; the panel computes its
     own local counterfactual from the rate card when this is unavailable.
-    Prefers the legacy pricing-plan ``savings_total`` snapshot and falls back
-    to the confirmed ``getRateCompare`` savings aggregate.
+    Reads the confirmed ``getRateCompare`` savings aggregate.
     """
 
     _attr_translation_key = "tod_vs_basic_savings"
@@ -1509,9 +1505,6 @@ class PGETodVsBasicSavingsSensor(_TodSensor):
 
     @property
     def native_value(self) -> float | None:
-        snapshot = self.coordinator.tod.tod_snapshot
-        if snapshot is not None and snapshot.savings_total is not None:
-            return snapshot.savings_total
         rate_compare = self.coordinator.rate_compare_snapshot
         if rate_compare is not None and rate_compare.has_data:
             return rate_compare.savings

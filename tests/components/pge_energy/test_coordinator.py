@@ -341,6 +341,33 @@ async def test_cold_boot_connection_error_restores_sensor_snapshots():
 
 
 @pytest.mark.asyncio
+async def test_load_store_accepts_a_store_with_the_removed_tod_snapshot_key():
+    """A Store from before fork issue 57 still loads; the portal snapshot is ignored, not restored."""
+    raw = ImportStoreData(account_key="keykeykeykeykeyk").to_dict()
+    raw["tod_snapshot"] = {"rates": {"off_peak": 0.09}, "savings_total": 12.5}
+    store = ImportStoreData.from_dict(raw)
+    coord = _make_coordinator(auth_mode="credential")
+    with (
+        patch(
+            "custom_components.pge_energy.coordinator.async_load_import_state",
+            AsyncMock(return_value=store),
+        ),
+        patch(
+            "custom_components.pge_energy.coordinator.async_refresh_lifetime_totals",
+            AsyncMock(),
+        ),
+        patch(
+            "custom_components.pge_energy.coordinator.async_refresh_billing_lifetime_totals",
+            AsyncMock(return_value=(None, None)),
+        ),
+    ):
+        await coord.async_load_store()
+
+    assert not hasattr(coord, "tod_snapshot")
+    assert "tod_snapshot" not in coord.import_store.to_dict()
+
+
+@pytest.mark.asyncio
 async def test_import_soft_fail_persists_tip_intervals():
     """Recorder import failure must still leave tip intervals on the Store."""
     coord = _make_coordinator()
