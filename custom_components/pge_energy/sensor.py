@@ -919,6 +919,13 @@ def _bill(coordinator: PGECoordinator) -> BillDetails | None:
 
 
 class PGEAccountBalanceSensor(_BillingStatSensor):
+    """Account balance; today the same value as amount due (fork issue 100).
+
+    The integration reads no separate balance field yet, so this sensor and its
+    ``_account_balance`` series report ``billInfo.amountDue``. The entity and
+    statistic ids stay so a real balance source can replace the value later.
+    """
+
     _attr_translation_key = "account_balance"
     _attr_native_unit_of_measurement = "USD"
     _attr_device_class = SensorDeviceClass.MONETARY
