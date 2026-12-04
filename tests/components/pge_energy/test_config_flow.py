@@ -700,6 +700,39 @@ class TestPGEOptionsFlow:
         assert result["data"][CONF_API_HOST] == "https://api.portlandgeneral.com"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stored", "shown", "saved"),
+        [
+            ("https://evil.example", None, None),
+            ("not a url", None, None),
+            ("https://gw.portlandgeneral.com/pge-graphql", None, None),
+            ("https://gw.portlandgeneral.com", "https://gw.portlandgeneral.com", "https://gw.portlandgeneral.com"),
+        ],
+    )
+    async def test_options_settings_prefills_only_a_valid_api_host(self, stored, shown, saved):
+        """A stored host that setup ignores (fork issue 8) is not prefilled, so saving works."""
+        flow = PGEOptionsFlow()
+        entry = MagicMock()
+        entry.entry_id = "entry1"
+        entry.options = {CONF_API_HOST: stored}
+        entry.data = {}
+        flow.hass = MagicMock()
+        flow.handler = "entry1"
+        flow.hass.config_entries.async_get_known_entry = MagicMock(return_value=entry)
+
+        form = await flow.async_step_settings()
+        assert form["type"] == "form"
+        field = next(f for f in form["data_schema"].schema if getattr(f, "schema", f) == CONF_API_HOST)
+        default = field.default() if callable(field.default) else None
+        assert default == shown
+
+        # Submit the form untouched: the schema fills the defaults, as the frontend would.
+        submitted = form["data_schema"]({})
+        result = await flow.async_step_settings(submitted)
+        assert result["type"] == "create_entry"
+        assert result["data"][CONF_API_HOST] == saved
+
+    @pytest.mark.asyncio
     async def test_options_settings_requires_start_date(self):
         flow = PGEOptionsFlow()
         entry = MagicMock()

@@ -16,6 +16,10 @@
 - Passwords
 - MFA codes (not supported; still never log if observed)
 
+## Where tokens go
+
+The Cognito ID token, the Apigee bearer, and account data go only to `api.portlandgeneral.com`, `apix.portlandgeneral.com`, or the operator's pin (`PGE_API_HOST` or Configure, Sync settings, API host), which must be an `https` origin under `portlandgeneral.com`. No other host is tried or accepted (fork issues 7 and 8).
+
 ## Outbound requests
 
 Requests to PGE and Cognito never follow redirects (`allow_redirects=False`), so a password, refresh token, ID token, or bearer token never goes to a host named in a `Location` header. A 3xx answer is a host failure. The log names only the status and the target hostname.

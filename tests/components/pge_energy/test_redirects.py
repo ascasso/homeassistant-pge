@@ -25,7 +25,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from homeassistant.core import HomeAssistant
 
-from custom_components.pge_energy import api_host, bill_pdf, portal_auth
+from custom_components.pge_energy import bill_pdf, portal_auth
 from custom_components.pge_energy.api import PGEApiClient
 from custom_components.pge_energy.api_host import (
     PROBE_IDP_TOKEN,
@@ -119,12 +119,6 @@ async def session() -> AsyncIterator[aiohttp.ClientSession]:
         yield client
 
 
-@pytest.fixture(autouse=True)
-def _no_guessed_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep the sweep on the local servers; guessed labels would reach the network."""
-    monkeypatch.setattr(api_host, "extra_candidate_origins", lambda _known: ())
-
-
 def _sink_answer(_request: web.Request, _body: bytes) -> web.StreamResponse:
     # What a request that followed the redirect would get: a plausible success.
     return web.json_response(
@@ -178,10 +172,9 @@ def test_a_redirect_is_a_host_failure(status: int) -> None:
 
 
 @pytest.mark.parametrize("status", [301, 302, 307, 308])
-@pytest.mark.parametrize("strict", [False, True])
-def test_a_redirect_never_passes_the_probe(status: int, strict: bool) -> None:
-    assert probe_is_alive(status, strict=strict) is False
-    assert probe_is_alive(status, content_type="application/json", body="{}", strict=strict) is False
+def test_a_redirect_never_passes_the_probe(status: int) -> None:
+    assert probe_is_alive(status) is False
+    assert probe_is_alive(status, content_type="application/json", body="{}") is False
 
 
 def test_2xx_still_counts_as_ok_and_alive() -> None:
@@ -312,20 +305,6 @@ async def test_probe_redirect_is_dead_and_warns_for_a_listed_host(
     assert len(pge.seen) == 1
     _assert_nothing_followed(sink, caplog)
     assert len(_warnings(caplog)) == 1
-
-
-async def test_probe_redirect_on_a_guessed_host_is_dead_and_only_debug(
-    servers: Any, session: aiohttp.ClientSession, caplog: pytest.LogCaptureFixture
-) -> None:
-    sink = await servers(_sink_answer)
-    location = f"{sink.origin}{LEAK_PATH}"
-    guessed = await servers(lambda _r, _b: web.Response(status=302, headers={"Location": location}))
-    resolver = _resolver("https://listed.invalid")
-    with caplog.at_level(logging.DEBUG, logger=_API_HOST_LOGGER):
-        assert await resolver.probe(session, guessed.origin) is False
-    assert sink.seen == []
-    assert _warnings(caplog) == []
-    assert any("redirect" in r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG)
 
 
 async def test_usage_graphql_is_not_redirected(
@@ -467,31 +446,4 @@ async def test_operator_pin_redirect_falls_back_to_the_listed_hosts() -> None:
     assert token == BEARER
     assert _credential_hosts(session) == ["pinned.portlandgeneral.com", _host(PGE_API_HOSTS[0])]
     assert resolver.sticky == PGE_API_HOSTS[0]
-    assert all(kw.get("allow_redirects") is False for _url, kw in session.calls)
-
-
-async def test_guessed_host_redirect_keeps_sweeping() -> None:
-    resolver = ApiHostResolver()
-    for origin in PGE_API_HOSTS:
-        resolver.mark_failure(origin, status=503)
-        resolver.mark_failure(origin, status=503)
-    guessed = ["https://guess-one.portlandgeneral.com", "https://guess-two.portlandgeneral.com"]
-
-    def handler(url: str, kwargs: dict[str, Any]) -> _Resp:
-        host = _host(url)
-        if kwargs["headers"].get("idp_access_token") == PROBE_IDP_TOKEN:
-            # Strict probe: 401 with a JSON body.
-            return _Resp(401, payload={}) if host.startswith("guess-") else _Resp(503)
-        if host == "guess-one.portlandgeneral.com":
-            return _Resp(307, location="https://elsewhere.example.test/token")
-        return _Resp(200, payload={"access_token": BEARER})
-
-    session = _FakeSession(handler)
-    with patch.object(api_host, "extra_candidate_origins", lambda _known: tuple(guessed)):
-        token, _expires = await portal_auth._apigee_exchange_id_token(
-            cast(aiohttp.ClientSession, session), ID_TOKEN, resolver
-        )
-    assert token == BEARER
-    assert _credential_hosts(session) == ["guess-one.portlandgeneral.com", "guess-two.portlandgeneral.com"]
-    assert resolver.sticky == guessed[1]
     assert all(kw.get("allow_redirects") is False for _url, kw in session.calls)
