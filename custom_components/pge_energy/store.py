@@ -374,22 +374,35 @@ def _save_state(entry_id: str) -> _SaveState:
     return state
 
 
-# The store object retired by an unloaded coordinator. Survives ``discard_store_cache``
-# so a cancellation-delayed writer cannot persist after the Store cache is gone.
-# Held as a weak reference, not as ``id()``: an id is reused once the object is
-# freed, and a later live store object that got the same id would have every
-# save discarded.
-_RETIRED_OBJECTS: dict[str, weakref.ReferenceType[ImportStoreData]] = {}
+# Every store object retired by an unloaded coordinator of the entry, for as
+# long as it is alive. Survives ``discard_store_cache`` so a
+# cancellation-delayed writer cannot persist after the Store cache is gone.
+# Every generation is kept, not only the newest: a service call still running
+# across two reloads holds the store from two generations back, and its save
+# must not overwrite the live one. Held as weak references, not as ``id()``:
+# an id is reused once the object is freed, and a later live store object that
+# got the same id would have every save discarded. Dead references are pruned
+# on each retire and restore.
+_RETIRED_OBJECTS: dict[str, list[weakref.ReferenceType[ImportStoreData]]] = {}
+
+
+def _live_retired(
+    entry_id: str, *, without: ImportStoreData | None = None
+) -> list[weakref.ReferenceType[ImportStoreData]]:
+    return [ref for ref in _RETIRED_OBJECTS.get(entry_id, ()) if (obj := ref()) is not None and obj is not without]
 
 
 def invalidate_import_state_object(entry_id: str, obj: ImportStoreData) -> None:
     """Reject further saves of ``obj`` until ``restore_import_state_object``."""
-    _RETIRED_OBJECTS[entry_id] = weakref.ref(obj)
+    _RETIRED_OBJECTS[entry_id] = [*_live_retired(entry_id, without=obj), weakref.ref(obj)]
 
 
 def restore_import_state_object(entry_id: str, obj: ImportStoreData) -> None:
     """Undo a retire when platform unload failed and this object is still live."""
-    if _retired_object(entry_id, obj):
+    refs = _live_retired(entry_id, without=obj)
+    if refs:
+        _RETIRED_OBJECTS[entry_id] = refs
+    else:
         _RETIRED_OBJECTS.pop(entry_id, None)
 
 
@@ -398,8 +411,7 @@ def clear_retired_import_object(entry_id: str) -> None:
 
 
 def _retired_object(entry_id: str, data: ImportStoreData) -> bool:
-    ref = _RETIRED_OBJECTS.get(entry_id)
-    return ref is not None and data is not None and ref() is data
+    return data is not None and any(ref() is data for ref in _RETIRED_OBJECTS.get(entry_id, ()))
 
 
 def _stall_remaining(state: _SaveState) -> float:

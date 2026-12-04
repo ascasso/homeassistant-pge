@@ -1172,6 +1172,33 @@ async def test_retired_marker_does_not_reject_a_later_store_object(patched_store
     assert patched_store.calls == len(later)
 
 
+async def test_every_retired_generation_stays_rejected(patched_store):
+    """A save held across two reloads must not overwrite the live store.
+
+    A ``download_bill_pdf`` call still running across two reloads holds the
+    store of coordinator A while B is retired after it. Both stay rejected;
+    the live C saves. Restoring B (failed unload) does not un-retire A.
+    """
+    hass = _FakeHass()
+    gen_a = ImportStoreData(account_key="k")
+    gen_b = ImportStoreData(account_key="k")
+    gen_c = ImportStoreData(account_key="k")
+    store_mod.invalidate_import_state_object("entry1", gen_a)
+    store_mod.invalidate_import_state_object("entry1", gen_b)
+
+    gen_a.completed_local_dates.append("stale-a")
+    gen_b.completed_local_dates.append("stale-b")
+    assert await async_save_import_state(hass, "entry1", gen_a, critical=True) is False
+    assert await async_save_import_state(hass, "entry1", gen_b, critical=True) is False
+    assert await async_save_import_state(hass, "entry1", gen_c, critical=True) is True
+    assert patched_store.calls == 1
+
+    store_mod.restore_import_state_object("entry1", gen_b)
+    assert await async_save_import_state(hass, "entry1", gen_a, critical=True) is False
+    assert await async_save_import_state(hass, "entry1", gen_b, critical=True) is True
+    assert patched_store.calls == 2
+
+
 async def test_failed_unload_restores_the_retired_object(patched_store):
     """A failed platform unload puts the same live object back in service."""
     hass = _FakeHass()
