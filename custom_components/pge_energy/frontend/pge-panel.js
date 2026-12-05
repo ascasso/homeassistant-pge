@@ -62,7 +62,7 @@ import {
   todPeriodForPacific,
   todRateAt,
   todWeekDays,
-} from "./data.js?v=0.14.1";
+} from "./data.js?v=0.14.2";
 import {
   baseloadFloor,
   cycleCumulative,
@@ -99,8 +99,8 @@ import {
   duckHourProfiles,
   duckMonthBars,
   hasExport,
-} from "./chart-series.js?v=0.14.1";
-import { galleryRecordCurrent, openChartDialog, renderBaseloadHistory, renderBillExplainer, renderBillingCharts, renderInsights, renderLoadShape, renderShiftSimulator, renderSolarCharts, renderTodCharts, renderWeatherMoney, rerenderFactoryHosts, runGalleryFactory, suspendChartDialog } from "./chart-gallery.js?v=0.14.1";
+} from "./chart-series.js?v=0.14.2";
+import { galleryRecordCurrent, openChartDialog, renderBaseloadHistory, renderBillExplainer, renderBillingCharts, renderInsights, renderLoadShape, renderShiftSimulator, renderSolarCharts, renderTodCharts, renderWeatherMoney, rerenderFactoryHosts, runGalleryFactory, suspendChartDialog } from "./chart-gallery.js?v=0.14.2";
 import {
   createBarChart,
   createLineChart,
@@ -111,9 +111,9 @@ import {
   ensureEcharts,
   renderHeatmap,
   seriesColors,
-} from "./charts.js?v=0.14.1";
-import { sparklineSvg } from "./svg-helpers.js?v=0.14.1";
-import { applyPanelTheme, todColors } from "./theme.js?v=0.14.1";
+} from "./charts.js?v=0.14.2";
+import { sparklineSvg } from "./svg-helpers.js?v=0.14.2";
+import { applyPanelTheme, todColors } from "./theme.js?v=0.14.2";
 
 /** @type {Record<string, string>} */
 export const PANEL_SECTION_ANCHORS = {
