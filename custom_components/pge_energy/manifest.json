@@ -4,10 +4,17 @@
   "after_dependencies": [
     "recorder"
   ],
+  "categories": [
+    "energy.meters_monitoring",
+    "energy.energy_prices"
+  ],
   "codeowners": [
     "@ascasso"
   ],
   "config_flow": true,
+  "connectivity": [
+    "cloud"
+  ],
   "dependencies": [
     "frontend",
     "http",

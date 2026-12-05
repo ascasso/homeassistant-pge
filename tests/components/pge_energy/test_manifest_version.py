@@ -32,3 +32,22 @@ def test_frontend_cache_query_matches_const() -> None:
         assert set(versions) == {VERSION}
         found = True
     assert found
+
+
+def test_manifest_keys_follow_hassfest_order_and_shape() -> None:
+    """hassfest sorts domain, name, then the rest; categories and connectivity must be valid (fork issue 152)."""
+    manifest = json.loads((COMPONENT / "manifest.json").read_text(encoding="utf-8"))
+    keys = list(manifest)
+    assert keys[:2] == ["domain", "name"]
+    assert keys[2:] == sorted(keys[2:])
+
+    categories = manifest["categories"]
+    assert 1 <= len(categories) <= 3
+    assert len(set(categories)) == len(categories)
+    # A category may not sit next to its own subcategory (energy and energy.meters_monitoring).
+    assert not any(a.startswith(f"{b}.") for a in categories for b in categories)
+
+    connectivity = manifest["connectivity"]
+    assert isinstance(connectivity, list)
+    assert connectivity
+    assert len(set(connectivity)) == len(connectivity)
