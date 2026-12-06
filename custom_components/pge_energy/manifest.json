@@ -4,10 +4,17 @@
   "after_dependencies": [
     "recorder"
   ],
+  "categories": [
+    "energy.meters_monitoring",
+    "energy.energy_prices"
+  ],
   "codeowners": [
     "@ascasso"
   ],
   "config_flow": true,
+  "connectivity": [
+    "cloud"
+  ],
   "dependencies": [
     "frontend",
     "http",
@@ -19,5 +26,5 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/ascasso/homeassistant-pge/issues",
   "requirements": [],
-  "version": "0.14.1"
+  "version": "0.14.2"
 }

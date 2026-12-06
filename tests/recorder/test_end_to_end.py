@@ -763,7 +763,11 @@ async def test_download_diagnostics(e2e: EndToEnd) -> None:
 
 
 def _is_pge_handle(handle: asyncio.TimerHandle) -> bool:
-    text = repr(handle)
+    # repr(handle) shortens each argument (reprlib), so a HassJob named
+    # "pge_energy ..." shows as "<Job pge_ener...>" and matched nothing. Read
+    # the full repr of the callback and of each argument (fork issue 151).
+    parts = [repr(handle), repr(handle._callback), *(repr(arg) for arg in handle._args or ())]
+    text = " ".join(parts)
     return "pge_energy" in text or "PGE" in text
 
 

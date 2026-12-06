@@ -12,9 +12,11 @@ Home Assistant custom integration for **Portland General Electric (PGE)** — im
 
 ---
 
+<!-- ha-marketplace:exclude-start -->
+
 ## Installation
 
-The version offered matches the latest GitHub Release, e.g. `0.14.1`.
+The version offered matches the latest GitHub Release, e.g. `0.14.2`.
 
 ### Marketplace (recommended)
 
@@ -29,6 +31,8 @@ From Home Assistant 2026.11, HACS is built in as the Marketplace.
 
 1. Copy `custom_components/pge_energy` into `config/custom_components/`.
 2. Restart Home Assistant.
+
+<!-- ha-marketplace:exclude-end -->
 
 ## Setup
 

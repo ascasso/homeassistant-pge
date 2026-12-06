@@ -144,7 +144,11 @@ def _coordinator(now: datetime, **options: Any) -> TodPricingCoordinator:
     coordinator.hass = MagicMock(spec=HomeAssistant)
     coordinator._entry = _entry(**options)
     coordinator._parent = MagicMock()
+    coordinator._parent.account_key = "acctkey0123456789"
     coordinator._wake_unsub = None
+    coordinator._recheck_unsub = None
+    coordinator._stopped = False
+    coordinator._published = None
     coordinator._next_wake_at = None
     coordinator._next_transition_at = None
     coordinator._period = TodPeriod.OFF_PEAK
@@ -233,6 +237,276 @@ class TestWake:
         coordinator._wake_unsub = unsub
         asyncio.run(coordinator.async_stop())
         unsub.assert_called_once_with()
+        assert coordinator.next_wake_at is None
+
+
+# --- Recheck and missed wake (fork issue 151) ------------------------------
+
+_MISSED = "was due at"
+
+
+class _Timers:
+    """Stand-ins for the two Home Assistant timer helpers; nothing is armed."""
+
+    def __init__(self) -> None:
+        self.wakes: list[datetime] = []
+        self.wake_unsubs: list[MagicMock] = []
+        self.intervals: list[tuple[Any, Any, dict[str, Any]]] = []
+        self.interval_unsubs: list[MagicMock] = []
+
+    def point(self, hass, action, when):
+        self.wakes.append(when)
+        unsub = MagicMock()
+        self.wake_unsubs.append(unsub)
+        return unsub
+
+    def interval(self, hass, action, interval, **kwargs):
+        self.intervals.append((action, interval, kwargs))
+        unsub = MagicMock()
+        self.interval_unsubs.append(unsub)
+        return unsub
+
+    def patched(self):
+        return _Patched(self)
+
+
+class _Patched:
+    def __init__(self, timers: _Timers) -> None:
+        self._patches = [
+            patch.object(tod_pricing, "async_track_point_in_utc_time", side_effect=timers.point),
+            patch.object(tod_pricing, "async_track_time_interval", side_effect=timers.interval),
+        ]
+
+    def __enter__(self):
+        for p in self._patches:
+            p.start()
+        return self
+
+    def __exit__(self, *exc):
+        for p in reversed(self._patches):
+            p.stop()
+
+
+def _built() -> tuple[TodPricingCoordinator, list[Any]]:
+    """A coordinator from the real constructor, so ``async_refresh`` runs for real.
+
+    Also returns the list that collects the coroutines handed to
+    ``hass.async_create_task``; ``_fire_recheck`` runs them.
+    """
+    hass = MagicMock(spec=HomeAssistant)
+    parent = MagicMock()
+    parent.account_key = "acctkey0123456789"
+    coordinator = TodPricingCoordinator(hass, _entry(), parent)
+    created: list[Any] = []
+    hass.async_create_task.side_effect = lambda coro, *args, **kwargs: created.append(coro)
+    return coordinator, created
+
+
+def _start(coordinator: TodPricingCoordinator, timers: _Timers) -> None:
+    with timers.patched():
+        asyncio.run(coordinator.async_start())
+
+
+def _fire_recheck(timers: _Timers, created: list[Any]) -> None:
+    """Fire the armed interval callback and run the refresh task it creates."""
+    action = timers.intervals[-1][0]
+
+    async def run() -> None:
+        action(datetime.now(UTC))
+        while created:
+            await created.pop(0)
+
+    with timers.patched():
+        asyncio.run(run())
+
+
+def _missed_records(caplog: pytest.LogCaptureFixture) -> list[Any]:
+    return [r for r in caplog.records if r.levelname == "WARNING" and _MISSED in r.getMessage()]
+
+
+class TestRecheck:
+    def test_first_compute_notifies_and_an_unchanged_one_does_not(self):
+        coordinator = _coordinator(_pacific(2026, 8, 3, 10))
+        with freeze_time(_pacific(2026, 8, 3, 10)):
+            _update(coordinator)
+        coordinator._parent.async_update_listeners.assert_called_once_with()
+        with freeze_time(_pacific(2026, 8, 3, 10, 5)):
+            _update(coordinator)
+        coordinator._parent.async_update_listeners.assert_called_once_with()
+
+    def test_a_new_pacific_day_notifies_with_the_same_tod_values(self, caplog: pytest.LogCaptureFixture):
+        # Tuesday 23:30 and Wednesday 00:00: off-peak both times, next
+        # transition Wednesday 07:00, same flags and row. The Current day and
+        # Yesterday sensors still need the write at midnight.
+        coordinator = _coordinator(_pacific(2026, 8, 4, 23, 30))
+        with freeze_time(_pacific(2026, 8, 4, 23, 30)):
+            scheduled = _update(coordinator)
+        assert scheduled == [datetime(2026, 8, 5, 7, 0, tzinfo=UTC)]  # Wednesday 00:00 PDT
+        coordinator._parent.async_update_listeners.reset_mock()
+        with freeze_time(scheduled[0]):
+            _update(coordinator)
+        assert coordinator.period is TodPeriod.OFF_PEAK
+        assert coordinator.next_transition_at == _pacific(2026, 8, 5, 7)
+        coordinator._parent.async_update_listeners.assert_called_once_with()
+        assert _missed_records(caplog) == []
+
+    def test_missed_wake_is_corrected_and_warned_once(self, caplog: pytest.LogCaptureFixture):
+        coordinator, created = _built()
+        timers = _Timers()
+        with freeze_time(_pacific(2026, 8, 3, 16, 30)):  # Monday mid-peak
+            _start(coordinator, timers)
+        assert coordinator.period is TodPeriod.MID_PEAK
+        assert timers.wakes == [datetime(2026, 8, 4, 0, 0, tzinfo=UTC)]  # 17:00 PDT
+        coordinator._parent.async_update_listeners.reset_mock()
+
+        # The wall clock reaches 17:05 and the 17:00 wake has not fired.
+        with freeze_time(_pacific(2026, 8, 3, 17, 5)):
+            _fire_recheck(timers, created)
+        assert coordinator.period is TodPeriod.ON_PEAK
+        assert coordinator.current_rate == 0.4313
+        assert coordinator.next_transition_at == _pacific(2026, 8, 3, 21)
+        assert timers.wakes[-1] == datetime(2026, 8, 4, 4, 0, tzinfo=UTC)  # 21:00 PDT
+        assert coordinator.next_wake_at == timers.wakes[-1]
+        timers.wake_unsubs[0].assert_called_once_with()
+        coordinator._parent.async_update_listeners.assert_called_once_with()
+        records = _missed_records(caplog)
+        assert len(records) == 1
+        message = records[0].getMessage()
+        assert "2026-08-03T17:00:00-07:00" in message
+        assert "300 s late" in message
+        assert "mid_peak -> on_peak" in message
+        assert "acctkey0" in message
+        assert "acctkey01" not in message
+
+        # The next recheck finds the new wake in the future: no second warning.
+        with freeze_time(_pacific(2026, 8, 3, 17, 10)):
+            _fire_recheck(timers, created)
+        assert len(_missed_records(caplog)) == 1
+        coordinator._parent.async_update_listeners.assert_called_once_with()
+
+    def test_unchanged_recheck_does_not_notify_or_warn_and_arms_the_wake_again(self, caplog: pytest.LogCaptureFixture):
+        coordinator, created = _built()
+        timers = _Timers()
+        with freeze_time(_pacific(2026, 8, 3, 16, 30)):
+            _start(coordinator, timers)
+        coordinator._parent.async_update_listeners.reset_mock()
+        with freeze_time(_pacific(2026, 8, 3, 16, 35)):
+            _fire_recheck(timers, created)
+        coordinator._parent.async_update_listeners.assert_not_called()
+        assert _missed_records(caplog) == []
+        # The wake was cancelled and armed again on the current clock.
+        assert timers.wakes == [datetime(2026, 8, 4, 0, 0, tzinfo=UTC)] * 2
+        timers.wake_unsubs[0].assert_called_once_with()
+        timers.wake_unsubs[1].assert_not_called()
+        assert coordinator.last_update_success is True
+
+    def test_recheck_within_the_tolerance_updates_without_a_warning(self, caplog: pytest.LogCaptureFixture):
+        coordinator, created = _built()
+        timers = _Timers()
+        with freeze_time(_pacific(2026, 8, 3, 16, 30)):
+            _start(coordinator, timers)
+        coordinator._parent.async_update_listeners.reset_mock()
+        with freeze_time(_pacific(2026, 8, 3, 17, 0, 10)):  # exactly the tolerance
+            _fire_recheck(timers, created)
+        assert coordinator.period is TodPeriod.ON_PEAK
+        coordinator._parent.async_update_listeners.assert_called_once_with()
+        assert _missed_records(caplog) == []
+
+    def test_clock_stepped_back_updates_quietly(self, caplog: pytest.LogCaptureFixture):
+        coordinator, created = _built()
+        timers = _Timers()
+        with freeze_time(_pacific(2026, 8, 3, 17, 5)):  # on-peak, wake 21:00
+            _start(coordinator, timers)
+        assert coordinator.period is TodPeriod.ON_PEAK
+        coordinator._parent.async_update_listeners.reset_mock()
+        with freeze_time(_pacific(2026, 8, 3, 16, 30)):
+            _fire_recheck(timers, created)
+        assert coordinator.period is TodPeriod.MID_PEAK
+        assert timers.wakes[-1] == datetime(2026, 8, 4, 0, 0, tzinfo=UTC)  # 17:00 PDT again
+        coordinator._parent.async_update_listeners.assert_called_once_with()
+        assert _missed_records(caplog) == []
+
+    def test_a_late_wake_warns_too(self, caplog: pytest.LogCaptureFixture):
+        # A suspend delays the wake itself; when it fires first, it reports.
+        coordinator = _coordinator(_pacific(2026, 8, 3, 16, 30))
+        with freeze_time(_pacific(2026, 8, 3, 16, 30)):
+            _update(coordinator)
+        with freeze_time(_pacific(2026, 8, 3, 17, 30)):
+            _update(coordinator)
+        records = _missed_records(caplog)
+        assert len(records) == 1
+        assert "1800 s late" in records[0].getMessage()
+
+    def test_a_wake_on_time_does_not_warn(self, caplog: pytest.LogCaptureFixture):
+        coordinator = _coordinator(_pacific(2026, 8, 3, 16, 30))
+        with freeze_time(_pacific(2026, 8, 3, 16, 30)):
+            scheduled = _update(coordinator)
+        with freeze_time(scheduled[0]):
+            _update(coordinator)
+        assert coordinator.period is TodPeriod.ON_PEAK
+        assert _missed_records(caplog) == []
+
+    def test_start_arms_one_five_minute_recheck(self):
+        coordinator, created = _built()
+        timers = _Timers()
+        with freeze_time(_pacific(2026, 8, 3, 10)):
+            _start(coordinator, timers)
+            _start(coordinator, timers)
+        assert len(timers.intervals) == 2
+        action, interval, kwargs = timers.intervals[-1]
+        assert action == coordinator._on_recheck
+        assert interval == tod_pricing.TOD_RECHECK_INTERVAL
+        assert tod_pricing.TOD_RECHECK_INTERVAL.total_seconds() == 300
+        assert kwargs["name"].startswith("pge_energy")
+        # Starting again replaced the first interval instead of adding one.
+        timers.interval_unsubs[0].assert_called_once_with()
+        timers.interval_unsubs[1].assert_not_called()
+
+    def test_start_arms_the_recheck_when_the_first_refresh_raises(self):
+        coordinator, created = _built()
+        timers = _Timers()
+        with (
+            timers.patched(),
+            patch.object(coordinator, "async_refresh", side_effect=RuntimeError("boom")),
+            pytest.raises(RuntimeError),
+        ):
+            asyncio.run(coordinator.async_start())
+        assert len(timers.intervals) == 1
+        timers.interval_unsubs[0].assert_not_called()
+
+    def test_start_arms_the_recheck_when_the_first_refresh_fails(self, caplog: pytest.LogCaptureFixture):
+        coordinator, created = _built()
+        timers = _Timers()
+        with (
+            freeze_time(_pacific(2026, 8, 3, 10)),
+            patch.object(tod_pricing, "resolve_rate_card", side_effect=ValueError("bad row")),
+        ):
+            _start(coordinator, timers)
+        assert coordinator.last_update_success is False
+        assert len(timers.intervals) == 1
+        timers.interval_unsubs[0].assert_not_called()
+        # The next recheck recomputes once the cause is gone.
+        with freeze_time(_pacific(2026, 8, 3, 10, 5)):
+            _fire_recheck(timers, created)
+        assert coordinator.last_update_success is True
+        assert timers.wakes == [datetime(2026, 8, 4, 0, 0, tzinfo=UTC)]
+
+    def test_stop_cancels_the_recheck_and_the_wake(self):
+        coordinator, created = _built()
+        timers = _Timers()
+        with freeze_time(_pacific(2026, 8, 3, 10)):
+            _start(coordinator, timers)
+        asyncio.run(coordinator.async_stop())
+        timers.interval_unsubs[0].assert_called_once_with()
+        timers.wake_unsubs[0].assert_called_once_with()
+        assert coordinator.next_wake_at is None
+        # A recheck callback already queued, or a refresh still in flight,
+        # arms nothing after the stop.
+        coordinator._on_recheck(datetime.now(UTC))
+        assert created == []
+        with freeze_time(_pacific(2026, 8, 3, 10, 5)), timers.patched():
+            asyncio.run(coordinator.async_refresh())
+        assert len(timers.wakes) == 1
         assert coordinator.next_wake_at is None
 
 
