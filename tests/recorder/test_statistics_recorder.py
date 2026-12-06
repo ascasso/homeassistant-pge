@@ -21,12 +21,13 @@ from homeassistant.setup import async_setup_component
 from custom_components.pge_energy import backfill
 from custom_components.pge_energy import coordinator as coordinator_mod
 from custom_components.pge_energy import statistics as stats_mod
+from custom_components.pge_energy.api import _parse_usage_response
 from custom_components.pge_energy.const import (
     STATISTIC_ID_SUFFIX_CONSUMPTION,
     STATISTIC_ID_SUFFIX_COST,
 )
 from custom_components.pge_energy.coordinator import PGECoordinator
-from custom_components.pge_energy.day_validation import validate_hourly_day
+from custom_components.pge_energy.day_validation import clip_hourly_to_local_day, validate_hourly_day
 from custom_components.pge_energy.models import UsageInterval, UsageResolution
 from custom_components.pge_energy.statistics import (
     _as_utc_datetime,
@@ -614,3 +615,166 @@ async def test_partial_hours_wait_for_the_record_when_its_first_read_fails(recor
     assert sum(states) == pytest.approx(30.0)
     rows = (await _read_rows(hass, sid, day_start, day_end))[sid]
     assert float(rows[-1]["sum"]) == pytest.approx(30.0)
+
+
+_MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+
+
+def _raw_hour(day: date, hour: int, kwh: str, amount: float) -> dict:
+    """One HOURLY ``getUsageCompare`` row (naive Pacific wall time)."""
+    return {
+        "intervalTime": f"{day.day:02d}-{_MONTHS[day.month - 1]}-{day.year} {hour:02d}:00:00",
+        "kwh": kwh,
+        "intervalSize": 60,
+        "usageStatus": "kWh-Delivered",
+        "amount": amount,
+        "startDate": None,
+        "endDate": None,
+        "temperature": "48",
+    }
+
+
+@pytest.mark.asyncio
+async def test_fall_back_day_hourly_download_replaces_its_daily_total(recorder_mock, hass):
+    """Fork issue 19: the 25-hour day that fell back to a DAILY total is downloaded hourly again.
+
+    The owner's store: 2026-11-01 complete with ``"daily"``, 27.0 kWh and a 0.0
+    cost (a zero total, not recorded) on the 07:00 UTC midnight row. PGE sent
+    the repeated 01:00 hour once, so the parser adds an explicit null hour at
+    09:00 UTC. The day keeps a real 12.5 kWh midnight hour (issue 45).
+    """
+    assert await async_setup_component(hass, "homeassistant", {})
+    await hass.async_block_till_done()
+
+    account_key = "recorderfallback19"
+    day = date(2026, 11, 1)
+    day_start, day_end = local_day_bounds(day)
+    assert day_end - day_start == timedelta(hours=25)
+    next_start, next_end = local_day_bounds(day + timedelta(days=1))
+    prior_start, _ = local_day_bounds(day - timedelta(days=1))
+    kwh_sid = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_CONSUMPTION)
+    cost_sid = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_COST)
+    store = ImportStoreData(account_key=account_key, coarse_provenance_migration_done=True)
+
+    # The day before (hourly), the parked DAILY total, the day after (hourly).
+    prior = [_hour_with_cost(account_key, prior_start + timedelta(hours=h), 1.0, 0.25) for h in range(2)]
+    await async_import_with_baseline(hass, account_key, prior, coarse_record=store)
+    daily = [
+        UsageInterval(
+            account_key=account_key,
+            resolution=UsageResolution.DAILY,
+            start=day_start,
+            end=day_end,
+            kwh=Decimal("27.0"),
+            amount=Decimal("0"),
+            temperature=None,
+            usage_status=None,
+            interval_size=None,
+            source_timestamp=None,
+        )
+    ]
+    stage_coarse_totals(store, daily, include_cost=True)
+    await async_import_with_baseline(hass, account_key, daily, coarse_record=store)
+    after = [_hour_with_cost(account_key, next_start + timedelta(hours=h), 2.0, 0.5) for h in range(24)]
+    await async_import_with_baseline(hass, account_key, after, coarse_record=store)
+    await async_wait_recorder_queue(hass)
+    assert store.coarse_kwh_dates == {"2026-11-01": "daily"}
+    assert store.coarse_cost_dates == {}
+    parked = (await _read_rows(hass, kwh_sid, day_start, day_end))[kwh_sid]
+    assert [float(row["state"]) for row in parked] == [27.0]
+    assert float((await _read_rows(hass, kwh_sid, next_start, next_end))[kwh_sid][-1]["sum"]) == pytest.approx(
+        2.0 + 27.0 + 48.0
+    )
+
+    # The hourly download, parsed from the live shape (01:00 sent once).
+    raw = [_raw_hour(day, hour, "12.5" if hour == 0 else "1.25", 3.50 if hour == 0 else 0.25) for hour in range(24)] + [
+        _raw_hour(day + timedelta(days=1), 0, "2.0", 0.5)
+    ]
+    response = _parse_usage_response(
+        {"data": {"getUsageCompare": {"hourlyUsageList": raw}}}, UsageResolution.HOURLY, account_key
+    )
+    clipped = clip_hourly_to_local_day(day, response.intervals)
+    assert validate_hourly_day(day, clipped, clip_boundary=False) == (True, "complete_with_gap")
+    stage_coarse_totals(store, clipped, include_cost=True)
+    result = await async_import_with_baseline(hass, account_key, clipped, coarse_record=store)
+    await async_wait_recorder_queue(hass)
+
+    gap = datetime(2026, 11, 1, 9, tzinfo=UTC)
+    kwh_rows = (await _read_rows(hass, kwh_sid, day_start, day_end))[kwh_sid]
+    cost_rows = (await _read_rows(hass, cost_sid, day_start, day_end))[cost_sid]
+    expected_starts = [s for s in (day_start + timedelta(hours=h) for h in range(25)) if s != gap]
+    assert [_as_utc_datetime(row["start"]) for row in kwh_rows] == expected_starts
+    assert [_as_utc_datetime(row["start"]) for row in cost_rows] == expected_starts
+    assert [float(row["state"]) for row in kwh_rows] == pytest.approx([12.5, *[1.25] * 23])
+    assert [float(row["state"]) for row in cost_rows] == pytest.approx([3.50, *[0.25] * 23])
+    assert float(kwh_rows[-1]["sum"]) == pytest.approx(2.0 + 12.5 + 23 * 1.25)
+    assert float(cost_rows[-1]["sum"]) == pytest.approx(0.5 + 3.50 + 23 * 0.25)
+    assert result.coarse_kwh.retired == ("2026-11-01",)
+    assert store.coarse_kwh_dates == {}
+    assert store.coarse_cost_dates == {}
+
+    # The day after moved with the new total: sums stay consistent and rising.
+    later = (await _read_rows(hass, kwh_sid, next_start, next_end))[kwh_sid]
+    sums = [float(row["sum"]) for row in later]
+    assert sums == sorted(sums)
+    assert sums[-1] == pytest.approx(2.0 + 12.5 + 23 * 1.25 + 48.0)
+    later_cost = (await _read_rows(hass, cost_sid, next_start, next_end))[cost_sid]
+    assert float(later_cost[-1]["sum"]) == pytest.approx(0.5 + 3.50 + 23 * 0.25 + 24 * 0.5)
+
+
+@pytest.mark.asyncio
+async def test_daily_total_over_a_complete_fall_back_hourly_day_is_rejected(recorder_mock, hass):
+    """Fork issue 19: 24 stored hours (no row at the 09:00 UTC gap) keep the day; no record entry survives.
+
+    The day can meet a DAILY total again after its hourly import, for example
+    when an ack failure marks it failed and the same job's daily tier fetches it.
+    """
+    assert await async_setup_component(hass, "homeassistant", {})
+    await hass.async_block_till_done()
+
+    account_key = "recorderfallback19r"
+    day = date(2026, 11, 1)
+    day_start, day_end = local_day_bounds(day)
+    kwh_sid = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_CONSUMPTION)
+    cost_sid = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_COST)
+    store = ImportStoreData(account_key=account_key, coarse_provenance_migration_done=True)
+
+    raw = [_raw_hour(day, hour, "12.5" if hour == 0 else "1.25", 3.50 if hour == 0 else 0.25) for hour in range(24)] + [
+        _raw_hour(day + timedelta(days=1), 0, "2.0", 0.5)
+    ]
+    response = _parse_usage_response(
+        {"data": {"getUsageCompare": {"hourlyUsageList": raw}}}, UsageResolution.HOURLY, account_key
+    )
+    hourly = clip_hourly_to_local_day(day, response.intervals)
+    await async_import_with_baseline(hass, account_key, hourly, coarse_record=store)
+    await async_wait_recorder_queue(hass)
+
+    daily = [
+        UsageInterval(
+            account_key=account_key,
+            resolution=UsageResolution.DAILY,
+            start=day_start,
+            end=day_end,
+            kwh=Decimal("27.0"),
+            amount=Decimal("6.00"),
+            temperature=None,
+            usage_status=None,
+            interval_size=None,
+            source_timestamp=None,
+        )
+    ]
+    stage_coarse_totals(store, daily, include_cost=True)
+    assert store.coarse_kwh_dates == {"2026-11-01": "daily"}
+    assert store.coarse_cost_dates == {"2026-11-01": "daily"}
+    result = await async_import_with_baseline(hass, account_key, daily, coarse_record=store)
+    await async_wait_recorder_queue(hass)
+
+    assert result.coarse_kwh.rejected == ("2026-11-01",)
+    assert result.coarse_cost.rejected == ("2026-11-01",)
+    assert store.coarse_kwh_dates == {}
+    assert store.coarse_cost_dates == {}
+    kwh_rows = (await _read_rows(hass, kwh_sid, day_start, day_end))[kwh_sid]
+    cost_rows = (await _read_rows(hass, cost_sid, day_start, day_end))[cost_sid]
+    assert [float(row["state"]) for row in kwh_rows] == pytest.approx([12.5, *[1.25] * 23])
+    assert [float(row["state"]) for row in cost_rows] == pytest.approx([3.50, *[0.25] * 23])
+    assert float(kwh_rows[-1]["sum"]) == pytest.approx(12.5 + 23 * 1.25)

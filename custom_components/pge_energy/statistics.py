@@ -49,7 +49,7 @@ from .const import (
 from .models import UsageInterval, UsageResolution
 from .options import pge_display_name
 from .store import ImportStoreData, SaveStore
-from .time_util import PGE_TZ, local_day_bounds, today_local
+from .time_util import PGE_TZ, is_second_repeated_hour, local_day_bounds, today_local
 from .usage_direction import split_signed_usage
 
 _LOGGER = logging.getLogger(__name__)
@@ -1027,9 +1027,11 @@ def _is_complete_hourly_day(stored: Mapping[datetime, float], slots: list[dateti
     """Every hour of the day is stored and more than one of them carries energy.
 
     One non-zero row among zeros is the shape of a total with deferred hours,
-    so it never counts as complete hourly detail.
+    so it never counts as complete hourly detail. The second 01:00 hour of the
+    fall-back day may be missing: when PGE sends that hour once, the parser
+    adds an explicit null hour there, which writes no row (fork issue 19).
     """
-    if not all(slot in stored for slot in slots):
+    if not all(slot in stored or is_second_repeated_hour(slot) for slot in slots):
         return False
     return sum(1 for state in stored.values() if state != 0.0) >= 2
 

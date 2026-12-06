@@ -9,7 +9,7 @@ already holds energy, and the stored rows of the 1st are kept as they are.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -376,3 +376,42 @@ def test_stage_restore_puts_back_prior_entries_per_series():
     stage.restore(store, cost_days=(other.isoformat(),))
     assert store.coarse_cost_dates == {first.isoformat(): COARSE_TIER_MONTHLY}
     assert store.coarse_kwh_dates == {first.isoformat(): COARSE_TIER_DAILY, untouched: COARSE_TIER_DAILY}
+
+
+# --- A DAILY total over a complete fall-back day stored hourly (fork issue 19) --------
+
+FALL_BACK = date(2026, 11, 1)
+ORDINARY = date(2026, 11, 2)
+
+
+def test_daily_total_is_rejected_over_a_complete_ordinary_hourly_day():
+    slots = _slots(ORDINARY)
+    stored = _stored(dict.fromkeys(slots, 1.25))
+    overlay = {slots[0]: 30.0}
+    result = _reconcile_coarse_fine_rows(stored, overlay, coarse_starts={slots[0]: COARSE_TIER_DAILY}, record={})
+    assert result.rejected == (ORDINARY.isoformat(),)
+    assert overlay == {}
+
+
+def test_daily_total_is_rejected_over_a_complete_fall_back_hourly_day():
+    """24 stored rows on the 25-hour day: the second 01:00 (09:00 UTC) is an explicit gap, no row."""
+    slots = _slots(FALL_BACK)
+    assert len(slots) == 25
+    gap = slots[2]
+    assert gap == datetime(2026, 11, 1, 9, tzinfo=UTC)
+    stored = _stored({s: 1.25 for s in slots if s != gap})
+    overlay = {slots[0]: 27.0}
+    result = _reconcile_coarse_fine_rows(stored, overlay, coarse_starts={slots[0]: COARSE_TIER_DAILY}, record={})
+    assert result.rejected == (FALL_BACK.isoformat(),)
+    assert overlay == {}
+
+
+@pytest.mark.parametrize("missing_hour", [1, 3])
+def test_fall_back_day_missing_another_hour_is_not_complete(missing_hour):
+    """Only the second 01:00 may be missing; the first 01:00 (08:00 UTC) or any other hour may not."""
+    slots = _slots(FALL_BACK)
+    stored = _stored({s: 1.25 for i, s in enumerate(slots) if i not in (2, missing_hour)})
+    overlay = {slots[0]: 27.0}
+    result = _reconcile_coarse_fine_rows(stored, overlay, coarse_starts={slots[0]: COARSE_TIER_DAILY}, record={})
+    assert result.rejected == ()
+    assert result.recorded == ((FALL_BACK.isoformat(), COARSE_TIER_DAILY),)
