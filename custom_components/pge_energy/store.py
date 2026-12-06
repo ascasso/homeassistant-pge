@@ -206,10 +206,12 @@ class ImportStoreData:
     # usage import progress. Missing on older stores until the next billing sync.
     billing_statements: list[dict[str, str]] = field(default_factory=list)
     # Start (ISO, as the snapshot's bill has it) of the current statement for
-    # which a payment-history walk from the top reached an earlier statement's
-    # BILL row or the real end of the history: the list then holds that
-    # statement's predecessor, or PGE lists none (fork issue 189,
-    # ``billing_statements.previous_statement_known``). Kept by a checkpoint
+    # which a payment-history walk from the top was decided True by
+    # ``billing_statements.PreviousStatementScan``: the first BILL-typed row
+    # below that statement's own rows had valid dates (the list holds the
+    # statement directly before it), or the walk reached the end of a history
+    # whose total PGE reported (PGE lists none). Fork issue 189,
+    # ``billing_statements.previous_statement_known``. Kept by a checkpoint
     # reset like the list. None on older stores until such a walk runs.
     billing_statements_known_for: str | None = None
     tip_intervals: list[dict[str, Any]] = field(default_factory=list)

@@ -32,6 +32,7 @@ from custom_components.pge_energy.billing_models import (
 )
 from custom_components.pge_energy.billing_statements import (
     STATEMENT_HISTORY_LIMIT,
+    PreviousStatementScan,
     is_earlier_statement,
     previous_statement_known,
     record_statement_from_snapshot,
@@ -44,7 +45,7 @@ from custom_components.pge_energy.const import CONF_ACCOUNT_ID, CONF_ACCOUNT_KEY
 from custom_components.pge_energy.coordinator import PGECoordinator
 from custom_components.pge_energy.exceptions import PGEConnectionError, PGEGraphQLError
 from custom_components.pge_energy.store import ImportStoreData, async_load_import_state, async_save_import_state
-from custom_components.pge_energy.websocket import websocket_accounts
+from custom_components.pge_energy.websocket import _sync_payload, websocket_accounts
 from tests.loaded_entries import add_loaded_entry
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "billing"
@@ -226,6 +227,7 @@ def _fixture_client(
     ledger_rows: int | None = None,
     rows: list[dict[str, Any]] | None = None,
     current: tuple[str, str] | None = None,
+    report_total: bool = True,
 ) -> PGEBillingApiClient:
     """A real billing client whose GraphQL answers come from the billing fixtures.
 
@@ -248,6 +250,8 @@ def _fixture_client(
         rows_now = all_rows[:ledger_rows]
         paging = variables["php"]["pagingParams"]
         history["totalDetailsRecords"] = len(rows_now)
+        if not report_total:
+            del history["totalDetailsRecords"]
         history["paymentHistoryDetails"] = rows_now[paging["offset"] : paging["offset"] + paging["limit"]]
         return page
 
@@ -637,3 +641,176 @@ def test_the_known_marker_survives_a_store_round_trip_and_an_older_store_loads_n
     raw = store.to_dict()
     raw["billing_statements_known_for"] = 12
     assert ImportStoreData.from_dict(raw).billing_statements_known_for is None
+
+
+# -- Round 3: what decides the flag (review items 1 to 3) ---------------------
+
+
+def _payment_row(date: str) -> dict[str, Any]:
+    return {
+        "date": f"{date}T07:00:00.000Z",
+        "amountPaid": 10.0,
+        "type": "Payment",
+        "amountDue": 0,
+        "kwh": 0,
+        "billingPeriodStartDate": "",
+        "billingPeriodEndDate": "",
+        "encryptedBillId": "<REDACTED>",
+    }
+
+
+def _dateless_row(date: str, kind: str = "Adjustment") -> dict[str, Any]:
+    """A row PGE does not type as a payment, so it parses as a BILL, with no period dates."""
+    return {**_payment_row(date), "type": kind, "amountPaid": 0, "amountDue": 5.0}
+
+
+async def _known_after(rows: list[dict[str, Any]], **kwargs: Any) -> tuple[bool, ImportStoreData]:
+    coord = _sync_coordinator()
+    page_limit = kwargs.pop("page_limit", 15)
+    client = _fixture_client(coord, rows=rows, current=("2026-06-04", "2026-07-06"), **kwargs)
+    await _run_sync(coord, client, page_limit=page_limit)
+    return previous_statement_known(coord.import_store, coord.account_snapshot), coord.import_store
+
+
+@pytest.mark.asyncio
+async def test_a_dateless_bill_row_below_the_current_one_decides_not_known():
+    """Probe P1: an older statement below a dateless BILL row must not count as the previous one."""
+    known, store = await _known_after(
+        [
+            _bill_row("2026-06-04", "2026-07-06"),
+            _payment_row("2026-06-30"),
+            _dateless_row("2026-06-04", kind="Bill"),
+            _payment_row("2026-06-01"),
+            _bill_row("2026-04-05", "2026-05-05"),
+        ]
+    )
+    assert known is False
+    # The list still records what it read; the panel's gap rule decides.
+    assert store.billing_statements == [_period("2026-06-04", "2026-07-06"), _period("2026-04-05", "2026-05-05")]
+
+
+@pytest.mark.asyncio
+async def test_a_dateless_bill_row_above_the_current_one_decides_not_known():
+    known, _store = await _known_after(
+        [
+            _dateless_row("2026-07-20"),
+            _bill_row("2026-06-04", "2026-07-06"),
+            _bill_row("2026-05-05", "2026-06-04"),
+        ]
+    )
+    assert known is False
+
+
+@pytest.mark.asyncio
+async def test_versions_of_the_current_statement_are_passed_over():
+    utc_copy = _bill_row("2026-06-04", "2026-07-06")
+    utc_copy["billingPeriodStartDate"] = "2026-06-04T00:00:00.000Z"
+    utc_copy["billingPeriodEndDate"] = "2026-07-06T00:00:00.000Z"
+    known, _store = await _known_after(
+        [
+            utc_copy,
+            _bill_row("2026-06-03", "2026-07-06"),  # an earlier-starting version, mostly inside
+            _bill_row("2026-06-04", "2026-07-06"),
+            _payment_row("2026-06-01"),
+            _bill_row("2026-05-05", "2026-06-04"),
+        ]
+    )
+    assert known is True
+
+
+@pytest.mark.asyncio
+async def test_the_deciding_row_on_a_later_page_of_the_same_walk():
+    rows = [
+        _bill_row("2026-06-04", "2026-07-06", date="2026-07-13"),
+        _payment_row("2026-06-30"),
+        _payment_row("2026-06-20"),
+        _bill_row("2026-05-05", "2026-06-04", date="2026-06-04"),
+    ]
+    assert (await _known_after(rows, page_limit=2))[0] is True
+    dateless = [*rows[:3], _dateless_row("2026-06-10"), *rows[3:]]
+    assert (await _known_after(dateless, page_limit=2))[0] is False
+    # The same rows on one page decide the same way.
+    assert (await _known_after(rows))[0] is True
+    assert (await _known_after(dateless))[0] is False
+
+
+@pytest.mark.asyncio
+async def test_a_row_that_does_not_parse_before_any_earlier_statement_decides_not_known():
+    unparsed = {**_bill_row("2026-05-05", "2026-06-04"), "date": "not a date"}
+    known, _store = await _known_after(
+        [_bill_row("2026-06-04", "2026-07-06"), unparsed, _bill_row("2026-04-05", "2026-05-05")]
+    )
+    assert known is False
+
+
+def test_scan_decides_once():
+    current = _midnight("2026-06-04")
+    dateless = LedgerEvent(event_type=LedgerEventType.BILL, date=_midnight("2026-06-10"), amount_due=5.0)
+    scan = PreviousStatementScan(current)
+    assert scan.feed([_bill("2026-06-04", "2026-07-06")]) is None
+    assert scan.feed([dateless]) is False
+    assert scan.feed([_bill("2026-05-05", "2026-06-04")]) is False
+    assert scan.end_reached(total_reported=True) is False
+    scan = PreviousStatementScan(current)
+    assert scan.feed([_bill("2026-05-05", "2026-06-04"), dateless]) is True
+    scan = PreviousStatementScan(current)
+    assert scan.end_reached(total_reported=False) is None
+    assert scan.end_reached(total_reported=True) is True
+
+
+@pytest.mark.asyncio
+async def test_an_end_of_history_without_a_reported_total_is_not_the_end():
+    """Probe P2: a response without totalDetailsRecords looks like the whole history."""
+    rows = [_bill_row("2026-06-04", "2026-07-06"), _payment_row("2026-06-30")]
+    known, store = await _known_after(rows, report_total=False)
+    assert known is False
+    # The ledger walk itself pages and ends exactly as before.
+    assert store.billing_history_complete is True
+    assert store.billing_history_total == 2
+    assert store.billing_history_offset == 2
+    known, _store = await _known_after(rows)
+    assert known is True
+
+
+@pytest.mark.asyncio
+async def test_the_page_says_whether_pge_reported_the_total():
+    coord = _sync_coordinator()
+    for report, expected in ((True, True), (False, False)):
+        client = _fixture_client(coord, ledger_rows=3, report_total=report)
+        page = await client.fetch_payment_history_page(
+            "enc-a", "enc-p", account_number=coord.account_id, limit=15, offset=0
+        )
+        assert page.total_reported is expected
+        assert page.total == 3
+        assert page.row_count == 3
+
+
+# -- Round 3: the sync message tells an open panel the statements changed -----
+
+
+def test_the_sync_payload_revision_follows_the_statement_fields():
+    hass = _spec_hass()
+    coord = _payload_coordinator(hass)
+    coord.auth_manager.token_expires_at = None
+    first = _sync_payload("entry1", coord)["statements_revision"]
+    assert isinstance(first, str) and first
+    # Nothing changed: the same revision, as on a poll that keeps failing one day.
+    assert _sync_payload("entry1", coord)["statements_revision"] == first
+    coord.import_store.billing_statements = list(FIXTURE_STATEMENTS[:2])
+    second = _sync_payload("entry1", coord)["statements_revision"]
+    assert second != first
+    coord.account_snapshot = AccountSnapshot(
+        account_number="1234567890",
+        bill=BillDetails(period_start=_midnight("2026-06-04"), period_end=_midnight("2026-07-06")),
+    )
+    assert _sync_payload("entry1", coord)["statements_revision"] == second
+    coord.import_store.billing_statements_known_for = _midnight("2026-06-04").isoformat()
+    assert _sync_payload("entry1", coord)["statements_revision"] not in (first, second)
+    # Billing off: the account list sends nothing, so the revision does not move.
+    off = _payload_coordinator(_spec_hass(), include_billing=False)
+    off.auth_manager.token_expires_at = None
+    blank = _sync_payload("entry1", off)["statements_revision"]
+    off.import_store.billing_statements = list(FIXTURE_STATEMENTS[:2])
+    assert _sync_payload("entry1", off)["statements_revision"] == blank
+    # Dates only: the payload carries a digest, not the dates.
+    assert "billing_statements" not in _sync_payload("entry1", coord)

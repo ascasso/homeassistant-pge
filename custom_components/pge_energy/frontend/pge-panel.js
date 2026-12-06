@@ -145,17 +145,21 @@ export function resolveLandingSelector(section) {
 }
 
 /**
- * True when a sync message reports a finished step for an entry: its status,
- * `last_successful_update` or `last_api_error` changed since the previous
- * message. Progress counters alone do not count. The billing sync runs inside
- * the poll and the history job, so its results are stored by then.
+ * True when a sync message reports a change the account list may follow: the
+ * entry's status, `last_successful_update`, `last_api_error` or
+ * `statements_revision` (a digest of the statement fields of
+ * `pge_energy/accounts`) changed since the previous message. Progress counters
+ * alone do not count. A scheduled poll that keeps failing on one day changes
+ * none of the first three; the revision changes when its billing sync records
+ * other statement dates or a new `previous_statement_known` (fork issue 189).
  */
 export function syncStateChanged(prior, entry) {
   if (!prior || !entry) return false;
   return (
     entry.status !== prior.status ||
     entry.last_successful_update !== prior.last_successful_update ||
-    entry.last_api_error !== prior.last_api_error
+    entry.last_api_error !== prior.last_api_error ||
+    entry.statements_revision !== prior.statements_revision
   );
 }
 
@@ -2865,9 +2869,9 @@ class PgeEnergyPanel extends HTMLElement {
   }
 
   /**
-   * After a sync changed the active entry's status, `last_successful_update` or
-   * `last_api_error` (the billing sync runs inside the poll and the history
-   * job, before that message), read the account list again, but only while
+   * After a sync message for the active entry that {@link syncStateChanged}
+   * accepts (the billing sync runs inside the poll and the history job, before
+   * that message), read the account list again, but only while
    * Last cycle resolves as approximate because its dates are not known yet,
    * and at most once per {@link STATEMENTS_REFRESH_MS}: a call inside that
    * time is moved to its end (fork issue 189). No recorder read.

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from typing import Any
 
@@ -298,16 +300,10 @@ def _account_payload(hass: HomeAssistant, entry_id: str, coordinator: PGECoordin
         },
         "statistic_ids": _statistic_ids(account_key),
         "bill_pdf": dict(coordinator.bill_pdf_summary or {}),
-        # Statement periods for the Last cycle preset, newest first (fork issue
-        # 189). Empty with billing import off, like the bill sensors.
-        "billing_statements": statement_periods_payload(coordinator.import_store) if include_billing else [],
-        # True when the list holds the current statement's predecessor, or PGE
-        # lists none before it; False while that is not known (fork issue 189).
-        "previous_statement_known": (
-            previous_statement_known(coordinator.import_store, coordinator.account_snapshot)
-            if include_billing
-            else False
-        ),
+        # Statement periods for the Last cycle preset, newest first, and whether
+        # they hold the statement directly before the current one or PGE lists
+        # none (fork issue 189). Empty and False with billing import off.
+        **_statement_fields(coordinator),
         "tod": _tod_payload(coordinator),
         "entity_ids": _entity_ids(hass, account_key),
     }
@@ -382,6 +378,29 @@ def _tod_payload(coordinator: PGECoordinator) -> dict[str, Any]:
 
 
 @callback
+def _statement_fields(coordinator: PGECoordinator) -> dict[str, Any]:
+    """``billing_statements`` and ``previous_statement_known`` as ``pge_energy/accounts`` sends them."""
+    if not bool(get_entry_option(coordinator.entry, CONF_INCLUDE_BILLING, DEFAULT_INCLUDE_BILLING)):
+        return {"billing_statements": [], "previous_statement_known": False}
+    store = coordinator.import_store
+    return {
+        "billing_statements": statement_periods_payload(store),
+        "previous_statement_known": previous_statement_known(store, coordinator.account_snapshot),
+    }
+
+
+def _statements_revision(coordinator: PGECoordinator) -> str:
+    """Short digest of the statement fields of ``pge_energy/accounts`` (fork issue 189).
+
+    It changes exactly when a new read of the account list would give the
+    panel other statement dates or another ``previous_statement_known``,
+    whichever sync step changed them, so an open panel can read the list again
+    without getting the list in every sync message.
+    """
+    blob = json.dumps(_statement_fields(coordinator), sort_keys=True, separators=(",", ":"))
+    return hashlib.blake2s(blob.encode(), digest_size=8).hexdigest()
+
+
 def _sync_payload(entry_id: str, coordinator: PGECoordinator) -> dict[str, Any]:
     snap = coordinator.sync_progress
     freshness = coordinator.freshness
@@ -403,6 +422,7 @@ def _sync_payload(entry_id: str, coordinator: PGECoordinator) -> dict[str, Any]:
         "data_age_seconds": freshness.data_age_seconds,
         "last_api_error": freshness.last_api_error,
         "auth_expiration": (auth.token_expires_at.isoformat() if auth.token_expires_at else None),
+        "statements_revision": _statements_revision(coordinator),
     }
 
 

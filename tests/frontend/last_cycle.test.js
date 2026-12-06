@@ -619,4 +619,11 @@ describe("The sync message that starts a statement refetch", () => {
     assert.equal(syncStateChanged(base, { ...base, status: "complete" }), true);
     assert.equal(syncStateChanged(base, { ...base, last_api_error: "failed_days=2026-12-05" }), true);
   });
+
+  it("a poll that keeps failing on one day still counts when its billing sync changed the statements", () => {
+    const failing = { ...base, last_api_error: "failed_days=2026-12-05", statements_revision: "aaaa" };
+    // Same status, same last_successful_update, same failed day: only the revision moves.
+    assert.equal(syncStateChanged(failing, { ...failing }), false);
+    assert.equal(syncStateChanged(failing, { ...failing, statements_revision: "bbbb" }), true);
+  });
 });

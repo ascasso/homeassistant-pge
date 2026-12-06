@@ -17,11 +17,13 @@ The panel also needs to know whether the list can be missing statements
 between the current one and the latest earlier one it holds. The import Store
 field ``billing_statements_known_for`` is the current statement's start (ISO)
 for which a ledger walk that began at the top of the payment history (offset 0)
-reached either a ``BILL`` row of an earlier statement or the end of the
-history. While it equals the current start, every statement from the current
-one back to its predecessor has been recorded, or PGE lists none before it
-(``previous_statement_known``). The list itself is never pruned by this; the
-panel decides what to do with it.
+was decided True by :class:`PreviousStatementScan`: going down from the top,
+the first ``BILL``-typed row that is not a version of the current statement
+had valid dates (so the list holds the statement directly before the current
+one), or the walk read to the end of a history whose total PGE reported with no
+such row (PGE lists none). While it equals the current start,
+``previous_statement_known`` is True. The list itself is never pruned by this;
+the panel decides what to do with it.
 """
 
 from __future__ import annotations
@@ -144,31 +146,74 @@ def is_earlier_statement(start: datetime, end: datetime, current_start: datetime
     return inside * 2 <= end - start
 
 
-def page_reaches_previous(events: Iterable[LedgerEvent], current_start: datetime) -> bool:
-    """True when a page holds a ``BILL`` row of a statement before ``current_start``."""
-    for event in events:
-        start, end = event.period_start, event.period_end
-        if event.event_type != LedgerEventType.BILL or start is None or end is None:
-            continue
-        if start.tzinfo is None or end.tzinfo is None or end <= start:
-            continue
-        if is_earlier_statement(start, end, current_start):
-            return True
-    return False
+class PreviousStatementScan:
+    """Whether a walk from the top of the payment history reached the current statement's predecessor.
+
+    Feed it every response of one walk that began at offset 0, in order. Going
+    down from the top, ``BILL`` rows that are the current statement (not
+    earlier by :func:`is_earlier_statement`: its own row, a re-issued or
+    shifted version, the same date in another time zone, or a later period)
+    are passed over. The first other ``BILL``-typed row decides: with valid
+    dates (both aware, start before end) it is the predecessor, so ``result``
+    becomes True; without them (an adjustment, which PGE also types as a bill,
+    or a statement whose dates did not parse) ``result`` becomes False, and
+    nothing below it can change that. A response holding a row that did not
+    parse at all decides False while undecided, whatever else it holds,
+    because that row could be the predecessor and its place among the parsed
+    rows is lost. The real end of the
+    history with nothing decided means PGE lists no earlier statement, but only
+    when PGE reported the total (``end_reached``). ``result`` stays None while
+    undecided. A response read again (the ledger walk re-reads the last hour of
+    a page) changes nothing: its rows were passed over the first time.
+    """
+
+    def __init__(self, current_start: datetime) -> None:
+        self.current_start = current_start
+        self.result: bool | None = None
+
+    def feed(self, events: Iterable[LedgerEvent], *, unparsed_rows: int = 0) -> bool | None:
+        """Read one response, top row first; return ``result``."""
+        if self.result is not None:
+            return self.result
+        if unparsed_rows > 0:
+            # Where that row sat among the parsed ones is lost.
+            self.result = False
+            return self.result
+        for event in events:
+            if event.event_type != LedgerEventType.BILL:
+                continue
+            start, end = event.period_start, event.period_end
+            if start is None or end is None or start.tzinfo is None or end.tzinfo is None or end <= start:
+                self.result = False
+                return self.result
+            if is_earlier_statement(start, end, self.current_start):
+                self.result = True
+                return self.result
+        return self.result
+
+    def end_reached(self, *, total_reported: bool) -> bool | None:
+        """The walk read the last row of the history; return ``result``."""
+        if self.result is None and total_reported:
+            self.result = True
+        return self.result
 
 
 def mark_previous_statement_known(store: ImportStoreData, current_start: datetime) -> None:
-    """Note that the list holds every statement back to the predecessor of ``current_start``."""
+    """Note that the list holds the predecessor of ``current_start``, or that PGE lists none."""
     store.billing_statements_known_for = current_start.isoformat()
 
 
 def previous_statement_known(store: ImportStoreData, snapshot: AccountSnapshot | None) -> bool:
-    """True when the stored list holds the current statement's predecessor, or PGE lists none.
+    """True when the stored list holds the statement directly before the current one, or PGE lists none.
 
-    False with no current statement, before the first walk from the top of
-    the payment history reached an earlier statement or the end (an older
-    Store, a walk still resuming deep in the history, billing just turned
-    on), and after a new current statement until such a walk ran again.
+    That is: a walk from the top of the payment history, made while the
+    snapshot's current statement was current, decided True
+    (:class:`PreviousStatementScan`). False with no current statement, before
+    such a walk (an older Store, a walk still resuming deep in the history,
+    billing just turned on), when the walk was decided False (a ``BILL``-typed
+    row without valid dates, or a row that did not parse, before any earlier
+    statement; or an end of the history without a reported total), and after a
+    new current statement until such a walk decided True again.
     """
     bill = snapshot.bill if snapshot is not None else None
     if bill is None or bill.period_start is None:
