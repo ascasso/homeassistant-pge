@@ -1724,7 +1724,10 @@ const TOD_RATE_SOURCE_LABELS = {
 };
 
 /** Daily calendars read every retained day, not the Usage chip (a Pacific midnight). */
-const HEATMAP_HISTORY_START = pacificMidnightUtc("2000-01-01");
+const HEATMAP_HISTORY_FIRST_DAY = "2000-01-01";
+const HEATMAP_HISTORY_START = pacificMidnightUtc(HEATMAP_HISTORY_FIRST_DAY);
+/** The first year a stored calendar window may name. */
+const HEATMAP_FIRST_YEAR = Number(HEATMAP_HISTORY_FIRST_DAY.slice(0, 4));
 /** Above any realistic daily backfill so LTTB cannot drop calendar days. */
 const HEATMAP_MAX_DAYS = 20000;
 
@@ -1800,12 +1803,14 @@ class PgeEnergyPanel extends HTMLElement {
     this._billingPdfHeaderSig = "";
     this._renderedTabs = new Set();
     this._fetchCache = new Map();
-    // Calendar heatmap year chips (fork issue 188): the last full year list per
-    // entry and statistic, the years before the gallery's five-year window per
-    // entry, statistic and that window's first year, what the chips on screen were
-    // drawn for, and a redraw held back while focus is in the chips.
+    // Calendar heatmap year chips (fork issue 188): every year seen with history
+    // for one entry and statistic (it only grows), the years up to the gallery's
+    // five-year window per entry, statistic and that window's first year, the
+    // sync status last noted per entry, what the chips on screen were drawn for,
+    // and a redraw held back while focus is in the chips.
     this._heatmapYears = null;
     this._heatmapOlderYears = new Map();
+    this._heatmapSyncStatus = {};
     this._heatmapChipContext = null;
     this._heatmapChipsPending = null;
   }
@@ -5457,7 +5462,7 @@ class PgeEnergyPanel extends HTMLElement {
     // Heatmap read from the stored window (default 12mo); full history only
     // when the user selects "All years" (fork issue 188). `heatDays.window` is
     // the window drawn: a stored year with no consumption falls back to 12mo.
-    const heatWindow = this._heatmapWindowKey();
+    const heatWindow = this._heatmapWindowKey(historyEnd);
 
     const [kwhDay, tempDay, costDay, kwhForRate, heatDays] =
       await Promise.all([
@@ -5485,7 +5490,12 @@ class PgeEnergyPanel extends HTMLElement {
         period: "day",
         maxPoints: 400,
       }),
-      this._readHeatmapDays(ids, heatWindow, historyEnd),
+      // A failed calendar read leaves empty calendars, not a blank tab: the
+      // chips are still drawn so another window can be picked (fork issue 188).
+      this._readHeatmapDays(ids, heatWindow, historyEnd).catch((err) => {
+        console.warn("PGE heatmap read failed", err);
+        return this._emptyHeatmapDays(heatWindow);
+      }),
     ]);
     if (stale()) return;
 
@@ -5582,10 +5592,8 @@ class PgeEnergyPanel extends HTMLElement {
    */
   _beginHeatmapChips({ entryId, statisticId, generation, historyEnd, heatDays }) {
     const yearsKey = `${entryId}|${statisticId}`;
-    if (heatDays.window === "all") {
-      // Every retained day is on screen, so these are all the years.
-      this._heatmapYears = { key: yearsKey, years: this._capHeatmapYears(heatDays.years, historyEnd) };
-    }
+    // Every retained day is on screen under All years, so these are all the years.
+    if (heatDays.window === "all") this._rememberHeatmapYears(yearsKey, heatDays.years);
     this._heatmapChipContext = {
       entryId,
       statisticId,
@@ -5618,11 +5626,20 @@ class PgeEnergyPanel extends HTMLElement {
     }
     if (!current() || !history) return;
     const yearsKey = `${ctx.entryId}|${ctx.statisticId}`;
-    if (history.complete) {
-      this._heatmapYears = { key: yearsKey, years: history.years };
-    }
-    const years = this._knownHeatmapYears(yearsKey, [...ctx.shownYears, ...history.years], ctx.historyEnd);
-    this._showHeatmapChips(years, ctx.window);
+    this._rememberHeatmapYears(yearsKey, history);
+    this._showHeatmapChips(this._knownHeatmapYears(yearsKey, ctx.shownYears, ctx.historyEnd), ctx.window);
+  }
+
+  /**
+   * Add years seen with stored history to the list for ``yearsKey`` (entry and
+   * statistic). The list only grows: every source (the All years read, the
+   * gallery's rows, the older year read) lists years that hold stored rows, and
+   * a year's rows go away only when the entry is removed, which gives a new
+   * entry id. Another key replaces the list (fork issue 188).
+   */
+  _rememberHeatmapYears(yearsKey, years) {
+    const known = this._heatmapYears?.key === yearsKey ? this._heatmapYears.years : [];
+    this._heatmapYears = { key: yearsKey, years: [...new Set([...known, ...years])].sort() };
   }
 
   /**
@@ -5690,6 +5707,8 @@ class PgeEnergyPanel extends HTMLElement {
     if (heatWindow === "12mo") {
       start = pacificMonthWindow(new Date(historyEnd.getTime() - 1), 12).start;
     } else if (/^\d{4}$/.test(heatWindow)) {
+      // Before the history floor there is nothing to read ("0000" is not even a date Home Assistant takes).
+      if (Number(heatWindow) < HEATMAP_FIRST_YEAR) return null;
       start = pacificMidnightUtc(`${heatWindow}-01-01`);
       const next = pacificMidnightUtc(`${Number(heatWindow) + 1}-01-01`);
       if (next.getTime() < end.getTime()) end = next;
@@ -5725,6 +5744,11 @@ class PgeEnergyPanel extends HTMLElement {
     return days;
   }
 
+  /** Calendars with no day, for a window whose read failed. */
+  _emptyHeatmapDays(heatWindow) {
+    return { window: heatWindow, kwh: { xs: [], ys: [] }, temp: { xs: [], ys: [] }, years: [] };
+  }
+
   /**
    * Years with history last read for this entry and statistic, plus ``extra``,
    * never after the year of the last published day.
@@ -5746,35 +5770,37 @@ class PgeEnergyPanel extends HTMLElement {
   }
 
   /**
-   * Years that hold stored consumption history (fork issue 188), as
-   * `{ years, complete }`, or null when they cannot be known without a new read.
+   * Years that hold stored consumption history (fork issue 188), or null when
+   * they cannot be known without a new day read. Every year returned holds a
+   * stored row; the list is every such year once the older read below is in.
    *
    * - The weather gallery's five years of day rows (`galleryDayWindow`, never
    *   downsampled) are taken from the statistics cache, never read here. Not
    *   cached or in flight (gallery not run, failed, or a sync dropped the cache
-   *   since): null, and the chips keep the years on screen plus the last list.
-   * - History starting after the first day of those rows: their years are all.
-   * - History reaching that first day: the years before the first year of the
-   *   rows come from one `period: "year"` read of `[2000, January 1 of that year)`,
-   *   kept per entry, statistic and that year in `_heatmapOlderYears` until a
-   *   backfill is seen (`_noteHeatmapHistorySync`). It is made only while the
-   *   Analytics tab is open; elsewhere the list is returned incomplete.
+   *   since): null, and the chips keep the years on screen plus the known list.
+   * - The years before the gallery's first day come from one `period: "year"`
+   *   read of `[2000-01-01, that first day)`, whatever the gallery rows hold: a
+   *   missing first day (a failed or null day, the MONTHLY tier, a gap) says
+   *   nothing about older history. It is kept per entry, statistic and the
+   *   gallery's first year in `_heatmapOlderYears` until a backfill is seen
+   *   (`_noteHeatmapHistorySync`), and made only while the Analytics tab is open;
+   *   elsewhere only the gallery's years are returned.
    */
   async _heatmapHistoryYears(statisticId, historyEnd = publishedDataEnd(), entryId = this._activeEntryId) {
     const { start, end } = galleryDayWindow(historyEnd);
     const pending = peekStatisticSeries(statisticId, { start, end, period: "day", maxPoints: Infinity });
     if (!pending) return null;
-    const xs = (await pending)?.xs || [];
-    const recent = this._yearsOfDays(xs);
-    if (!xs.length || xs[0] * 1000 > start.getTime()) return { years: recent, complete: true };
+    const recent = this._yearsOfDays((await pending)?.xs);
     const firstYear = Number(pacificYmd(start).slice(0, 4));
     const olderKey = `${entryId}|${statisticId}|${firstYear}`;
     let older = this._heatmapOlderYears.get(olderKey);
     if (!older) {
-      if (this._activeTab !== "analytics") return { years: recent, complete: false };
+      if (this._activeTab !== "analytics") return recent;
+      // Home Assistant widens the end to the next January 1, so the read also
+      // sees the gallery's first year; the cache drops rows at or after `start`.
       older = fetchStatisticSeries(this._hass, statisticId, {
         start: HEATMAP_HISTORY_START,
-        end: pacificMidnightUtc(`${firstYear}-01-01`),
+        end: start,
         period: "year",
         maxPoints: HEATMAP_MAX_DAYS,
       }).then((series) => this._yearsOfYearRows(series?.xs, firstYear));
@@ -5783,29 +5809,33 @@ class PgeEnergyPanel extends HTMLElement {
         if (this._heatmapOlderYears.get(olderKey) === older) this._heatmapOlderYears.delete(olderKey);
       });
     }
-    return { years: [...(await older), ...recent].sort(), complete: true };
+    return [...new Set([...(await older), ...recent])].sort();
   }
 
   /**
-   * Years of `period: "year"` rows (epoch-second starts) before ``beforeYear``.
+   * Years of `period: "year"` rows (epoch-second starts) up to ``lastYear``.
    * A year row starts on January 1 in Home Assistant's time zone, which in a zone
    * east of Pacific is the afternoon of December 31 Pacific: name each row by the
-   * day after its start, and drop a year the read was not meant to cover.
+   * day after its start, and drop a year after the one the read ends in.
    */
-  _yearsOfYearRows(xs, beforeYear) {
+  _yearsOfYearRows(xs, lastYear) {
     const years = this._yearsOfDays((xs || []).map((ts) => ts + 86400));
-    return years.filter((year) => Number(year) < Number(beforeYear));
+    return years.filter((year) => Number(year) <= Number(lastYear));
   }
 
   /**
    * A history backfill can add years before the gallery window: forget the kept
-   * older years of every entry that is backfilling (fork issue 188).
+   * older years of an entry while it backfills and once more on the first
+   * status after its backfill, so a read made during the backfill is not kept
+   * (fork issue 188).
    */
   _noteHeatmapHistorySync() {
-    if (!this._heatmapOlderYears?.size) return;
+    this._heatmapSyncStatus ||= {};
     for (const [entryId, entry] of Object.entries(this._syncByEntry || {})) {
-      if (entry?.status !== "backfilling") continue;
-      for (const key of [...this._heatmapOlderYears.keys()]) {
+      const before = this._heatmapSyncStatus[entryId];
+      this._heatmapSyncStatus[entryId] = entry?.status;
+      if (entry?.status !== "backfilling" && before !== "backfilling") continue;
+      for (const key of [...(this._heatmapOlderYears?.keys() || [])]) {
         if (key.startsWith(`${entryId}|`)) this._heatmapOlderYears.delete(key);
       }
     }
@@ -5827,17 +5857,21 @@ class PgeEnergyPanel extends HTMLElement {
   }
 
   /**
-   * The stored calendar window: `12mo`, `all` or a four-digit year. The key is
-   * shared by every account; anything else reads as `12mo` (fork issue 188).
+   * The stored calendar window: `12mo`, `all`, or a year from 2000 through the
+   * year of the last published day. The key is shared by every account; anything
+   * else reads as `12mo` (fork issue 188).
    */
-  _heatmapWindowKey() {
+  _heatmapWindowKey(historyEnd = publishedDataEnd()) {
     let key = null;
     try {
       key = localStorage.getItem("pge_heatmap_window");
     } catch (_err) {
       /* storage can be unavailable */
     }
-    return key === "12mo" || key === "all" || /^\d{4}$/.test(key || "") ? key : "12mo";
+    if (key === "12mo" || key === "all") return key;
+    if (!/^\d{4}$/.test(key || "")) return "12mo";
+    const lastYear = Number(pacificYmd(new Date(historyEnd.getTime() - 1)).slice(0, 4));
+    return Number(key) >= HEATMAP_FIRST_YEAR && Number(key) <= lastYear ? key : "12mo";
   }
 
   _sliceHeatmap(xs, ys, windowKey) {

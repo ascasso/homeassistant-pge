@@ -5,9 +5,12 @@
  *   temperature on its own day;
  * - the 12-month window starts at a Pacific midnight on the 1st;
  * - the chips list every year with stored consumption history, whatever window
- *   is shown, from the weather gallery's day rows and at most one older read;
- * - the chips are not redrawn under the user's focus;
- * - a stored window the account cannot show falls back to 12 months;
+ *   is shown and wherever the history has gaps, from the weather gallery's day
+ *   rows and one kept read of the years before them; the list never shrinks;
+ * - the chips are not redrawn under the user's focus, and focus stays on the
+ *   same control when a chip click redraws them;
+ * - a stored window the account cannot show falls back to 12 months, and a
+ *   failed calendar read still draws the chips;
  * - a downsampled statistics read keeps every field at the same timestamps.
  */
 import assert from "node:assert/strict";
@@ -96,20 +99,61 @@ function loadGallery(hass) {
   return fetchStatisticSeries(hass, IDS.consumption, { ...galleryDayWindow(), period: "day", maxPoints: Infinity });
 }
 
+/** Rows at the given Pacific midnights, consumption and temperature. */
+function recorderAt(starts) {
+  return haAlignedRecorder({
+    c: starts.map((start) => ({ start, change: kwhOfDay(start) })),
+    t: starts.map((start) => ({ start, mean: tempOfDay(start) })),
+  });
+}
+
+/** Pacific midnights from ``fromYmd`` to ``toMs`` (exclusive). */
+function daysFrom(fromYmd, toMs) {
+  const out = [];
+  for (let d = fromYmd; laDay(d) < toMs; d = ymdOf(laDay(d) + 30 * HOUR_MS)) out.push(laDay(d));
+  return out;
+}
+
+/** The 1st of each month from ``[y, m]`` to before ``[untilY, untilM]``: MONTHLY-tier rows. */
+function firstsOfMonths([y, m], [untilY, untilM]) {
+  const out = [];
+  for (; y < untilY || (y === untilY && m < untilM); m === 12 ? ((m = 1), (y += 1)) : (m += 1)) {
+    out.push(laDay(`${y}-${String(m).padStart(2, "0")}-01`));
+  }
+  return out;
+}
+
 /**
  * A panel with a fake chip host. ``chips()`` lists the years the chips offer,
  * ``pressed()`` the window whose chip (or menu entry) is pressed, ``focus()`` and
- * ``blur()`` move focus into and out of the chips.
+ * ``blur()`` move focus into and out of the chips, ``refocused`` lists the
+ * controls the panel moved focus to.
  */
 function heatPanel(hass, { tab = "analytics" } = {}) {
   let focused = null;
   const listeners = {};
+  const refocused = [];
   const host = {
     dataset: {},
     innerHTML: "",
     querySelectorAll: () => [],
-    querySelector: () => null,
-    contains: (el) => el != null && el === focused,
+    // A control drawn in the chips, found by `[data-heat="KEY"]` or `[data-heat-more]`.
+    querySelector: (selector) => {
+      const attr = selector.slice(1, -1);
+      if (!host.innerHTML.includes(attr)) return null;
+      const el = {
+        inChips: true,
+        dataset: {},
+        matches: (s) => s === selector,
+        addEventListener: () => {},
+        focus: () => {
+          refocused.push(selector);
+          focused = el;
+        },
+      };
+      return el;
+    },
+    contains: (el) => el != null && el === focused && !!el.inChips,
     addEventListener: (type, fn) => {
       (listeners[type] ||= []).push(fn);
     },
@@ -121,6 +165,7 @@ function heatPanel(hass, { tab = "analytics" } = {}) {
     _heatmapOlderYears: new Map(),
     _heatmapChipContext: null,
     _heatmapChipsPending: null,
+    _heatmapSyncStatus: {},
     _activeEntryId: "a",
     _activeTab: tab,
     _insightsRenderGeneration: 0,
@@ -144,8 +189,12 @@ function heatPanel(hass, { tab = "analytics" } = {}) {
     host,
     chips,
     pressed,
-    focus: () => {
-      focused = { dataset: { heat: "12mo" }, matches: () => false };
+    refocused,
+    focus: (key = "12mo") => {
+      focused =
+        key === "more"
+          ? { inChips: true, dataset: {}, matches: (s) => s === "[data-heat-more]" }
+          : { inChips: true, dataset: { heat: key }, matches: () => false };
     },
     blur: () => {
       focused = null;
@@ -155,24 +204,26 @@ function heatPanel(hass, { tab = "analytics" } = {}) {
 }
 
 /** What `_renderInsights` does for the calendars and their chips, without the charts. */
-async function showWindow(view, windowKey) {
+async function showWindow(view, windowKey, { entryId = "a", refresh = true } = {}) {
   const { panel } = view;
   const historyEnd = publishedDataEnd();
   const heatDays = await panel._readHeatmapDays(IDS, windowKey, historyEnd);
   panel._insightsRenderGeneration += 1;
   panel._beginHeatmapChips({
-    entryId: "a",
+    entryId,
     statisticId: IDS.consumption,
     generation: panel._insightsRenderGeneration,
     historyEnd,
     heatDays,
   });
   const firstPaint = view.chips();
-  await panel._refreshHeatmapYearChips();
-  return { heatDays, firstPaint };
+  const refreshed = panel._refreshHeatmapYearChips();
+  if (refresh) await refreshed;
+  return { heatDays, firstPaint, refreshed };
 }
 
 const yearReads = (hass) => hass.requests.filter((m) => m.period === "year");
+const ALL_YEARS = ["2019", "2020", "2021", "2022", "2023", "2024", "2025", "2026"];
 
 describe("a year chip shows the whole year (fork issue 188)", () => {
   // Pacific 2026-12-06 12:00; today's 00:00 hour is already imported.
@@ -259,7 +310,7 @@ describe("year chips come from the stored history (fork issue 188)", () => {
     // On January 1 only today's first hour of the new year is stored: no chip for it yet.
     ["January 1", "2027-01-01T20:00:00Z", "2027-01-01", ["2023", "2024", "2025", "2026"]],
   ]) {
-    it(`${label}: history shorter than the gallery's five years needs no year read`, async () => {
+    it(`${label}: history shorter than the gallery's five years: one year read, of a range before it`, async () => {
       await atClock(now, async () => {
         const hass = history("2023-03-15", laDay(tipYmd) + HOUR_MS);
         await loadGallery(hass);
@@ -274,7 +325,12 @@ describe("year chips come from the stored history (fork issue 188)", () => {
             assert.deepEqual(firstPaint, expected, `first paint after selecting ${windowKey}`);
           }
         }
-        assert.equal(yearReads(hass).length, 0);
+        // The years before the gallery's first day are read once even here: no
+        // row of the gallery says anything about older history. The range holds
+        // no row, which Home Assistant answers from its index with nothing.
+        assert.equal(yearReads(hass).length, 1);
+        const [read] = yearReads(hass);
+        assert.equal(Date.parse(read.end_time), galleryDayWindow().start.getTime());
       });
     });
   }
@@ -291,9 +347,9 @@ describe("year chips come from the stored history (fork issue 188)", () => {
       }
       assert.equal(yearReads(hass).length, 1);
       const [read] = yearReads(hass);
-      // The gallery's rows start 2021-12-06; the read stops at January 1 of that year.
+      // The gallery's rows start 2021-12-06; the read ends there.
       assert.equal(ymdOf(Date.parse(read.start_time)), "2000-01-01");
-      assert.equal(Date.parse(read.end_time), laDay("2021-01-01"));
+      assert.equal(Date.parse(read.end_time), laDay("2021-12-06"));
       // A sync message drops the statistics cache; the older years are kept.
       for (let i = 0; i < 3; i++) {
         invalidateStatsCache();
@@ -313,6 +369,173 @@ describe("year chips come from the stored history (fork issue 188)", () => {
       await showWindow(view, "2020");
       assert.equal(yearReads(hass).length, 2);
       assert.deepEqual(view.chips(), expected);
+    });
+  });
+
+  it("an older read made during a backfill is read again on the first status after it", async () => {
+    await atClock("2026-12-06T20:00:00Z", async () => {
+      const hass = history("2019-06-01", laDay("2026-12-06") + HOUR_MS);
+      await loadGallery(hass);
+      const view = heatPanel(hass);
+      view.panel._syncByEntry = { a: { status: "backfilling" } };
+      view.panel._noteHeatmapHistorySync();
+      await showWindow(view, "12mo");
+      assert.equal(yearReads(hass).length, 1, "read while backfilling");
+      // Each sync message drops the statistics cache, then notes the status.
+      const syncMessage = async (status) => {
+        invalidateStatsCache();
+        view.panel._syncByEntry = { a: { status } };
+        view.panel._noteHeatmapHistorySync();
+        await loadGallery(hass);
+      };
+      await syncMessage("complete");
+      await showWindow(view, "12mo");
+      assert.equal(yearReads(hass).length, 2, "the backfill may have added older years");
+      await syncMessage("complete");
+      await showWindow(view, "12mo");
+      assert.equal(yearReads(hass).length, 2, "a second complete status keeps the read");
+    });
+  });
+
+  it("MONTHLY-tier rows on the 1st at the gallery's first day: every year, one year read", async () => {
+    await atClock("2026-12-06T20:00:00Z", async () => {
+      const tip = laDay("2026-12-06") + HOUR_MS;
+      // The gallery's first day (2021-12-06) has no row; its first row is 2022-01-01.
+      const hass = recorderAt([...firstsOfMonths([2019, 1], [2022, 6]), ...daysFrom("2022-06-01", tip)]);
+      await loadGallery(hass);
+      const view = heatPanel(hass);
+      await showWindow(view, "12mo");
+      assert.deepEqual(view.chips(), ALL_YEARS);
+      assert.equal(yearReads(hass).length, 1);
+    });
+  });
+
+  it("a gap across the gallery's first day: every year, one year read", async () => {
+    await atClock("2026-12-06T20:00:00Z", async () => {
+      const tip = laDay("2026-12-06") + HOUR_MS;
+      const hass = recorderAt([...daysFrom("2019-06-01", laDay("2021-07-01")), ...daysFrom("2022-03-01", tip)]);
+      await loadGallery(hass);
+      const view = heatPanel(hass);
+      await showWindow(view, "12mo");
+      assert.deepEqual(view.chips(), ALL_YEARS);
+      assert.equal(yearReads(hass).length, 1);
+    });
+  });
+
+  it("history that ended before the gallery's five years still has its chips", async () => {
+    await atClock("2026-12-06T20:00:00Z", async () => {
+      // An account with no consumption since mid-2020: the gallery's rows are empty.
+      const hass = recorderAt(daysFrom("2018-06-01", laDay("2020-07-01")));
+      await loadGallery(hass);
+      const view = heatPanel(hass);
+      await showWindow(view, "12mo");
+      assert.deepEqual(view.chips(), ["2018", "2019", "2020"]);
+      assert.equal(yearReads(hass).length, 1);
+    });
+  });
+
+  it("a row between January 1 and the gallery's first day has its chip", async () => {
+    await atClock("2026-12-06T20:00:00Z", async () => {
+      const tip = laDay("2026-12-06") + HOUR_MS;
+      // The gallery starts 2021-12-06; 2021 holds only 2021-12-01 to 12-05.
+      const hass = recorderAt([...daysFrom("2021-12-01", laDay("2021-12-06")), ...daysFrom("2023-02-01", tip)]);
+      await loadGallery(hass);
+      const view = heatPanel(hass);
+      await showWindow(view, "12mo");
+      assert.deepEqual(view.chips(), ["2021", "2023", "2024", "2025", "2026"]);
+    });
+  });
+
+  it("All years, then 12 months: every chip at once, and the list never shrinks", async () => {
+    await atClock("2026-12-06T20:00:00Z", async () => {
+      const tip = laDay("2026-12-06") + HOUR_MS;
+      const hass = recorderAt([...firstsOfMonths([2019, 1], [2022, 6]), ...daysFrom("2022-06-01", tip)]);
+      await loadGallery(hass);
+      // Off Analytics (a theme rebuild) the older years are not read: the
+      // gallery's years alone must not replace the list All years stored.
+      const view = heatPanel(hass, { tab: "billing" });
+      await showWindow(view, "all");
+      assert.deepEqual(view.chips(), ALL_YEARS);
+      const { firstPaint } = await showWindow(view, "12mo");
+      assert.deepEqual(firstPaint, ALL_YEARS, "the chip click paints every year at once");
+      assert.deepEqual(view.chips(), ALL_YEARS);
+      assert.deepEqual(view.pressed(), ["12mo"]);
+      assert.equal(yearReads(hass).length, 0);
+      view.panel._activeTab = "analytics";
+      await showWindow(view, "all");
+      await showWindow(view, "12mo");
+      assert.deepEqual(view.chips(), ALL_YEARS);
+    });
+  });
+
+  it("a failed older read is not kept: the next render reads it again", async () => {
+    await atClock("2026-12-06T20:00:00Z", async () => {
+      const inner = history("2019-06-01", laDay("2026-12-06") + HOUR_MS);
+      let failNext = true;
+      const hass = {
+        requests: inner.requests,
+        async callWS(msg) {
+          if (msg.period === "year" && failNext) {
+            failNext = false;
+            inner.requests.push(msg);
+            throw new Error("recorder busy");
+          }
+          return inner.callWS(msg);
+        },
+      };
+      await loadGallery(hass);
+      const view = heatPanel(hass);
+      const warn = console.warn;
+      console.warn = () => {};
+      try {
+        await showWindow(view, "12mo");
+      } finally {
+        console.warn = warn;
+      }
+      assert.deepEqual(view.chips(), ["2026"], "the years on screen");
+      assert.equal(view.panel._heatmapOlderYears.size, 0);
+      await showWindow(view, "12mo");
+      assert.equal(yearReads(hass).length, 2);
+      assert.deepEqual(view.chips(), ALL_YEARS);
+    });
+  });
+
+  it("a slow older read for one account never reaches another account's chips", async () => {
+    await atClock("2026-12-06T20:00:00Z", async () => {
+      const inner = history("2019-06-01", laDay("2026-12-06") + HOUR_MS);
+      let release;
+      const gate = new Promise((resolve) => {
+        release = resolve;
+      });
+      const hass = {
+        requests: inner.requests,
+        async callWS(msg) {
+          if (msg.period === "year") await gate;
+          return inner.callWS(msg);
+        },
+      };
+      await loadGallery(hass);
+      const view = heatPanel(hass);
+      const { refreshed } = await showWindow(view, "12mo", { refresh: false });
+      await settle();
+      // Account b's calendars are drawn while account a's older read is still out.
+      const { panel } = view;
+      panel._activeEntryId = "b";
+      panel._insightsRenderGeneration += 1;
+      panel._beginHeatmapChips({
+        entryId: "b",
+        statisticId: IDS.consumption,
+        generation: panel._insightsRenderGeneration,
+        historyEnd: publishedDataEnd(),
+        heatDays: await panel._readHeatmapDays(IDS, "12mo"),
+      });
+      const drawn = view.host.innerHTML;
+      assert.deepEqual(view.chips(), ["2026"]);
+      release();
+      await refreshed;
+      await settle();
+      assert.equal(view.host.innerHTML, drawn);
+      assert.notEqual(view.panel._heatmapYears?.key, "a|c");
     });
   });
 
@@ -392,10 +615,9 @@ describe("year chips come from the stored history (fork issue 188)", () => {
       await panel._renderWeatherMoney();
       await settle();
       assert.deepEqual(view.chips(), ["2023", "2024", "2025", "2026"]);
-      // The chips used the gallery's own read: nothing beyond the gallery's reads.
+      // The chips used the gallery's own day read, plus the older year read.
       const extra = hass.requests.slice(before).filter((m) => m.statistic_ids[0] === "c");
-      assert.equal(extra.length, 1, "the gallery's consumption read only");
-      assert.equal(yearReads(hass).length, 0);
+      assert.deepEqual(extra.map((m) => m.period), ["day", "year"]);
     });
   });
 
@@ -468,8 +690,36 @@ describe("the chips are not redrawn under the user's focus (fork issue 188)", ()
   });
 });
 
+describe("a chip click keeps focus on its control (fork issue 188)", () => {
+  it("the 12 months chip", async () => {
+    await atClock("2026-12-06T20:00:00Z", async () => {
+      const hass = history("2023-03-15", laDay("2026-12-06") + HOUR_MS);
+      await loadGallery(hass);
+      const view = heatPanel(hass);
+      await showWindow(view, "2024");
+      view.focus("12mo");
+      await showWindow(view, "12mo");
+      assert.deepEqual(view.pressed(), ["12mo"]);
+      assert.deepEqual(view.refocused, ['[data-heat="12mo"]']);
+    });
+  });
+
+  it("the More years menu", async () => {
+    await atClock("2026-12-06T20:00:00Z", async () => {
+      const hass = history("2021-03-15", laDay("2026-12-06") + HOUR_MS);
+      await loadGallery(hass);
+      const view = heatPanel(hass);
+      await showWindow(view, "12mo");
+      view.focus("more");
+      await showWindow(view, "2022");
+      assert.deepEqual(view.pressed(), ["2022"]);
+      assert.deepEqual(view.refocused, ["[data-heat-more]"]);
+    });
+  });
+});
+
 describe("the stored window is checked against the account (fork issue 188)", () => {
-  it("anything but 12mo, all or a four-digit year reads as 12mo", () => {
+  it("anything but 12mo, all or a year from 2000 to the last published day reads as 12mo", () => {
     const stored = { value: null };
     const saved = globalThis.localStorage;
     globalThis.localStorage = { getItem: () => stored.value, setItem: () => {} };
@@ -480,12 +730,28 @@ describe("the stored window is checked against the account (fork issue 188)", ()
         ["", "12mo"],
         ["junk", "12mo"],
         ["20234", "12mo"],
+        // Before the history floor: "0000" is a date Home Assistant rejects.
+        ["0000", "12mo"],
+        ["0999", "12mo"],
+        ["1999", "12mo"],
+        ["2000", "2000"],
         ["12mo", "12mo"],
         ["all", "all"],
         ["2023", "2023"],
       ]) {
         stored.value = value;
         assert.equal(panel._heatmapWindowKey(), key, `stored ${JSON.stringify(value)}`);
+      }
+      // After the year of the last published day.
+      for (const [end, value, key] of [
+        ["2026-12-06", "2026", "2026"],
+        ["2026-12-06", "2027", "12mo"],
+        // Published end January 1, 2027: the last published day is 2026-12-31.
+        ["2027-01-01", "2027", "12mo"],
+        ["2027-01-02", "2027", "2027"],
+      ]) {
+        stored.value = value;
+        assert.equal(panel._heatmapWindowKey(new Date(laDay(end))), key, `stored ${value}, published end ${end}`);
       }
       globalThis.localStorage = {
         getItem: () => {
@@ -509,6 +775,21 @@ describe("the stored window is checked against the account (fork issue 188)", ()
       assert.equal(ymdOf(heatDays.temp.xs[0] * 1000), "2026-01-01");
       assert.deepEqual(view.pressed(), ["12mo"]);
       assert.deepEqual(view.chips(), ["2025", "2026"]);
+    });
+  });
+
+  it("a year before 2000 reads nothing for itself and shows 12 months", async () => {
+    await atClock("2026-12-06T20:00:00Z", async () => {
+      const hass = history("2025-02-01", laDay("2026-12-06") + HOUR_MS);
+      const { panel } = heatPanel(hass);
+      for (const key of ["0000", "0999", "1999"]) {
+        const days = await panel._readHeatmapDays(IDS, key);
+        assert.equal(days.window, "12mo", key);
+      }
+      assert.ok(
+        hass.requests.every((m) => Date.parse(new Date(m.start_time).toISOString()) >= laDay("2000-01-01")),
+        "no read before the history floor"
+      );
     });
   });
 
@@ -537,6 +818,57 @@ describe("the stored window is checked against the account (fork issue 188)", ()
   });
 });
 
+describe("a failed calendar read still draws the chips (fork issue 188)", () => {
+  it("the Cost intelligence chart and the chips are drawn, the calendars are empty", async () => {
+    await atClock("2026-12-06T20:00:00Z", async () => {
+      const inner = history("2023-03-15", laDay("2026-12-06") + HOUR_MS);
+      const hass = {
+        requests: inner.requests,
+        // The All years calendar read (from 2000) fails; every other read works.
+        async callWS(msg) {
+          if (msg.period === "day" && Date.parse(msg.start_time) === laDay("2000-01-01")) throw new Error("recorder down");
+          return inner.callWS(msg);
+        },
+      };
+      const view = heatPanel(hass);
+      const { panel } = view;
+      const fakeHost = () => ({
+        child: null,
+        style: {},
+        replaceChildren() {
+          this.child = null;
+        },
+        appendChild(el) {
+          this.child = el;
+        },
+      });
+      const hosts = { "cost-per-kwh": fakeHost(), "heatmap-kwh": fakeHost(), "heatmap-temp": fakeHost(), "heatmap-chips": view.host };
+      panel.shadowRoot.getElementById = (id) => hosts[id] || null;
+      Object.assign(panel, {
+        // No cost rows: the rate chart draws its empty message, which needs no ECharts.
+        _accounts: [{ entry_id: "a", statistic_ids: { ...IDS, cost: "no-cost-rows" } }],
+        _charts: [],
+        _galleryRenderGen: 1,
+      });
+      const saved = { document: globalThis.document, localStorage: globalThis.localStorage, warn: console.warn };
+      globalThis.document = { createElement: () => ({}) };
+      globalThis.localStorage = { getItem: () => "all", setItem: () => {} };
+      console.warn = () => {};
+      try {
+        await panel._renderInsights();
+      } finally {
+        globalThis.document = saved.document;
+        globalThis.localStorage = saved.localStorage;
+        console.warn = saved.warn;
+      }
+      assert.ok(hosts["cost-per-kwh"].child, "the Cost intelligence chart ran");
+      assert.match(hosts["heatmap-kwh"].child?.textContent || "", /No daily history/);
+      assert.deepEqual(view.pressed(), ["all"]);
+      assert.match(view.host.innerHTML, /data-heat="12mo"/, "another window can be picked");
+    });
+  });
+});
+
 describe("year labels in another Home Assistant time zone (fork issue 188)", () => {
   // Home Assistant on UTC: each year row starts at January 1 00:00 UTC, which is
   // 16:00 Pacific on December 31 of the year before.
@@ -545,8 +877,9 @@ describe("year labels in another Home Assistant time zone (fork issue 188)", () 
 
   it("a year row is named by its own year, in UTC and in Pacific", () => {
     const { panel } = heatPanel(haAlignedRecorder({}));
-    assert.deepEqual(panel._yearsOfYearRows(utcYearRows([2017, 2018, 2019, 2020, 2021]), 2021), ["2017", "2018", "2019", "2020"]);
-    assert.deepEqual(panel._yearsOfYearRows(pacificYearRows([2017, 2018, 2019, 2020, 2021]), 2021), ["2017", "2018", "2019", "2020"]);
+    const through2021 = ["2017", "2018", "2019", "2020", "2021"];
+    assert.deepEqual(panel._yearsOfYearRows(utcYearRows([2017, 2018, 2019, 2020, 2021, 2022]), 2021), through2021);
+    assert.deepEqual(panel._yearsOfYearRows(pacificYearRows([2017, 2018, 2019, 2020, 2021, 2022]), 2021), through2021);
   });
 
   it("no chip for a year after the last published day", () => {
