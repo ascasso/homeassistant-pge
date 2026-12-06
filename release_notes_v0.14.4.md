@@ -8,6 +8,8 @@ On the Pacific fall-back day (most recently 2026-11-01), 1:00 AM happens twice a
 
 This release also fixes problems that were open as issues. A day where PGE leaves an hour empty could lose its hourly detail. A history sync could stop later updates from saving recent hours. A failed login during a billing update led to more logins. A history sync that could not start always reported an authentication failure. The Published week chart stayed hidden after the fall-back day.
 
+The panel's Usage totals could include usage from outside the selected range, because Home Assistant returns whole days and months for those reads. This release keeps every total, chart and table inside the range, makes Last cycle the previous statement with its own dates, and fixes the Analytics year calendars and the Time of Day estimate around the fall-back day. A live check on the owner's install found the first of these.
+
 ## Changes
 
 **History**
@@ -25,6 +27,13 @@ This release also fixes problems that were open as issues. A day where PGE leave
 
 **Panel**
 - The Published week chart shows again for the week with the fall-back day. It stayed hidden because PGE sends that day's 1:00 AM hour once (#172).
+- Usage totals match the selected range. Before, the Day bars and the Range accounting totals could include usage from outside it: one day in Day mode showed two days, and a range longer than 45 days counted the whole first and last month. The same range now gives the same total in Hour, Day and Month, and the older and newer arrows move a range by whole days (#186).
+- The custom range fields on the Usage and Time of Day tabs are Pacific time, whatever time zone the browser is in. Before, one day typed in a browser set to another zone covered two days in Day and Month (#186).
+- This cycle starts on the statement date in every view. A statement date PGE sends without a time started the Hour view, and the At a glance cycle figures, at 4 or 5 PM the day before (#186).
+- Range accounting shows no total when it could not read the exact values, and its caption says so. Before, it could show a sum of a thinned-out series (#186).
+- A Time of Day range that contains the fall-back day shows its estimate again. PGE sends that day's 1:00 AM hour once, so the range counted as incomplete: the Time of Day tab showed the coverage message, and the TOD delta and Sankey charts would have stayed hidden until November 2027 (#187).
+- A year chip on the Analytics calendars shows the whole year. Before, it showed only part of it, and a temperature could sit on the wrong day. Every year with stored history has a chip now, whichever window is selected (#188).
+- Last cycle is the previous statement, with its own dates, on the Usage and Time of Day tabs. Before, it was the length of the current statement counted back from its start, so it covered the wrong days whenever two statements differed in length. Until the previous statement's dates are known, the range is marked "(approximate)". An open panel picks up new statement dates without a reload (#189).
 
 **Documentation**
 - The README now says how updates arrive. A new release shows at the top of the Settings page and under Settings → System → Updates. For a repository added from a link, the Marketplace looks for new releases only while a GitHub account is connected to it. Restart when the repair asks. Do not remove and add the integration to update, because removal deletes its history.
@@ -35,6 +44,9 @@ This release also fixes problems that were open as issues. A day where PGE leave
 - One warning in the log for that day is expected: `Hourly backfill day 2026-11-01 complete_with_gap — 1 explicit null interval(s); ...`. It is the empty second 1:00 AM.
 - The day's total can change a little: it becomes the sum of PGE's hourly values. If PGE's single 1:00 AM value covers only one of the two hours, the day ends up about one hour of usage below PGE's daily figure (#171).
 - At the first start, the integration checks the days it already stored for hours PGE sent empty. It only reads the stored statistics and changes none of them. With info logging on, the log shows one line: `Null-hour record built from stored rows: N of M completed day(s) have hours PGE sent as null`. If the database cannot be read at that moment, the check runs again at the next start.
+
+- Last cycle is marked "(approximate)" until the first billing update after the upgrade has read the previous statement's dates. On most installs that is the next scheduled update.
+- Usage totals for a range can be lower than before the upgrade. The old totals included days outside the range.
 
 ## For contributors
 
@@ -48,6 +60,11 @@ This release also fixes problems that were open as issues. A day where PGE leave
 - The backfill run generation is a context variable, which tasks and timers copy. `_async_run_backfill` unbinds it before its final refresh request, and `_async_update_data` runs every poll with none bound (#178).
 - `billing_api.ends_billing_sync` and `PGEBillingApiClient.login_error` let only a failed login end the billing sync. An authentication error read from an answer still soft-fails its own operation, because PGE rejects the rate comparison live (#34). `backfill._backfill_error_reason` names a job-start stop like a mid-run one (#141, #142).
 - `pacificDayHasAllHours` in `chart-gallery.js` checks each Pacific day by distinct hour starts, with the second fall-back 01:00 optional (#172).
-- Follow-ups: #171 and #173 from the fall-back fix; #179 and #183, older bugs found during this batch.
+- Home Assistant widens a `day`, `week`, `month` or `year` statistics read to whole periods in its own time zone. `fetchStatisticSeries` and `sumStatisticChange` drop rows that start at or after the requested end, `tests/recorder/test_statistics_period_alignment.py` pins the widening on a real recorder, and Range accounting sums exact rows only (`computeUsageAccounting`). `tests/frontend/ha_recorder_standin.mjs` is the stand-in the panel tests read from (#186).
+- `isSecondRepeatedPacificHour` in `data.js` is the one check for the fall-back day's optional hour, used by `estimatePlanCostSeries`, `pacificDayHasAllHours` and `overnightFloorDays` (#187).
+- A thinned-out `fetchStatisticSeries` result picks its points once (`lttbIndices`) and returns every field at them. The heatmap year chips reuse the weather gallery's day read (`peekStatisticSeries`) and read only the years before it (#188).
+- The import Store keeps statement dates in `billing_statements` and `billing_statements_known_for`. The account payload carries `billing_statements`, `previous_statement_known` and `statements_revision`, and the sync message carries `statements_revision`. `lastCycleWindow` in `data.js` picks the window (#189).
+- Each of #186, #188 and #189 had an independent review of two or three rounds before its pull request; each round proved defects that were then fixed with tests.
+- Follow-ups: #171 and #173 from the fall-back fix; #179 and #183, older bugs found during this batch. #186 came from a live check of the panel, and #187 to #189 from an audit of the same cause.
 
-Issues #19, #140, #141, #142, #168, #170, #172 and #178. Pull requests #167, #169, #174, #180, #181, #182 and #184.
+Issues #19, #140, #141, #142, #168, #170, #172, #178, #186, #187, #188 and #189. Pull requests #167, #169, #174, #180, #181, #182, #184, #190, #191, #192 and #193.
