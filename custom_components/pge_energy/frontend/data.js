@@ -77,6 +77,28 @@ async function yieldBeforeLargeWalk(rowCount) {
   await new Promise((resolve) => requestAnimationFrame(resolve));
 }
 
+/** A recorder row's bucket start in epoch ms (HA sends ms; tests may send ISO strings). */
+function _rowStartMs(row) {
+  const t = row?.start;
+  return typeof t === "number" ? t : new Date(t).getTime();
+}
+
+/**
+ * Home Assistant widens a `day`/`week`/`month`/`year` read to whole periods in its
+ * own time zone: the end moves to the end of the period that holds it, so an
+ * exclusive end at exactly midnight (or on the 1st) brings back one more bucket
+ * (fork issue 186; pinned by `tests/recorder/test_statistics_period_alignment.py`).
+ * Drop every row that starts at or after the requested exclusive end. Leading
+ * buckets that start before the requested start are kept: callers that want whole
+ * edge months rely on them, and Usage totals clip by range themselves.
+ */
+function _rowsBeforeEnd(rows, endIso) {
+  const endMs = Date.parse(endIso);
+  if (!Number.isFinite(endMs) || !rows.length) return rows;
+  if (_rowStartMs(rows[rows.length - 1]) < endMs) return rows;
+  return rows.filter((row) => _rowStartMs(row) < endMs);
+}
+
 /** Sum change/delta over a window — never downsamples (KPI-safe). */
 export async function sumStatisticChange(hass, statisticId, { start, end, period = "hour" } = {}) {
   const startIso = start instanceof Date ? start.toISOString() : start;
@@ -89,7 +111,7 @@ export async function sumStatisticChange(hass, statisticId, { start, end, period
     period,
     types: ["sum", "change"],
   });
-  const rows = (raw && raw[statisticId]) || [];
+  const rows = _rowsBeforeEnd((raw && raw[statisticId]) || [], endIso);
   await yieldBeforeLargeWalk(rows.length);
   let total = 0;
   let count = 0;
@@ -126,7 +148,7 @@ export async function fetchStatisticSeries(hass, statisticId, { start, end, peri
       types: ["sum", "state", "mean", "change"],
     });
 
-    const rows = (raw && raw[statisticId]) || [];
+    const rows = _rowsBeforeEnd((raw && raw[statisticId]) || [], endIso);
     await yieldBeforeLargeWalk(rows.length);
     const xs = [];
     const sums = [];
@@ -134,8 +156,7 @@ export async function fetchStatisticSeries(hass, statisticId, { start, end, peri
     const states = [];
     const changes = [];
     for (const row of rows) {
-      const t = row.start;
-      xs.push(typeof t === "number" ? Math.floor(t / 1000) : Math.floor(new Date(t).getTime() / 1000));
+      xs.push(Math.floor(_rowStartMs(row) / 1000));
       sums.push(row.sum ?? null);
       means.push(row.mean ?? null);
       states.push(row.state ?? null);
@@ -166,6 +187,8 @@ export async function fetchStatisticSeries(hass, statisticId, { start, end, peri
         means: dMean.ys,
         sums: dSum.ys,
         states: dSum.ys,
+        // LTTB keeps a subset of buckets: never sum this for a range total.
+        downsampled: true,
       };
     }
 
@@ -218,15 +241,101 @@ export function pacificMidnightUtc(ymd) {
   return new Date(`${ymd}T07:00:00.000Z`);
 }
 
-/** Previous Pacific calendar YYYY-MM-DD (calendar arithmetic, DST-safe). */
-export function priorPacificYmd(ymd) {
+/** Pacific calendar YYYY-MM-DD ``days`` after ``ymd`` (calendar arithmetic, DST-safe). */
+export function addPacificDays(ymd, days) {
   const [y, m, d] = String(ymd).split("-").map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d));
-  dt.setUTCDate(dt.getUTCDate() - 1);
+  const dt = new Date(Date.UTC(y, m - 1, d + Number(days || 0)));
   const yy = dt.getUTCFullYear();
   const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
   const dd = String(dt.getUTCDate()).padStart(2, "0");
   return `${yy}-${mm}-${dd}`;
+}
+
+/** Previous Pacific calendar YYYY-MM-DD (calendar arithmetic, DST-safe). */
+export function priorPacificYmd(ymd) {
+  return addPacificDays(ymd, -1);
+}
+
+/** Whole calendar days from ``fromYmd`` to ``toYmd`` (negative when earlier). */
+function _ymdDayDiff(fromYmd, toYmd) {
+  const [y1, m1, d1] = String(fromYmd).split("-").map(Number);
+  const [y2, m2, d2] = String(toYmd).split("-").map(Number);
+  return Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / (24 * 60 * 60 * 1000));
+}
+
+/** Pacific midnight at or before an instant. */
+export function pacificDayFloor(t) {
+  return pacificMidnightUtc(pacificYmd(_asDate(t)));
+}
+
+/** True when an instant is exactly a Pacific midnight. */
+export function isPacificMidnight(t) {
+  const date = _asDate(t);
+  return Number.isFinite(date.getTime()) && pacificDayFloor(date).getTime() === date.getTime();
+}
+
+/** Pacific midnight at or after an instant. */
+export function pacificDayCeil(t) {
+  const date = _asDate(t);
+  const floor = pacificDayFloor(date);
+  if (floor.getTime() === date.getTime()) return floor;
+  return pacificMidnightUtc(addPacificDays(pacificYmd(date), 1));
+}
+
+/** Nearer of the two Pacific midnights around an instant (ties go to the earlier one). */
+function _nearestPacificMidnight(t) {
+  const date = _asDate(t);
+  const floor = pacificDayFloor(date);
+  const ceil = pacificDayCeil(date);
+  return ceil.getTime() - date.getTime() < date.getTime() - floor.getTime() ? ceil : floor;
+}
+
+/**
+ * Resolve a range to whole Pacific days, for the Usage chart's Day and Month periods
+ * (fork issue 186). By default the start moves back to its day's midnight and the
+ * end forward to the next midnight, so every day the selection touches is whole.
+ * ``nearest`` (preset windows such as "3 days", which can sit an hour off midnight
+ * across a daylight-saving change, or statement dates read as UTC midnight) moves
+ * each end to its nearer midnight instead, falling back to floor/ceil when that
+ * would leave no day. The end never passes {@link publishedDataEnd}.
+ */
+export function snapRangeToPacificDays(range, now = new Date(), { nearest = false } = {}) {
+  const start0 = range.start instanceof Date ? range.start : new Date(range.start);
+  const end0 = range.end instanceof Date ? range.end : new Date(range.end);
+  const published = publishedDataEnd(now);
+  const clamp = (d) => (d.getTime() > published.getTime() ? published : d);
+  let start = nearest ? _nearestPacificMidnight(start0) : pacificDayFloor(start0);
+  let end = clamp(nearest ? _nearestPacificMidnight(end0) : pacificDayCeil(end0));
+  if (end.getTime() <= start.getTime()) {
+    start = pacificDayFloor(start0);
+    end = clamp(pacificDayCeil(end0));
+  }
+  if (end.getTime() <= start.getTime()) {
+    end = published;
+    start = pacificMidnightUtc(priorPacificYmd(pacificYmd(published)));
+  }
+  return { ...range, start, end };
+}
+
+/**
+ * Parts of ``[start, end)`` that do not cover a whole Pacific day: at most a
+ * leading and a trailing window, each shorter than a day. Day rows cannot be
+ * clipped, so a total over such a range takes these parts from hourly rows.
+ *
+ * @returns {{start: Date, end: Date}[]}
+ */
+export function partialDayEdges(start, end) {
+  const s = start instanceof Date ? start : new Date(start);
+  const e = end instanceof Date ? end : new Date(end);
+  if (!(e.getTime() > s.getTime())) return [];
+  const wholeFrom = pacificDayCeil(s);
+  const wholeTo = pacificDayFloor(e);
+  // No whole day inside: the range is all edge.
+  if (wholeFrom.getTime() >= wholeTo.getTime()) return [{ start: s, end: e }];
+  const out = [];
+  if (s.getTime() < wholeFrom.getTime()) out.push({ start: s, end: wholeFrom });
+  if (wholeTo.getTime() < e.getTime()) out.push({ start: wholeTo, end: e });
+  return out;
 }
 
 /**
@@ -236,6 +345,30 @@ export function priorPacificYmd(ymd) {
  */
 export function publishedDataEnd(now = new Date()) {
   return pacificMidnightUtc(pacificYmd(now));
+}
+
+/**
+ * Exclusive end for reads of billing-type statistics (account balance, amount due,
+ * program savings, bill and payment ledgers): the Pacific midnight after today.
+ * Unlike usage, their newest value is valid today, and a read ending at
+ * {@link publishedDataEnd} loses today's row (fork issue 186).
+ */
+export function billingDataEnd(now = new Date()) {
+  return pacificMidnightUtc(addPacificDays(pacificYmd(now), 1));
+}
+
+/**
+ * ``months`` whole Pacific calendar months ending with the month that holds
+ * ``now``: from the 1st 00:00 of the first month to the 1st 00:00 of the month
+ * after the current one. The current month is included on every day of it,
+ * the 1st too (fork issue 186).
+ */
+export function pacificMonthWindow(now = new Date(), months = 12) {
+  const [y, m] = pacificYmd(now).split("-").map(Number);
+  const first = new Date(Date.UTC(y, m - months, 1));
+  const after = new Date(Date.UTC(y, m, 1));
+  const ymd = (d) => d.toISOString().slice(0, 10);
+  return { start: pacificMidnightUtc(ymd(first)), end: pacificMidnightUtc(ymd(after)) };
 }
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -467,9 +600,13 @@ export function pacificYearStartUtc(now = new Date()) {
  * data** (through Pacific midnight), never a wall-clock rolling window that
  * would include incomplete “today”. Bill-bound keys (`cycle` / `last_cycle`)
  * use fallback windows here; the panel overlays statement dates when known.
+ * Day-period presets count whole Pacific calendar days back from that end, so
+ * they start at a Pacific midnight across daylight-saving changes (fork issue 186).
  */
 export function rangePresets(now = new Date()) {
   const end = publishedDataEnd(now);
+  const endYmd = pacificYmd(end);
+  const daysBack = (days) => pacificMidnightUtc(addPacificDays(endYmd, -days));
   const ytdStart = pacificYearStartUtc(now);
   return {
     "6h": { start: new Date(end.getTime() - 6 * HOUR_MS), end, period: "hour", label: "6h" },
@@ -479,19 +616,19 @@ export function rangePresets(now = new Date()) {
     yesterday: { start: new Date(end.getTime() - DAY_MS), end, period: "hour", label: "24h" },
     "3d": { start: new Date(end.getTime() - 3 * DAY_MS), end, period: "hour", label: "3d" },
     "7d": { start: new Date(end.getTime() - 7 * DAY_MS), end, period: "hour", label: "7d" },
-    "30d": { start: new Date(end.getTime() - 30 * DAY_MS), end, period: "day", label: "30d" },
-    cycle: { start: new Date(end.getTime() - 30 * DAY_MS), end, period: "day", label: "cycle" },
+    "30d": { start: daysBack(30), end, period: "day", label: "30d" },
+    cycle: { start: daysBack(30), end, period: "day", label: "cycle" },
     last_cycle: {
-      start: new Date(end.getTime() - 60 * DAY_MS),
-      end: new Date(end.getTime() - 30 * DAY_MS),
+      start: daysBack(60),
+      end: daysBack(30),
       period: "day",
       label: "last_cycle",
     },
-    "3mo": { start: new Date(end.getTime() - 90 * DAY_MS), end, period: "day", label: "3mo" },
-    "6mo": { start: new Date(end.getTime() - 180 * DAY_MS), end, period: "day", label: "6mo" },
-    "12mo": { start: new Date(end.getTime() - 365 * DAY_MS), end, period: "day", label: "12mo" },
+    "3mo": { start: daysBack(90), end, period: "day", label: "3mo" },
+    "6mo": { start: daysBack(180), end, period: "day", label: "6mo" },
+    "12mo": { start: daysBack(365), end, period: "day", label: "12mo" },
     ytd: {
-      start: ytdStart.getTime() < end.getTime() ? ytdStart : new Date(end.getTime() - DAY_MS),
+      start: ytdStart.getTime() < end.getTime() ? ytdStart : daysBack(1),
       end,
       period: "day",
       label: "ytd",
@@ -683,19 +820,20 @@ function _seriesStats(values, xs) {
 
 /**
  * Which statistic periods / rollup tables to load for a Usage range span.
- * Keeps hour detail for short windows; day/month/year for long history
- * (including multi-decade imports).
+ * Keeps hour detail for short windows; day rows for long history (including
+ * multi-decade imports). Month and year tables are rolled up from day rows, never
+ * read as Home Assistant month rows: those cover whole calendar months, also
+ * outside the range (fork issue 186).
  */
 export function accountingPlan(spanDays, chartPeriod = "hour") {
   const days = Number(spanDays) || 0;
   const period = chartPeriod || "hour";
-  // Hour series: fine up to ~13 months (~9k points); decades use day/month.
+  // Hour series: fine up to ~13 months (~9k points); decades use day rows.
   const needHour = period === "hour" ? days <= 400 : days <= 45;
-  const needDay = days > 1.1 || period === "day";
-  const needMonth = days > 45 || period === "month";
+  const needDay = days > 1.1 || period === "day" || period === "month";
   const showHours = needHour && days <= 14;
   const showDays = needDay && days <= 400;
-  const showMonths = needMonth || days > 45;
+  const showMonths = days > 45 || period === "month";
   // Year table once the window can span 2 calendar years or ~6+ months.
   const showYears = days > 180;
   let scale = "hours";
@@ -706,7 +844,6 @@ export function accountingPlan(spanDays, chartPeriod = "hour") {
     scale,
     needHour,
     needDay,
-    needMonth,
     showHours,
     showDays,
     showMonths,
@@ -827,19 +964,85 @@ function _rollupRows(kwh, cost, temp, keyFn, amountMode = "import", returned = n
     });
 }
 
+// Module-scoped: rollups call these once per sample (up to ~10k hours).
+const _PACIFIC_HOUR_KEY_FORMATTER = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/Los_Angeles",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  hour12: false,
+});
+
+function _pacificHourKey(unixSec) {
+  return _PACIFIC_HOUR_KEY_FORMATTER.format(new Date(unixSec * 1000)).replace(", ", "T");
+}
+
 function _pacificMonthKey(unixSec) {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/Los_Angeles",
-    year: "numeric",
-    month: "2-digit",
-  }).format(new Date(unixSec * 1000)); // YYYY-MM
+  return _PACIFIC_DATE_FORMATTER.format(new Date(unixSec * 1000)).slice(0, 7); // YYYY-MM
 }
 
 function _pacificYearKey(unixSec) {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/Los_Angeles",
-    year: "numeric",
-  }).format(new Date(unixSec * 1000));
+  return _PACIFIC_DATE_FORMATTER.format(new Date(unixSec * 1000)).slice(0, 4);
+}
+
+/**
+ * Roll a day-period statistic series (``fetchStatisticSeries`` shape) up to Pacific
+ * calendar months. Used for the Usage chart's Month period instead of Home
+ * Assistant month rows, so a month only partly inside the range holds only its
+ * in-range days (fork issue 186). Each month sits at its Pacific 1st 00:00;
+ * ``values``/``changes`` add up, ``means`` average the daily means, ``sums`` and
+ * ``states`` keep the month's last day.
+ */
+export function rollUpSeriesByPacificMonth(series) {
+  const xs = series?.xs || [];
+  const values = series?.values || [];
+  const means = series?.means || [];
+  const sums = series?.sums || [];
+  const order = [];
+  const byKey = new Map();
+  for (let i = 0; i < xs.length; i++) {
+    if (xs[i] == null) continue;
+    const key = _pacificMonthKey(xs[i]);
+    let bucket = byKey.get(key);
+    if (!bucket) {
+      bucket = { key, value: null, meanSum: 0, meanN: 0, sum: null };
+      byKey.set(key, bucket);
+      order.push(key);
+    }
+    const v = values[i];
+    if (v != null && Number.isFinite(Number(v))) bucket.value = (bucket.value ?? 0) + Number(v);
+    const m = means[i];
+    if (m != null && Number.isFinite(Number(m))) {
+      bucket.meanSum += Number(m);
+      bucket.meanN += 1;
+    }
+    if (sums[i] != null) bucket.sum = sums[i];
+  }
+  order.sort();
+  const out = { xs: [], values: [], changes: [], means: [], sums: [], states: [] };
+  for (const key of order) {
+    const b = byKey.get(key);
+    out.xs.push(Math.floor(pacificMidnightUtc(`${key}-01`).getTime() / 1000));
+    out.values.push(b.value);
+    out.changes.push(b.value);
+    out.means.push(b.meanN ? b.meanSum / b.meanN : null);
+    out.sums.push(b.sum);
+    out.states.push(b.sum);
+  }
+  if (series?.downsampled) out.downsampled = true;
+  return out;
+}
+
+/** {@link rollUpSeriesByPacificMonth} over a Usage fetch (kwh, returned, cost, compensation, temp). */
+export function rollUpUsageByPacificMonth(raw = {}) {
+  return {
+    kwh: rollUpSeriesByPacificMonth(raw.kwh),
+    returned: rollUpSeriesByPacificMonth(raw.returned),
+    cost: rollUpSeriesByPacificMonth(raw.cost),
+    compensation: rollUpSeriesByPacificMonth(raw.compensation),
+    temp: rollUpSeriesByPacificMonth(raw.temp),
+  };
 }
 
 function _bestWorst(rows, field = "kwh") {
@@ -871,23 +1074,152 @@ export function projectUsageSeries(raw = {}) {
     hasCompensation: projected.hasCompensation,
     flowMode: projected.flowMode,
     amountMode: projected.amountMode,
+    // A downsampled grain holds a subset of its buckets: never sum it for a total.
+    downsampled: !!(
+      raw.kwh?.downsampled ||
+      raw.returned?.downsampled ||
+      raw.cost?.downsampled ||
+      raw.compensation?.downsampled
+    ),
   };
 }
 
+/** Points of one series whose epoch-second x passes ``keep`` (keeps ``means`` aligned). */
+function _keepPoints(series, keep) {
+  const xs = series?.xs || [];
+  const values = series?.values || series?.ys || [];
+  const means = series?.means;
+  const out = { xs: [], values: [] };
+  if (means) out.means = [];
+  for (let i = 0; i < xs.length; i++) {
+    if (xs[i] == null || !keep(xs[i])) continue;
+    out.xs.push(xs[i]);
+    out.values.push(values[i] ?? null);
+    if (means) out.means.push(means[i] ?? null);
+  }
+  return out;
+}
+
+const _USAGE_FIELDS = ["kwh", "cost", "temp", "returned", "compensation"];
+
+/** One projected Usage view cut to the samples whose x passes ``keep``. */
+function _keepUsage(view, keep) {
+  const out = { ...view };
+  for (const field of _USAGE_FIELDS) out[field] = _keepPoints(view?.[field], keep);
+  return out;
+}
+
+/** Concatenate projected Usage views field by field, sorted by x. */
+function _mergeUsage(views, base) {
+  const out = { ...base, downsampled: false };
+  for (const field of _USAGE_FIELDS) {
+    const points = [];
+    let withMeans = false;
+    for (const view of views) {
+      const s = view?.[field];
+      if (!s?.xs?.length) continue;
+      if (s.means) withMeans = true;
+      for (let i = 0; i < s.xs.length; i++) {
+        points.push([s.xs[i], s.values?.[i] ?? null, s.means?.[i] ?? null]);
+      }
+    }
+    points.sort((a, b) => a[0] - b[0]);
+    const merged = { xs: points.map((p) => p[0]), values: points.map((p) => p[1]) };
+    if (withMeans) merged.means = points.map((p) => p[2]);
+    out[field] = merged;
+  }
+  return out;
+}
+
 /**
- * Multi-scale Usage accounting. Prefer the finest available series for rollups
- * (hour → day → month); chart-bucket stats always come from ``chart``.
+ * The samples a Usage range total is summed from (fork issue 186): every bucket
+ * lies wholly inside ``[start, end)``.
  *
- * Callers should pass already-projected chart/hourly/daily/monthly series
+ * - Hourly rows, when given and not downsampled.
+ * - Otherwise day rows for the Pacific days wholly inside the range, plus the
+ *   hours of a partial first or last day from ``edges`` (or from ``hourly``).
+ *
+ * Never Home Assistant month rows, and never a day row that lies only partly in
+ * the range. Returns null when neither grain is available.
+ */
+function _exactUsageSamples({ startMs, endMs, hourly, daily, edges }) {
+  const inRange = (x) => x * 1000 >= startMs && x * 1000 < endMs;
+  const fineHourly = hourly?.kwh?.xs && !hourly.downsampled ? _keepUsage(hourly, inRange) : null;
+  let dayRows = null;
+  if (daily?.kwh?.xs && !daily.downsampled) {
+    const wholeFrom = pacificDayCeil(new Date(startMs)).getTime();
+    const wholeTo = pacificDayFloor(new Date(endMs)).getTime();
+    const whole = (x) => x * 1000 >= wholeFrom && x * 1000 < wholeTo;
+    const edge = (x) => inRange(x) && !whole(x);
+    const edgeSources = edges ? [].concat(edges) : fineHourly ? [fineHourly] : [];
+    dayRows = _mergeUsage(
+      [
+        _keepUsage(daily, whole),
+        ...edgeSources.map((source) => _partialDays(_keepUsage(source, edge), startMs)),
+      ],
+      daily
+    );
+  }
+  return { fineHourly, dayRows };
+}
+
+/**
+ * Collapse the hours of a partial day into one sample per Pacific day, so the day
+ * table counts it as one day row: values add up and means average. Every field
+ * puts the day at the same instant (its midnight, or the range start when that is
+ * later) so kWh, cost and temperature stay paired.
+ */
+function _partialDays(view, startMs) {
+  const out = { ...view };
+  const startSec = Math.ceil(startMs / 1000);
+  for (const field of _USAGE_FIELDS) {
+    const s = view?.[field];
+    const xs = s?.xs || [];
+    const days = new Map();
+    for (let i = 0; i < xs.length; i++) {
+      const key = pacificYmd(new Date(xs[i] * 1000));
+      let day = days.get(key);
+      if (!day) {
+        const midnightSec = Math.floor(pacificMidnightUtc(key).getTime() / 1000);
+        day = { x: Math.max(midnightSec, startSec), value: null, meanSum: 0, meanN: 0 };
+      }
+      const v = s.values?.[i];
+      if (v != null && Number.isFinite(Number(v))) day.value = (day.value ?? 0) + Number(v);
+      const m = s.means?.[i];
+      if (m != null && Number.isFinite(Number(m))) {
+        day.meanSum += Number(m);
+        day.meanN += 1;
+      }
+      days.set(key, day);
+    }
+    const rows = [...days.values()];
+    out[field] = { xs: rows.map((d) => d.x), values: rows.map((d) => d.value) };
+    if (s?.means) out[field].means = rows.map((d) => (d.meanN ? d.meanSum / d.meanN : null));
+  }
+  return out;
+}
+
+/**
+ * Multi-scale Usage accounting. Chart-bucket stats always come from ``chart``.
+ *
+ * Range totals, averages and the day/month/year tables come from samples that lie
+ * wholly inside ``[start, end)`` (fork issue 186): hourly rows when they are given
+ * and not downsampled, otherwise day rows for the whole Pacific days plus the
+ * hours of a partial first or last day (``edges``, hourly views covering
+ * {@link partialDayEdges}). Months and years are rolled up from those days, so a
+ * month only partly inside the range shows only its in-range days. The same range
+ * gives the same totals for every chart period.
+ *
+ * Callers should pass already-projected chart/hourly/daily/edges series
  * (``projectUsageSeries`` at each grain) so signed flow and net interval
  * amounts stay aligned.
  *
  * @param {{kwh,cost,temp,flowMode?,amountMode?}} chart
- * @param {{start,end,period,hourly?,daily?,monthly?}} opts
+ * @param {{start,end,period,hourly?,daily?,edges?}} opts
  */
 export function computeUsageAccounting(
   chart,
-  { start, end, period, hourly = null, daily = null, monthly = null } = {}
+  { start, end, period, hourly = null, daily = null, edges = null } = {}
 ) {
   const kwh = chart?.kwh;
   const cost = chart?.cost;
@@ -907,20 +1239,24 @@ export function computeUsageAccounting(
   const costStats = _seriesStats(cost?.values, cost?.xs);
   const tempStats = _seriesStats(_tempField(temp), temp?.xs);
 
-  // Prefer coarser undownsampled series for lifetime totals when available.
-  const totalSource = monthly?.kwh?.xs?.length
-    ? monthly
-    : daily?.kwh?.xs?.length
-      ? daily
-      : hourly?.kwh?.xs?.length
-        ? hourly
-        : chart;
-  const coarseKwh = _finiteNums(totalSource.kwh?.values);
-  const coarseCost = _finiteNums(totalSource.cost?.values);
+  const hourSource = hourly || (period === "hour" ? chart : null);
+  const { fineHourly, dayRows } = _exactUsageSamples({
+    startMs: startDate.getTime(),
+    endMs: endDate.getTime(),
+    hourly: hourSource,
+    daily: daily || (period === "day" ? chart : null),
+    edges,
+  });
+
+  // Totals come only from buckets wholly inside the range (fork issue 186).
+  const totalSource =
+    [fineHourly, dayRows].find((view) => view?.kwh?.xs?.length) || fineHourly || dayRows || chart;
+  const exactKwh = _finiteNums(totalSource.kwh?.values);
+  const exactCost = _finiteNums(totalSource.cost?.values);
   // Preserve legitimate 0 totals from undownsampled series; only fall back when
   // that source has no finite samples (|| would treat 0 as missing).
-  const totalKwh = coarseKwh.length ? _sum(coarseKwh) : kwhStats.total || 0;
-  const totalCost = coarseCost.length ? _sum(coarseCost) : costStats.total || 0;
+  const totalKwh = exactKwh.length ? _sum(exactKwh) : kwhStats.total || 0;
+  const totalCost = exactCost.length ? _sum(exactCost) : costStats.total || 0;
   const avgRate = _avgImportRate(
     totalCost,
     totalKwh,
@@ -929,28 +1265,15 @@ export function computeUsageAccounting(
     amountMode
   );
 
-  const hourSource = hourly || (period === "hour" ? chart : null);
-  const daySource = daily || (period === "day" ? chart : null) || hourSource;
-  const monthSource = monthly || (period === "month" ? chart : null) || daySource;
+  const daySource = dayRows || fineHourly || hourSource;
+  const monthSource = daySource || (period === "month" ? chart : null);
 
   const hours = hourSource
     ? _rollupRows(
         hourSource.kwh,
         hourSource.cost,
         hourSource.temp,
-        (t) => {
-          const d = new Date(t * 1000);
-          return new Intl.DateTimeFormat("en-CA", {
-            timeZone: "America/Los_Angeles",
-            year: "numeric",
-            month: "2-digit",
-            day: "2-digit",
-            hour: "2-digit",
-            hour12: false,
-          })
-            .format(d)
-            .replace(", ", "T");
-        },
+        _pacificHourKey,
         amountMode,
         hourSource.returned
       )
@@ -1101,12 +1424,30 @@ export function computeUsageAccounting(
 /**
  * Shift a resolved chart window by ``steps`` window-lengths (negative = older).
  * Clamps so ``end`` never passes {@link publishedDataEnd}.
+ *
+ * A window whose ends are both Pacific midnights moves by its number of Pacific
+ * calendar days, so it stays on midnights across daylight-saving changes and
+ * consecutive windows neither overlap nor leave a gap (fork issue 186). Any other
+ * window (the hour presets) moves by its length in milliseconds.
  */
 export function shiftChartRange(range, steps = 0, now = new Date()) {
   const start0 = range.start instanceof Date ? range.start : new Date(range.start);
   const end0 = range.end instanceof Date ? range.end : new Date(range.end);
-  const duration = Math.max(HOUR_MS, end0.getTime() - start0.getTime());
   const published = publishedDataEnd(now);
+  if (end0.getTime() > start0.getTime() && isPacificMidnight(start0) && isPacificMidnight(end0)) {
+    const startYmd = pacificYmd(start0);
+    const endYmd = pacificYmd(end0);
+    const days = _ymdDayDiff(startYmd, endYmd);
+    const move = Number(steps || 0) * days;
+    let start = pacificMidnightUtc(addPacificDays(startYmd, move));
+    let end = pacificMidnightUtc(addPacificDays(endYmd, move));
+    if (end.getTime() > published.getTime()) {
+      end = published;
+      start = pacificMidnightUtc(addPacificDays(pacificYmd(published), -days));
+    }
+    return { ...range, start, end };
+  }
+  const duration = Math.max(HOUR_MS, end0.getTime() - start0.getTime());
   let end = new Date(end0.getTime() + Number(steps) * duration);
   let start = new Date(start0.getTime() + Number(steps) * duration);
   if (end.getTime() > published.getTime()) {
