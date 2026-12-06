@@ -228,11 +228,13 @@ def _fixture_client(
     rows: list[dict[str, Any]] | None = None,
     current: tuple[str, str] | None = None,
     report_total: bool = True,
+    raw_total: Any = None,
 ) -> PGEBillingApiClient:
     """A real billing client whose GraphQL answers come from the billing fixtures.
 
     ``rows`` replaces the payment-history rows (newest first) and ``current``
-    the snapshot bill's start and end.
+    the snapshot bill's start and end. ``raw_total`` replaces the value sent as
+    ``totalDetailsRecords``.
     """
     client = PGEBillingApiClient(MagicMock(), coord.auth_manager)
 
@@ -252,6 +254,8 @@ def _fixture_client(
         history["totalDetailsRecords"] = len(rows_now)
         if not report_total:
             del history["totalDetailsRecords"]
+        elif raw_total is not None:
+            history["totalDetailsRecords"] = raw_total
         history["paymentHistoryDetails"] = rows_now[paging["offset"] : paging["offset"] + paging["limit"]]
         return page
 
@@ -783,6 +787,39 @@ async def test_the_page_says_whether_pge_reported_the_total():
         assert page.total_reported is expected
         assert page.total == 3
         assert page.row_count == 3
+
+
+@pytest.mark.asyncio
+async def test_only_a_positive_total_counts_as_reported():
+    # A zero beside rows is not a count of them: the history's end reached with
+    # it must not let the panel say PGE lists no earlier statement.
+    coord = _sync_coordinator()
+    cases = [
+        (3, True, 3),
+        ("3", True, 3),
+        (3.0, True, 3),
+        (0, False, 3),
+        ("0", False, 0),
+        ("", False, 3),
+        (False, False, 3),
+        (True, False, 1),
+    ]
+    for raw, expected, total in cases:
+        client = _fixture_client(coord, ledger_rows=3, raw_total=raw)
+        page = await client.fetch_payment_history_page(
+            "enc-a", "enc-p", account_number=coord.account_id, limit=15, offset=0
+        )
+        assert page.total_reported is expected, raw
+        assert page.total == total, raw
+        assert page.row_count == 3, raw
+
+
+@pytest.mark.asyncio
+async def test_a_zero_total_beside_rows_does_not_make_the_previous_statement_known():
+    # Only the current bill and a payment on the page, and PGE reports 0 rows.
+    coord = _sync_coordinator()
+    await _run_sync(coord, _fixture_client(coord, ledger_rows=2, raw_total=0))
+    assert coord.import_store.billing_statements_known_for is None
 
 
 # -- Round 3: the sync message tells an open panel the statements changed -----

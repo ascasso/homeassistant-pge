@@ -61,7 +61,7 @@ DEFAULT_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=5, sock_connect=5)
 class PaymentHistoryPage(NamedTuple):
     """One payment history response: parsed events, server total, raw row count.
 
-    ``total_reported`` is True only when the response carried
+    ``total_reported`` is True only when the response carried a positive
     ``totalDetailsRecords``; without it ``total`` is the row count of this
     response. The ledger walk pages the same either way; only the panel's
     "PGE lists no earlier statement" needs a total PGE actually reported
@@ -767,8 +767,12 @@ class PGEBillingApiClient:
         raw_total = history.get("totalDetailsRecords")
         total = int(raw_total or len(rows))
         # Whether PGE said how long the history is; paging uses ``total`` either way.
+        # A zero beside rows is not a count of them, so only a positive value counts.
         total_reported = (
-            isinstance(raw_total, (int, float, str)) and not isinstance(raw_total, bool) and raw_total != ""
+            isinstance(raw_total, (int, float, str))
+            and not isinstance(raw_total, bool)
+            and bool(raw_total)
+            and total > 0
         )
 
         events: list[LedgerEvent] = []

@@ -377,7 +377,6 @@ def _tod_payload(coordinator: PGECoordinator) -> dict[str, Any]:
     }
 
 
-@callback
 def _statement_fields(coordinator: PGECoordinator) -> dict[str, Any]:
     """``billing_statements`` and ``previous_statement_known`` as ``pge_energy/accounts`` sends them."""
     if not bool(get_entry_option(coordinator.entry, CONF_INCLUDE_BILLING, DEFAULT_INCLUDE_BILLING)):
@@ -401,6 +400,7 @@ def _statements_revision(coordinator: PGECoordinator) -> str:
     return hashlib.blake2s(blob.encode(), digest_size=8).hexdigest()
 
 
+@callback
 def _sync_payload(entry_id: str, coordinator: PGECoordinator) -> dict[str, Any]:
     snap = coordinator.sync_progress
     freshness = coordinator.freshness

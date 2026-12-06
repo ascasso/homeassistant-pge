@@ -210,10 +210,13 @@ def previous_statement_known(store: ImportStoreData, snapshot: AccountSnapshot |
     snapshot's current statement was current, decided True
     (:class:`PreviousStatementScan`). False with no current statement, before
     such a walk (an older Store, a walk still resuming deep in the history,
-    billing just turned on), when the walk was decided False (a ``BILL``-typed
-    row without valid dates, or a row that did not parse, before any earlier
-    statement; or an end of the history without a reported total), and after a
-    new current statement until such a walk decided True again.
+    billing just turned on), while no walk for this current statement was
+    decided True (a ``BILL``-typed row without valid dates, or a row that did
+    not parse, before any earlier statement; or an end of the history without
+    a reported total), and after a new current statement until such a walk
+    decided True again. The mark is only ever set: a walk decided False after
+    one decided True for the same current statement does not clear it, because
+    the list still holds the statement the earlier walk found.
     """
     bill = snapshot.bill if snapshot is not None else None
     if bill is None or bill.period_start is None:
