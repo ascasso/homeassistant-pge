@@ -411,6 +411,7 @@ async def test_reload_refresh_post_setup_admits_once(monkeypatch, caplog):
         coord.async_start_ptr = AsyncMock()
         coord.async_repair_dirty_if_needed = AsyncMock()
         coord.async_migrate_coarse_provenance_if_needed = AsyncMock()
+        coord.async_migrate_null_hours_if_needed = AsyncMock()
         coord.async_refresh_lifetime_totals = AsyncMock()
         add_loaded_entry(hass, coord)
         return coord
@@ -608,6 +609,7 @@ def _record_after_refresh_steps(coord: PGECoordinator, order: list[str]) -> list
         return AsyncMock(side_effect=lambda *args, **kwargs: order.append(name))
 
     coord.async_migrate_coarse_provenance_if_needed = _migrate
+    coord.async_migrate_null_hours_if_needed = AsyncMock()
     coord.async_start_tod = AsyncMock()
     coord.async_start_ptr = AsyncMock()
     coord.async_repair_dirty_if_needed = _step("repair")

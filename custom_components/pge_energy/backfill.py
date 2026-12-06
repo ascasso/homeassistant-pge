@@ -587,6 +587,18 @@ def _daily_request_window(
     return start_dt, end_excl - timedelta(milliseconds=1)
 
 
+@dataclass
+class _DailyTierReport:
+    """What the daily tier tells the job besides a fatal stop.
+
+    ``deferred``: a batch imported nothing (``BATCH_DEFERRED``, for example
+    while the null-hour record of older days cannot be built), so its days
+    stay incomplete for the next run.
+    """
+
+    deferred: bool = False
+
+
 async def _async_backfill_daily(
     hass: HomeAssistant,
     entry_id: str,
@@ -595,11 +607,23 @@ async def _async_backfill_daily(
     end: date,
     *,
     blocked_days: frozenset[date] = frozenset(),
+    report: _DailyTierReport | None = None,
 ) -> bool:
-    """Run the daily tier; True when a fatal batch must stop all tiers."""
+    """Run the daily tier; True when a fatal batch must stop all tiers.
+
+    A deferred batch is noted in ``report``, so the job can keep the
+    monthly tier off those days.
+    """
     store = coordinator.import_store
     coordinator.update_sync_progress(phase=SYNC_PHASE_DAILY)
     chunk = _Chunk(UsageResolution.DAILY)
+
+    async def _flush() -> str:
+        result = await _async_flush_chunk(hass, entry_id, coordinator, chunk)
+        if result == BATCH_DEFERRED and report is not None:
+            report.deferred = True
+        return result
+
     try:
         for month_start, month_end in iter_month_windows(start, end):
             completed = set(store.completed_local_dates)
@@ -648,15 +672,12 @@ async def _async_backfill_daily(
                 for day in month_incomplete:
                     await _async_note_failed(coordinator, day.isoformat(), "Daily response empty")
                 await _async_save_checkpoint(coordinator)
-            if (
-                chunk.windows >= DAILY_CHUNK_MONTHS
-                and await _async_flush_chunk(hass, entry_id, coordinator, chunk) == BATCH_FATAL
-            ):
+            if chunk.windows >= DAILY_CHUNK_MONTHS and await _flush() == BATCH_FATAL:
                 # Marker retained for boot repair; stop further daily imports.
                 _LOGGER.error("Daily statistics stopping after fatal batch failure")
                 return True
             await asyncio.sleep(BACKFILL_DELAY_BETWEEN_CHUNKS)
-        if await _async_flush_chunk(hass, entry_id, coordinator, chunk) == BATCH_FATAL:
+        if await _flush() == BATCH_FATAL:
             _LOGGER.error("Daily statistics stopping after fatal batch failure")
             return True
     except BaseException:
@@ -932,6 +953,7 @@ async def async_backfill_range(
 
     marker_retained = fatal_stop or coordinator.import_store.dirty_from is not None
     remaining = [] if marker_retained else [d for d in days if d.isoformat() not in store.completed_local_dates]
+    daily_report = _DailyTierReport()
     if remaining:
         _LOGGER.info("Backfill daily tier for %s incomplete day(s)", len(remaining))
         try:
@@ -948,6 +970,7 @@ async def async_backfill_range(
                         remaining[0],
                         remaining[-1],
                         blocked_days=blocked_days,
+                        report=daily_report,
                     ),
                     timeout=BACKFILL_TIER_TIMEOUT.total_seconds(),
                 )
@@ -960,6 +983,16 @@ async def async_backfill_range(
 
     marker_retained = fatal_stop or coordinator.import_store.dirty_from is not None
     remaining = [] if marker_retained else [d for d in days if d.isoformat() not in store.completed_local_dates]
+    if remaining and daily_report.deferred:
+        # A deferred DAILY batch imported nothing and left its days
+        # incomplete. The monthly tier would close them without statistics
+        # when it skips a period for finer days in the same month. Skip it
+        # this run; the targets stay set and the next run retries the days.
+        _LOGGER.warning(
+            "Backfill monthly tier skipped: a daily import was deferred; %s day(s) stay incomplete for the next run",
+            len(remaining),
+        )
+        remaining = []
     if remaining:
         _LOGGER.info("Backfill monthly tier for %s incomplete day(s)", len(remaining))
         try:
@@ -997,5 +1030,8 @@ async def async_backfill_range(
         await coordinator.async_persist_sync_progress()
     else:
         failed_in_job = [iso for iso in store.failed_local_dates if iso in in_job]
-        coordinator.fail_sync_job(f"Incomplete days={len(remaining)} failed={len(failed_in_job)}")
+        message = f"Incomplete days={len(remaining)} failed={len(failed_in_job)}"
+        if daily_report.deferred:
+            message += "; daily import deferred"
+        coordinator.fail_sync_job(message)
         await coordinator.async_persist_sync_progress()

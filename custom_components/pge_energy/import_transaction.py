@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING
 from homeassistant.core import HomeAssistant
 
 from .models import UsageInterval, UsageResolution
-from .statistics import CoarseRecordStage, ImportBaselineResult, stage_coarse_totals
+from .statistics import CoarseRecordStage, ImportBaselineResult, record_hourly_null_hours, stage_coarse_totals
 from .store import ImportStoreData, import_state_backoff_remaining
 from .time_util import PGE_TZ
 
@@ -56,7 +56,8 @@ class ImportOutcome(StrEnum):
     DEFERRED = "deferred"
     # Another importer's marker is still on disk, awaiting repair.
     RECOVERY_PENDING = "recovery_pending"
-    # The record of parked DAILY/MONTHLY totals is not built yet.
+    # The record of parked DAILY/MONTHLY totals is not built yet, or (for an
+    # import with DAILY/MONTHLY rows) the null-hour record of older days.
     RECORD_PENDING = "record_pending"
     # The import raised: a coarse import's marker stays and the repair has
     # been attempted; the days are not settled.
@@ -84,7 +85,9 @@ async def async_import_locked(
     """Import ``intervals`` inside the crash-recovery transaction.
 
     ``complete_days`` are marked complete after a successful import unless the
-    import lists them in ``cost_failed_days``; those are marked failed.
+    import lists them in ``cost_failed_days``; those are marked failed. The
+    null hours of each of them imported hourly are recorded either way
+    (``record_hourly_null_hours``): their consumption rows landed.
     Rows of a ``skip_completed_days`` day that is complete once the lock is
     held are dropped: another importer completed it with newer data after the
     caller fetched it. With every row dropped, nothing is imported (``OK``).
@@ -118,6 +121,7 @@ async def _async_transaction(
     complete_days: Iterable[str],
     skip_completed_days: frozenset[str],
 ) -> ImportAttempt:
+    complete_days = list(complete_days)
     async with coordinator.import_lock:
         # A hard-released orphaned backfill carries a revoked generation;
         # a retired coordinator belongs to an unloaded entry.
@@ -138,11 +142,17 @@ async def _async_transaction(
         # Without the record, partial hours would land on top of a stored total.
         if not store.coarse_provenance_migration_done and not await coordinator.async_coarse_record_ready_locked():
             return ImportAttempt(ImportOutcome.RECORD_PENDING)
+        coarse = any(iv.resolution is not UsageResolution.HOURLY for iv in intervals)
+        # Without the null-hour record of older days, a DAILY total would zero
+        # the real hours of a day stored hourly with PGE null hours (fork issue
+        # 170). Only a coarse import can do that, so an hourly one never waits.
+        if coarse and not store.null_hours_migration_done and not await coordinator.async_null_hours_ready_locked():
+            return ImportAttempt(ImportOutcome.RECORD_PENDING)
         # Write-ahead, coarse imports only: days that get a DAILY/MONTHLY
         # total go into the Store record in the same durable save as the
         # marker. An all-HOURLY import needs neither (module docstring).
         staged: CoarseRecordStage | None = None
-        if any(iv.resolution is not UsageResolution.HOURLY for iv in intervals):
+        if coarse:
             staged = stage_coarse_totals(store, intervals, include_cost=include_cost)
             store.dirty_from = min(iv.start for iv in intervals).isoformat()
             if not await _async_save_marker(entry_id, coordinator):
@@ -179,6 +189,11 @@ async def _async_transaction(
             # A MONTHLY total kept out of a month with energy left its day's
             # rows unchanged; the entry the write-ahead replaced comes back.
             staged.restore(store, kwh_days=result.coarse_kwh.kept, cost_days=result.coarse_cost.kept)
+        # Before settling: a cost, return or temperature ack failure marks a
+        # day failed, but its consumption rows landed (that ack is hard), and
+        # the same job's DAILY tier must find the record (fork issue 170).
+        # Kept in memory; the enqueued save below carries it to disk.
+        record_hourly_null_hours(store, intervals, complete_days)
         _settle_days(store, complete_days, result.cost_failed_days)
         store.dirty_from = None
         store.last_imported_start = min(iv.start for iv in intervals).isoformat()

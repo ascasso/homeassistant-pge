@@ -981,6 +981,11 @@ async def _async_post_setup_body(
     # once, reads the recorder only, and un-completes damaged days before the
     # auto backfill below decides whether history is incomplete.
     await coordinator.async_migrate_coarse_provenance_if_needed()
+    # Then, once, the null-hour record of days an older version completed
+    # hourly (fork issue 170), before anything can import a DAILY total over
+    # them. Reads the recorder only; a failure is retried by the next start,
+    # checkpoint reset, or import with DAILY or MONTHLY rows.
+    await coordinator.async_migrate_null_hours_if_needed()
     # At each start, after that record exists: fall-back days (25 hours) still
     # completed with a DAILY total become incomplete again, so the resume or
     # auto backfill below downloads them hourly (fork issue 19). Store only,
