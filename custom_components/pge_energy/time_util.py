@@ -13,6 +13,45 @@ def local_day_bounds(day: date) -> tuple[datetime, datetime]:
     return start_local.astimezone(UTC), end_local.astimezone(UTC)
 
 
+def is_fall_back_day(day: date) -> bool:
+    """True for the Pacific day that falls back from daylight time (25 hours long)."""
+    start, end = local_day_bounds(day)
+    return end - start == timedelta(hours=25)
+
+
+def is_repeated_pacific_time(instant: datetime) -> bool:
+    """True when the Pacific wall time of ``instant`` occurs twice (fall-back day).
+
+    On the fall-back day the clock shows 01:00-01:59 twice, first in daylight
+    time and then in standard time. The first occurrence has the larger UTC
+    offset. A spring-forward time that does not exist compares the other way
+    and is not repeated.
+    """
+    local = instant.astimezone(PGE_TZ)
+    first = local.replace(fold=0).utcoffset()
+    second = local.replace(fold=1).utcoffset()
+    return first is not None and second is not None and first > second
+
+
+def is_second_repeated_hour(instant: datetime) -> bool:
+    """True for the second (standard-time) occurrence of a repeated fall-back time.
+
+    09:00 UTC on 2026-11-01 (the second 01:00). PGE has been seen sending that
+    hour not at all, and the parser then records it as an explicit null hour,
+    which leaves no recorder row.
+    """
+    return instant.astimezone(PGE_TZ).fold == 1 and is_repeated_pacific_time(instant)
+
+
+def second_pacific_occurrence(instant: datetime) -> datetime:
+    """UTC instant of the second (standard-time, ``fold=1``) occurrence of a wall time.
+
+    For a repeated fall-back time such as 01:00 on 2026-11-01 (first at
+    08:00 UTC) this is 09:00 UTC. For any other time it is ``instant`` itself.
+    """
+    return instant.astimezone(PGE_TZ).replace(fold=1).astimezone(UTC)
+
+
 def parse_pacific_bound(value: str, *, end_of_day: bool = False) -> datetime:
     """Parse a user-supplied ISO date or datetime into an aware UTC datetime.
 

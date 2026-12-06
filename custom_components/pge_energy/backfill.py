@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant
 
 from .const import (
     BACKFILL_TIER_TIMEOUT,
+    COARSE_TIER_DAILY,
     CONF_BACKFILL_CONCURRENCY,
     CONF_HOURLY_BACKFILL_DAYS,
     CONF_INCLUDE_COST,
@@ -37,10 +38,11 @@ from .options import (
     days_covered_by_interval,
     get_entry_option,
     iter_month_windows,
+    resolve_history_bounds,
 )
 from .statistics import async_import_with_baseline
 from .store import ImportStoreData
-from .time_util import PGE_TZ, iter_local_days, local_day_bounds, today_local
+from .time_util import PGE_TZ, is_fall_back_day, iter_local_days, local_day_bounds, today_local
 from .usage_direction import explicit_gap_intervals, importable_energy_intervals
 
 _LOGGER = logging.getLogger(__name__)
@@ -98,6 +100,76 @@ def _hourly_days(coordinator: PGECoordinator) -> int:
             DEFAULT_HOURLY_BACKFILL_DAYS,
         )
     )
+
+
+def fall_back_days_to_reopen(store: ImportStoreData, hourly_range: tuple[date, date] | None) -> list[str]:
+    """Completed fall-back days inside the hourly window that hold a DAILY total.
+
+    Before fork issue 19 the hourly parser put both 01:00 rows of the 25-hour
+    fall-back day on one instant (or PGE sent only one), the day failed hourly
+    validation and the DAILY tier parked one total on its midnight row. Only
+    ``"daily"`` days are listed: a MONTHLY total is a billing period and is not
+    replaced by one hourly day. ``coarse_kwh_dates`` is left as it is, because
+    the reconcile needs it to recognize the parked total.
+    """
+    if hourly_range is None:
+        return []
+    first, last = hourly_range
+    out: list[str] = []
+    for iso in store.completed_local_dates:
+        if store.coarse_kwh_dates.get(iso) != COARSE_TIER_DAILY:
+            continue
+        try:
+            day = date.fromisoformat(iso)
+        except ValueError:
+            continue
+        if first <= day <= last and is_fall_back_day(day):
+            out.append(iso)
+    return sorted(out)
+
+
+async def async_reopen_fall_back_days(coordinator: PGECoordinator) -> None:
+    """At each start, mark fall-back days that still hold a DAILY total incomplete.
+
+    The next history sync then downloads them hourly, and the reconcile
+    replaces the parked total and retires its record entry
+    (``statistics._reconcile_coarse_fine_rows``), so a day stops matching once
+    its hourly import has landed. There is no flag: when a download fails and
+    the DAILY tier parks the total again, the next start reopens the day again.
+    The window is the one the automatic history sync uses: the history bounds
+    of the entry's options and the newest ``hourly_backfill_days`` of them.
+
+    Runs only after the coarse-total record exists. Saves only when it
+    reopened a day. Never raises.
+    """
+    if coordinator.retired or not coordinator.import_store.coarse_provenance_migration_done:
+        return
+    try:
+        start_day, end_day = resolve_history_bounds(coordinator.entry)
+        hourly_range = compute_hourly_date_range(start_day, end_day, _hourly_days(coordinator))
+        async with coordinator.import_lock:
+            store = coordinator.import_store
+            if coordinator.retired:
+                return
+            reopen = fall_back_days_to_reopen(store, hourly_range)
+            if not reopen:
+                return
+            drop = set(reopen)
+            store.completed_local_dates = [iso for iso in store.completed_local_dates if iso not in drop]
+            _LOGGER.info(
+                "PGE history for %s: fall-back day(s) %s hold a daily total; "
+                "marked incomplete so the next history sync downloads them hourly",
+                coordinator.account_key[:8],
+                ", ".join(reopen),
+            )
+            try:
+                await coordinator.async_save_store(critical=False)
+            except TimeoutError:
+                # The change is in memory and the queued write lands it, as
+                # for the other one-time migrations.
+                _LOGGER.debug("Fall-back day reopen save still pending for %s", coordinator.account_key[:8])
+    except Exception as exc:  # noqa: BLE001 - start-up clean-up; never breaks setup
+        _LOGGER.warning("Fall-back day reopen failed for %s: %s", coordinator.account_key[:8], exc)
 
 
 def _iter_days(start: date, end: date) -> list[date]:

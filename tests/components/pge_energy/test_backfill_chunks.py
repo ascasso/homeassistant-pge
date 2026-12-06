@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from custom_components.pge_energy import backfill
+from custom_components.pge_energy.api import _parse_usage_response
 from custom_components.pge_energy.backfill import (
     DAILY_CHUNK_MONTHS,
     HOURLY_CHUNK_DAYS,
@@ -315,3 +316,121 @@ async def test_cancel_while_the_chunk_import_waits_takes_back_its_progress(monke
     assert store.completed_local_dates == []
     assert store.dirty_from is None
     assert coord.sync_progress.done == 0  # the next tier cannot count these days twice
+
+
+# --- The fall-back day downloaded hourly (fork issue 19) ------------------------------
+
+FALL_BACK = date(2026, 11, 1)
+FALL_BACK_TODAY = date(2026, 12, 3)
+_MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+
+
+def _raw_hour(day: date, hour: int, kwh: str) -> dict:
+    return {
+        "intervalTime": f"{day.day:02d}-{_MONTHS[day.month - 1]}-{day.year} {hour:02d}:00:00",
+        "kwh": kwh,
+        "intervalSize": 60,
+        "usageStatus": "kWh-Delivered",
+        "amount": 0.2,
+        "startDate": None,
+        "endDate": None,
+        "temperature": "48",
+    }
+
+
+def _live_fall_back_response(start, end, resolution) -> UsageResponse:
+    """What PGE sent for 2026-11-01: 01:00 once, plus the next-midnight boundary row."""
+    assert resolution == UsageResolution.HOURLY
+    assert (start, end + timedelta(milliseconds=1)) == local_day_bounds(FALL_BACK)
+    rows = [_raw_hour(FALL_BACK, hour, "12.5" if hour == 0 else "1.25") for hour in range(24)]
+    rows.append(_raw_hour(FALL_BACK + timedelta(days=1), 0, "1.0"))
+    return _parse_usage_response(
+        {"data": {"getUsageCompare": {"hourlyUsageList": rows}}},
+        UsageResolution.HOURLY,
+        KEY,
+    )
+
+
+def _fall_back_coordinator(store: ImportStoreData) -> tuple[PGECoordinator, list[tuple]]:
+    coord = _coordinator()
+    coord._import_store = store
+    requests: list[tuple] = []
+
+    async def usage(start, end, resolution):
+        requests.append((start, end, resolution))
+        return _live_fall_back_response(start, end, resolution)
+
+    coord.async_get_usage_with_auth_retry = usage
+    return coord, requests
+
+
+@pytest.mark.asyncio
+async def test_fall_back_day_completes_on_the_hourly_tier(monkeypatch, recorder):
+    store = ImportStoreData(account_key=KEY, coarse_provenance_migration_done=True)
+    coord, requests = _fall_back_coordinator(store)
+
+    assert await _async_backfill_hourly(coord.hass, "entry1", coord, FALL_BACK, FALL_BACK) is False
+
+    assert [r[2] for r in requests] == [UsageResolution.HOURLY]
+    assert store.completed_local_dates == ["2026-11-01"]
+    assert store.failed_local_dates == []
+    assert len(recorder.calls) == 1
+    imported = recorder.calls[0]
+    assert len(imported) == 25
+    assert {iv.resolution for iv in imported} == {UsageResolution.HOURLY}
+    gaps = [iv for iv in imported if iv.kwh is None]
+    assert [iv.start.isoformat() for iv in gaps] == ["2026-11-01T09:00:00+00:00"]
+
+
+@pytest.mark.asyncio
+async def test_reopened_fall_back_day_is_fetched_hourly_by_the_auto_backfill(monkeypatch, recorder):
+    """Default options: the reopen lets the auto backfill start, and it takes the day hourly."""
+    from custom_components import pge_energy
+
+    monkeypatch.setattr("custom_components.pge_energy.options.today_local", lambda: FALL_BACK_TODAY)
+    monkeypatch.setattr(backfill, "today_local", lambda: FALL_BACK_TODAY)
+    yesterday = FALL_BACK_TODAY - timedelta(days=1)
+    every_day = [date(2019, 1, 1) + timedelta(days=i) for i in range((yesterday - date(2019, 1, 1)).days + 1)]
+    store = ImportStoreData(
+        account_key=KEY,
+        completed_local_dates=[d.isoformat() for d in every_day],
+        coarse_kwh_dates={"2026-11-01": "daily"},
+        coarse_provenance_migration_done=True,
+    )
+    coord, requests = _fall_back_coordinator(store)
+    coord.entry.options = {}
+    coord.auth_manager.auth_mode = "credential"
+    coord.auth_manager.ensure_valid_token = AsyncMock(return_value="tok")
+    coord.persist_auth_to_entry = MagicMock()
+    daily_tier = AsyncMock(return_value=False)
+    monthly_tier = AsyncMock(return_value=False)
+    monkeypatch.setattr(backfill, "_async_backfill_daily", daily_tier)
+    monkeypatch.setattr(backfill, "_async_backfill_monthly", monthly_tier)
+
+    # Before the reopen nothing is incomplete: no auto backfill.
+    started: list[tuple] = []
+
+    def _watchdog(_hass, _entry_id, _coord, start, end):
+        started.append((start, end))
+        return backfill.async_backfill_range(coord.hass, "entry1", coord, start, end)
+
+    tasks: list = []
+    monkeypatch.setattr(pge_energy, "_async_backfill_with_watchdog", _watchdog)
+    monkeypatch.setattr(pge_energy, "_start_backfill_task", lambda *a, coroutine, **k: tasks.append(coroutine))
+    await pge_energy._async_maybe_start_auto_backfill(coord.hass, coord.entry, coord)
+    assert started == [] and tasks == []
+
+    await backfill.async_reopen_fall_back_days(coord)
+    assert "2026-11-01" not in store.completed_local_dates
+
+    await pge_energy._async_maybe_start_auto_backfill(coord.hass, coord.entry, coord)
+    assert len(tasks) == 1
+    await tasks[0]
+
+    assert [(r[0], r[2]) for r in requests] == [(local_day_bounds(FALL_BACK)[0], UsageResolution.HOURLY)]
+    daily_tier.assert_not_awaited()
+    monthly_tier.assert_not_awaited()
+    assert "2026-11-01" in store.completed_local_dates
+    assert store.failed_local_dates == []
+    assert len(recorder.calls) == 1
+    assert len(recorder.calls[0]) == 25

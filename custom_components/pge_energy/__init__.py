@@ -22,7 +22,12 @@ from homeassistant.helpers.service import async_register_admin_service
 from .api import PGEApiClient
 from .api_host import apply_configured_host, forget_resolver
 from .auth import PGEAuthManager
-from .backfill import BACKFILL_STOP_ERRORS, async_backfill_range, async_fetch_hourly_day
+from .backfill import (
+    BACKFILL_STOP_ERRORS,
+    async_backfill_range,
+    async_fetch_hourly_day,
+    async_reopen_fall_back_days,
+)
 from .bill_pdf import async_migrate_legacy_bill_pdfs
 from .bill_pdf_cleanup import async_remove_bill_pdf_parse_artifacts
 from .bill_pdf_view import async_setup_bill_pdf_view
@@ -969,6 +974,11 @@ async def _async_post_setup_body(
     # once, reads the recorder only, and un-completes damaged days before the
     # auto backfill below decides whether history is incomplete.
     await coordinator.async_migrate_coarse_provenance_if_needed()
+    # At each start, after that record exists: fall-back days (25 hours) still
+    # completed with a DAILY total become incomplete again, so the resume or
+    # auto backfill below downloads them hourly (fork issue 19). Store only,
+    # never raises; a day stops matching once its hourly import has landed.
+    await async_reopen_fall_back_days(coordinator)
     if coordinator.retired:
         return
     coordinator._setup_refresh_claimed = True

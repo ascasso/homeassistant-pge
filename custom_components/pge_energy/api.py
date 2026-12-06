@@ -7,6 +7,7 @@ import logging
 import re
 import zoneinfo
 from collections import Counter
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
@@ -54,6 +55,7 @@ from .models import (
     UsageResolution,
     UsageResponse,
 )
+from .time_util import PGE_TZ, is_repeated_pacific_time, second_pacific_occurrence
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -316,6 +318,78 @@ def _parse_interval(
     )
 
 
+def _resolve_repeated_hours(intervals: list[UsageInterval]) -> list[UsageInterval]:
+    """Place HOURLY rows of the repeated fall-back hour on their own UTC instants.
+
+    ``intervalTime`` is a Pacific wall time with no offset, so both 01:00 hours
+    of the fall-back day parse to the first (daylight-time) instant. In
+    response order:
+
+    - The second row with the same repeated start moves to the second
+      (standard-time) instant. A third or later duplicate stays where it is,
+      and so does any duplicate of a time that is not repeated: validation
+      still reports ``duplicate_starts`` for them.
+    - A repeated start seen once, with nothing at the second instant but a row
+      one hour after it, gets an explicit null row at the second instant,
+      right after the first. PGE has sent the hour once (seen live on
+      2026-11-01); a null row is how PGE marks an hour it has no value for, so
+      the day validates as ``complete_with_gap`` and no energy or cost is
+      invented for it. Without the following hour (a tip inside the repeated
+      hour) nothing is added.
+    """
+    # Relies on PGE's ascending row order (the +1 boundary row comes last):
+    # "second" means second in the response, which is the later hour only
+    # when the rows are in time order.
+    counts: dict[datetime, int] = {}
+    moved: list[UsageInterval] = []
+    for iv in intervals:
+        if iv.resolution == UsageResolution.HOURLY and is_repeated_pacific_time(iv.start):
+            seen = counts.get(iv.start, 0) + 1
+            counts[iv.start] = seen
+            if seen == 2:
+                second = second_pacific_occurrence(iv.start)
+                _LOGGER.debug(
+                    "Repeated fall-back hour %s: second row moved to %s",
+                    iv.start.astimezone(PGE_TZ).isoformat(),
+                    second.isoformat(),
+                )
+                iv = replace(iv, start=second, end=second + timedelta(hours=1))
+        moved.append(iv)
+
+    single = {start for start, seen in counts.items() if seen == 1}
+    if not single:
+        return moved
+    starts = {iv.start for iv in moved}
+    out: list[UsageInterval] = []
+    for iv in moved:
+        out.append(iv)
+        if iv.start not in single:
+            continue
+        second = second_pacific_occurrence(iv.start)
+        if second in starts or second + timedelta(hours=1) not in starts:
+            continue
+        _LOGGER.info(
+            "PGE sent the repeated %s hour of fall-back day %s once; recorded the second one as an explicit gap",
+            iv.start.astimezone(PGE_TZ).strftime("%H:%M"),
+            iv.start.astimezone(PGE_TZ).date().isoformat(),
+        )
+        out.append(
+            UsageInterval(
+                account_key=iv.account_key,
+                resolution=UsageResolution.HOURLY,
+                start=second,
+                end=second + timedelta(hours=1),
+                kwh=None,
+                amount=None,
+                temperature=None,
+                usage_status=None,
+                interval_size=iv.interval_size,
+                source_timestamp=None,
+            )
+        )
+    return out
+
+
 def _parse_usage_response(
     data: dict[str, Any],
     resolution: UsageResolution,
@@ -336,6 +410,8 @@ def _parse_usage_response(
     intervals: list[UsageInterval] = []
     for raw in raw_list:
         intervals.append(_parse_interval(raw, resolution, account_key))
+    if resolution == UsageResolution.HOURLY:
+        intervals = _resolve_repeated_hours(intervals)
 
     return UsageResponse(
         resolution=resolution,
