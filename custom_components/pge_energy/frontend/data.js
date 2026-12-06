@@ -12,16 +12,23 @@ function _cacheKey(statisticId, period, start, end, maxPoints) {
 
 /** Largest-Triangle-Three-Buckets downsample for [x, y] pairs. */
 export async function lttb(xs, ys, threshold) {
+  const indices = await lttbIndices(xs, ys, threshold);
+  return { xs: indices.map((i) => xs[i]), ys: indices.map((i) => ys[i]) };
+}
+
+/**
+ * Indices of the points Largest-Triangle-Three-Buckets keeps, ascending. Pick the
+ * points once and read every field of a series at them, so the fields stay paired
+ * (fork issue 188).
+ */
+export async function lttbIndices(xs, ys, threshold) {
   const n = xs.length;
   if (threshold >= n || threshold < 3) {
-    return { xs: xs.slice(), ys: ys.slice() };
+    return Array.from({ length: n }, (_v, i) => i);
   }
-  const sampledX = [];
-  const sampledY = [];
+  const sampled = [0];
   const every = (n - 2) / (threshold - 2);
   let a = 0;
-  sampledX.push(xs[0]);
-  sampledY.push(ys[0]);
   for (let i = 0; i < threshold - 2; i++) {
     const avgRangeStart = Math.floor((i + 1) * every) + 1;
     const avgRangeEnd = Math.min(Math.floor((i + 2) * every) + 1, n);
@@ -52,8 +59,7 @@ export async function lttb(xs, ys, threshold) {
         nextA = j;
       }
     }
-    sampledX.push(xs[nextA]);
-    sampledY.push(ys[nextA]);
+    sampled.push(nextA);
     a = nextA;
 
     // Yield to main thread every 100 iterations to prevent blocking on large datasets.
@@ -61,9 +67,8 @@ export async function lttb(xs, ys, threshold) {
       await scheduler.yield();
     }
   }
-  sampledX.push(xs[n - 1]);
-  sampledY.push(ys[n - 1]);
-  return { xs: sampledX, ys: sampledY };
+  sampled.push(n - 1);
+  return sampled;
 }
 
 export function invalidateStatsCache() {
@@ -178,15 +183,20 @@ export async function fetchStatisticSeries(hass, statisticId, { start, end, peri
 
     let out = { xs, sums, means, states, changes: values, values };
     if (xs.length > maxPoints) {
-      const dSum = await lttb(xs, values, maxPoints);
-      const dMean = await lttb(xs, means, maxPoints);
+      // Pick the kept buckets once, by the values, or by the means for a
+      // mean-only statistic such as temperature, and read every field at those
+      // buckets so a mean never lands on another bucket's time (fork issue 188).
+      const shape = values.some((v) => v != null) ? values : means;
+      const keep = await lttbIndices(xs, shape, maxPoints);
+      const at = (field) => keep.map((i) => field[i]);
+      const kept = at(values);
       out = {
-        xs: dSum.xs,
-        values: dSum.ys,
-        changes: dSum.ys,
-        means: dMean.ys,
-        sums: dSum.ys,
-        states: dSum.ys,
+        xs: at(xs),
+        values: kept,
+        changes: kept,
+        means: at(means),
+        sums: at(sums),
+        states: at(states),
         // LTTB keeps a subset of buckets: never sum this for a range total.
         downsampled: true,
       };
