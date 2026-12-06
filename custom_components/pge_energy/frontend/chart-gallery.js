@@ -24,6 +24,7 @@ import {
   pacificMidnightUtc,
   pacificYmd,
   publishedDataEnd,
+  shiftPacificYmd,
   TOD_PERIOD_LABELS,
   todPeriodForPacific,
   isTodOffPeakDay,
@@ -72,15 +73,6 @@ function hoursOfDay(samples, ymd) {
     hours[hour] = prior == null ? sample.kwh : prior + sample.kwh;
   }
   return hours;
-}
-
-function shiftPacificYmd(ymd, { days = 0, months = 0, years = 0 } = {}) {
-  const [year, month, day] = ymd.split("-").map(Number);
-  const date = new Date(Date.UTC(year + years, month - 1 + months, day + days));
-  const yy = date.getUTCFullYear();
-  const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
-  const dd = String(date.getUTCDate()).padStart(2, "0");
-  return `${yy}-${mm}-${dd}`;
 }
 
 function pacificRangeStart(end, offset) {

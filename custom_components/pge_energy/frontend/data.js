@@ -93,9 +93,12 @@ function _rowStartMs(row) {
  * own time zone: the end moves to the end of the period that holds it, so an
  * exclusive end at exactly midnight (or on the 1st) brings back one more bucket
  * (fork issue 186; pinned by `tests/recorder/test_statistics_period_alignment.py`).
- * Drop every row that starts at or after the requested exclusive end. Leading
- * buckets that start before the requested start are kept: callers that want whole
- * edge months rely on them, and Usage totals clip by range themselves.
+ * Drop every row that starts at or after the requested exclusive end: such a row
+ * holds nothing inside the range. A row that starts before the requested start is
+ * kept, because it can still overlap the range (an unaligned start, or a Home
+ * Assistant time zone other than Pacific, where each first bucket starts before a
+ * Pacific midnight). A caller aligns its own start (Pacific midnight or the 1st)
+ * or clips by range itself, as Usage totals do.
  */
 function _rowsBeforeEnd(rows, endIso) {
   const endMs = Date.parse(endIso);
@@ -251,14 +254,71 @@ export function pacificMidnightUtc(ymd) {
   return new Date(`${ymd}T07:00:00.000Z`);
 }
 
-/** Pacific calendar YYYY-MM-DD ``days`` after ``ymd`` (calendar arithmetic, DST-safe). */
-export function addPacificDays(ymd, days) {
+/**
+ * Pacific calendar YYYY-MM-DD moved by whole days, months and years (calendar
+ * arithmetic, DST-safe; a day past the month's end rolls over like `Date.UTC`).
+ */
+export function shiftPacificYmd(ymd, { days = 0, months = 0, years = 0 } = {}) {
   const [y, m, d] = String(ymd).split("-").map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d + Number(days || 0)));
+  const dt = new Date(Date.UTC(y + Number(years || 0), m - 1 + Number(months || 0), d + Number(days || 0)));
   const yy = dt.getUTCFullYear();
   const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
   const dd = String(dt.getUTCDate()).padStart(2, "0");
   return `${yy}-${mm}-${dd}`;
+}
+
+/** Pacific calendar YYYY-MM-DD ``days`` after ``ymd`` (calendar arithmetic, DST-safe). */
+export function addPacificDays(ymd, days) {
+  return shiftPacificYmd(ymd, { days });
+}
+
+const _PACIFIC_WALL_FORMATTER = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/Los_Angeles",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+/**
+ * Pacific wall time of an instant as a `datetime-local` value (`YYYY-MM-DDTHH:MM`),
+ * whatever the browser's own time zone (fork issue 186).
+ */
+export function pacificInputValue(t) {
+  const date = _asDate(t);
+  if (!Number.isFinite(date.getTime())) return "";
+  const parts = {};
+  for (const { type, value } of _PACIFIC_WALL_FORMATTER.formatToParts(date)) parts[type] = value;
+  const hour = parts.hour === "24" ? "00" : parts.hour;
+  return `${parts.year}-${parts.month}-${parts.day}T${hour}:${parts.minute}`;
+}
+
+/**
+ * Read a `datetime-local` value (`YYYY-MM-DDTHH:MM`, seconds optional) as Pacific
+ * wall time, whatever the browser's own time zone (fork issue 186). Returns null
+ * for a value that is not a real date and time. The two daylight-saving days
+ * resolve the way Temporal's "compatible" rule does: a wall time that occurs twice
+ * (01:00-01:59 on the fall-back day) is the first, daylight-time occurrence, and a
+ * wall time that does not exist (02:00-02:59 on the spring-forward day) is read
+ * with the standard-time offset, so it lands one hour later (02:30 is 03:30 PDT).
+ */
+export function parsePacificInputValue(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$/.exec(String(value ?? "").trim());
+  if (!match) return null;
+  const [y, mo, d, h, mi, sec] = match.slice(1).map((part) => Number(part || 0));
+  const wall = Date.UTC(y, mo - 1, d, h, mi);
+  const check = new Date(wall);
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d || h > 23 || mi > 59) {
+    return null;
+  }
+  const key = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}`;
+  const hourMs = 60 * 60 * 1000;
+  // Pacific is UTC-7 (PDT) or UTC-8 (PST); the PDT candidate is the earlier instant.
+  const found = [7, 8].map((offset) => wall + offset * hourMs).find((ms) => pacificInputValue(ms) === key);
+  const ms = found ?? wall + 8 * hourMs;
+  return new Date(ms + Math.min(sec, 59) * 1000);
 }
 
 /** Previous Pacific calendar YYYY-MM-DD (calendar arithmetic, DST-safe). */
@@ -293,7 +353,7 @@ export function pacificDayCeil(t) {
 }
 
 /** Nearer of the two Pacific midnights around an instant (ties go to the earlier one). */
-function _nearestPacificMidnight(t) {
+export function nearestPacificMidnight(t) {
   const date = _asDate(t);
   const floor = pacificDayFloor(date);
   const ceil = pacificDayCeil(date);
@@ -314,8 +374,8 @@ export function snapRangeToPacificDays(range, now = new Date(), { nearest = fals
   const end0 = range.end instanceof Date ? range.end : new Date(range.end);
   const published = publishedDataEnd(now);
   const clamp = (d) => (d.getTime() > published.getTime() ? published : d);
-  let start = nearest ? _nearestPacificMidnight(start0) : pacificDayFloor(start0);
-  let end = clamp(nearest ? _nearestPacificMidnight(end0) : pacificDayCeil(end0));
+  let start = nearest ? nearestPacificMidnight(start0) : pacificDayFloor(start0);
+  let end = clamp(nearest ? nearestPacificMidnight(end0) : pacificDayCeil(end0));
   if (end.getTime() <= start.getTime()) {
     start = pacificDayFloor(start0);
     end = clamp(pacificDayCeil(end0));
@@ -374,11 +434,11 @@ export function billingDataEnd(now = new Date()) {
  * the 1st too (fork issue 186).
  */
 export function pacificMonthWindow(now = new Date(), months = 12) {
-  const [y, m] = pacificYmd(now).split("-").map(Number);
-  const first = new Date(Date.UTC(y, m - months, 1));
-  const after = new Date(Date.UTC(y, m, 1));
-  const ymd = (d) => d.toISOString().slice(0, 10);
-  return { start: pacificMidnightUtc(ymd(first)), end: pacificMidnightUtc(ymd(after)) };
+  const first = `${pacificYmd(now).slice(0, 7)}-01`;
+  return {
+    start: pacificMidnightUtc(shiftPacificYmd(first, { months: 1 - months })),
+    end: pacificMidnightUtc(shiftPacificYmd(first, { months: 1 })),
+  };
 }
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -1217,19 +1277,26 @@ function _partialDays(view, startMs) {
  * and not downsampled, otherwise day rows for the whole Pacific days plus the
  * hours of a partial first or last day (``edges``, hourly views covering
  * {@link partialDayEdges}). Months and years are rolled up from those days, so a
- * month only partly inside the range shows only its in-range days. The same range
- * gives the same totals for every chart period.
+ * month only partly inside the range shows only its in-range days. For a given
+ * ``[start, end)`` the totals do not depend on ``period``; the panel itself widens
+ * the window to whole Pacific days for Day and Month (``_resolveChartRange``), so a
+ * window that is not on Pacific midnights covers more hours there than in Hour.
+ *
+ * ``complete: false`` (a recorder read for the exact rows failed) or an exact
+ * source with no rows while the chart is downsampled leaves the totals and the
+ * averages null, so the view omits them rather than show a sum built from a
+ * downsampled or incomplete series; ``totalsUnavailable`` is then true.
  *
  * Callers should pass already-projected chart/hourly/daily/edges series
  * (``projectUsageSeries`` at each grain) so signed flow and net interval
  * amounts stay aligned.
  *
  * @param {{kwh,cost,temp,flowMode?,amountMode?}} chart
- * @param {{start,end,period,hourly?,daily?,edges?}} opts
+ * @param {{start,end,period,hourly?,daily?,edges?,complete?}} opts
  */
 export function computeUsageAccounting(
   chart,
-  { start, end, period, hourly = null, daily = null, edges = null } = {}
+  { start, end, period, hourly = null, daily = null, edges = null, complete = true } = {}
 ) {
   const kwh = chart?.kwh;
   const cost = chart?.cost;
@@ -1265,15 +1332,14 @@ export function computeUsageAccounting(
   const exactCost = _finiteNums(totalSource.cost?.values);
   // Preserve legitimate 0 totals from undownsampled series; only fall back when
   // that source has no finite samples (|| would treat 0 as missing).
-  const totalKwh = exactKwh.length ? _sum(exactKwh) : kwhStats.total || 0;
-  const totalCost = exactCost.length ? _sum(exactCost) : costStats.total || 0;
-  const avgRate = _avgImportRate(
-    totalCost,
-    totalKwh,
-    totalSource.returned?.values,
-    flowMode,
-    amountMode
-  );
+  // No total from a downsampled chart or after a failed exact read (fork issue 186).
+  const totalsUnavailable = !complete || (totalSource === chart && !!chart?.downsampled);
+  const totalKwh = totalsUnavailable ? null : exactKwh.length ? _sum(exactKwh) : kwhStats.total || 0;
+  const totalCost = totalsUnavailable ? null : exactCost.length ? _sum(exactCost) : costStats.total || 0;
+  const avgRate = totalsUnavailable
+    ? null
+    : _avgImportRate(totalCost, totalKwh, totalSource.returned?.values, flowMode, amountMode);
+  const per = (total, span) => (total != null && span > 0 ? total / span : null);
 
   const daySource = dayRows || fineHourly || hourSource;
   const monthSource = daySource || (period === "month" ? chart : null);
@@ -1401,15 +1467,16 @@ export function computeUsageAccounting(
     yearsCovered: years.length,
     totalKwh,
     totalCost,
+    totalsUnavailable,
     avgRate,
-    avgKwhPerHour: spanHours > 0 ? totalKwh / spanHours : null,
-    avgKwhPerDay: spanDays > 0 ? totalKwh / spanDays : null,
-    avgKwhPerMonth: spanMonths > 0 ? totalKwh / spanMonths : null,
-    avgKwhPerYear: spanYears > 0 ? totalKwh / spanYears : null,
-    avgCostPerHour: spanHours > 0 ? totalCost / spanHours : null,
-    avgCostPerDay: spanDays > 0 ? totalCost / spanDays : null,
-    avgCostPerMonth: spanMonths > 0 ? totalCost / spanMonths : null,
-    avgCostPerYear: spanYears > 0 ? totalCost / spanYears : null,
+    avgKwhPerHour: per(totalKwh, spanHours),
+    avgKwhPerDay: per(totalKwh, spanDays),
+    avgKwhPerMonth: per(totalKwh, spanMonths),
+    avgKwhPerYear: per(totalKwh, spanYears),
+    avgCostPerHour: per(totalCost, spanHours),
+    avgCostPerDay: per(totalCost, spanDays),
+    avgCostPerMonth: per(totalCost, spanMonths),
+    avgCostPerYear: per(totalCost, spanYears),
     kwh: kwhStats,
     cost: costStats,
     temp: tempStats,

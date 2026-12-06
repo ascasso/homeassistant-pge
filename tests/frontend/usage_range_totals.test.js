@@ -110,7 +110,8 @@ describe("statistics reads drop buckets at or after the requested end (R1)", () 
       end: new Date(at("2026-10-01")),
       period: "month",
     });
-    // Whole-month consumers (billed vs paid by month) still get all of August.
+    // A bucket that starts before the start can still overlap the range, so it is
+    // kept; aligning the start is the caller's job (no start-side filter).
     assert.deepEqual(series.xs, [at("2026-08-01") / 1000, at("2026-09-01") / 1000]);
     assert.deepEqual(series.values, [31 * 24, 30 * 24]);
   });

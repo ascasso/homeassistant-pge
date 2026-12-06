@@ -35,6 +35,9 @@ import {
   invalidateStatsCache,
   minPointsForPreset,
   addPacificDays,
+  nearestPacificMidnight,
+  pacificInputValue,
+  parsePacificInputValue,
   pacificMidnightUtc,
   pacificMonthWindow,
   partialDayEdges,
@@ -141,6 +144,17 @@ export function resolveLandingSelector(section) {
 }
 
 const KPI_RECORDER_RETRY_MS = 60 * 1000;
+/**
+ * A statement date sensor value as the Pacific midnight nearest to it, or null
+ * (fork issue 186). The integration reads a date-only or zone-less portal value as
+ * UTC midnight (16:00 or 17:00 Pacific the day before); a Pacific midnight is kept.
+ */
+function statementBound(raw) {
+  if (raw == null || raw === "" || raw === "unknown" || raw === "unavailable") return null;
+  const at = raw instanceof Date ? raw : new Date(raw);
+  return Number.isFinite(at.getTime()) ? nearestPacificMidnight(at) : null;
+}
+
 /** At a glance sparklines cover this many closed Pacific days. */
 const KPI_SPARK_DAYS = 30;
 
@@ -2774,6 +2788,13 @@ class PgeEnergyPanel extends HTMLElement {
     return key || "24h";
   }
 
+  /**
+   * Current statement bounds, each at its nearer Pacific midnight (fork issue 186).
+   * The integration reads a date-only or zone-less portal value as UTC midnight,
+   * which is 16:00 or 17:00 Pacific the day before; the statement date is the
+   * Pacific midnight after it. A bound already on a Pacific midnight is unchanged,
+   * so every period and every caller sees the same whole-day window.
+   */
   _billBounds() {
     if (!this._account || !this._hass) return null;
     const startRaw = stateDisplay(this._hass, this._account.entity_ids.current_bill_start, "");
@@ -2781,11 +2802,9 @@ class PgeEnergyPanel extends HTMLElement {
     if (!startRaw || !endRaw || startRaw === "unknown" || endRaw === "unknown") {
       return null;
     }
-    const start = new Date(startRaw);
-    const end = new Date(endRaw);
-    if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || end <= start) {
-      return null;
-    }
+    const start = statementBound(startRaw);
+    const end = statementBound(endRaw);
+    if (!start || !end || end <= start) return null;
     return { start, end };
   }
 
@@ -3064,13 +3083,23 @@ class PgeEnergyPanel extends HTMLElement {
     if (preset?.period) this._period = preset.period;
   }
 
+  /** A custom range input value: Pacific wall time, whatever the browser's zone (fork issue 186). */
   _toLocalInputValue(date) {
-    const d = date instanceof Date ? date : new Date(date);
-    if (!Number.isFinite(d.getTime())) return "";
-    const pad = (n) => String(n).padStart(2, "0");
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(
-      d.getMinutes()
-    )}`;
+    return pacificInputValue(date instanceof Date ? date : new Date(date));
+  }
+
+  /**
+   * The window typed in a pair of custom range inputs, read as Pacific wall time
+   * (fork issue 186). The end input names the last included minute; the window's
+   * end is exclusive, one minute later, and never past the published end. Null when
+   * either value is not a date and time or the window is empty.
+   */
+  _rangeFromInputs(startRaw, endRaw, now = new Date()) {
+    const start = parsePacificInputValue(startRaw);
+    const endInclusive = parsePacificInputValue(endRaw);
+    if (!start || !endInclusive) return null;
+    const end = clampToPublishedEnd(new Date(endInclusive.getTime() + 60 * 1000), now);
+    return end > start ? { start, end } : null;
   }
 
   _renderFilters() {
@@ -3137,11 +3166,11 @@ class PgeEnergyPanel extends HTMLElement {
         </div>
       </div>
       <div class="range-custom" id="range-custom" ${customOpen ? "" : "hidden"}>
-        <span class="range-custom-label">Custom range</span>
-        <input type="datetime-local" id="range-start" aria-label="Range start" value="${this._escape(
+        <span class="range-custom-label">Custom range (Pacific time)</span>
+        <input type="datetime-local" id="range-start" aria-label="Range start, Pacific time" value="${this._escape(
           this._toLocalInputValue(range.start)
         )}" />
-        <input type="datetime-local" id="range-end" aria-label="Range end" value="${this._escape(
+        <input type="datetime-local" id="range-end" aria-label="Range end, Pacific time" value="${this._escape(
           this._toLocalInputValue(new Date(Math.max(range.start.getTime(), range.end.getTime() - 1)))
         )}" />
         <button type="button" id="range-apply">Apply</button>
@@ -3180,18 +3209,12 @@ class PgeEnergyPanel extends HTMLElement {
       await this._renderRangeScope();
     });
     el.querySelector("#range-apply").addEventListener("click", async () => {
-      const startRaw = el.querySelector("#range-start").value;
-      const endRaw = el.querySelector("#range-end").value;
-      const start = startRaw ? new Date(startRaw) : null;
-      let end = endRaw ? new Date(endRaw) : null;
-      if (!start || !end || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) {
-        return;
-      }
-      // datetime-local is inclusive; chart ranges use exclusive end.
-      end = new Date(end.getTime() + 60 * 1000);
-      end = clampToPublishedEnd(end);
-      if (end <= start) return;
-      this._customRange = { start, end };
+      const typed = this._rangeFromInputs(
+        el.querySelector("#range-start").value,
+        el.querySelector("#range-end").value
+      );
+      if (!typed) return;
+      this._customRange = typed;
       this._rangeShift = 0;
       this._rangeCustomOpen = true;
       this._renderFilters();
@@ -3898,8 +3921,9 @@ class PgeEnergyPanel extends HTMLElement {
       // Sum imported hourly intervals over the bill period [start, end).
       // Exclusive end matches PGE billingPeriodEndDate (midnight Pacific).
       if (cycleStart && cycleEnd) {
-        const cycleStartDate = new Date(cycleStart);
-        const cycleEndDate = new Date(cycleEnd);
+        // The same whole Pacific days as _billBounds (fork issue 186).
+        const cycleStartDate = statementBound(cycleStart) || new Date(NaN);
+        const cycleEndDate = statementBound(cycleEnd) || new Date(NaN);
         const statementEnd = Number.isFinite(cycleEndDate.getTime())
           ? clampToPublishedEnd(cycleEndDate)
           : null;
@@ -4887,6 +4911,7 @@ class PgeEnergyPanel extends HTMLElement {
     let hourly = period === "hour" ? chart : null;
     let daily = period === "day" ? chart : period === "month" ? dayProjection : null;
     let edges = null;
+    let complete = true;
 
     try {
       const jobs = [];
@@ -4922,7 +4947,9 @@ class PgeEnergyPanel extends HTMLElement {
       }
       await Promise.all(jobs);
     } catch (_err) {
-      /* fall back to chart series only */
+      // A failed read leaves the exact rows incomplete: no totals rather than a
+      // sum from a downsampled or partial series (fork issue 186).
+      complete = false;
     }
 
     return computeUsageAccounting(chart, {
@@ -4932,6 +4959,7 @@ class PgeEnergyPanel extends HTMLElement {
       hourly,
       daily,
       edges,
+      complete,
     });
   }
 
@@ -5016,7 +5044,9 @@ class PgeEnergyPanel extends HTMLElement {
       : " · import series";
     const meta = `${spanLabel} · chart ${periodLabel} · ${scaleNote}${
       coverBits.length ? ` · ${coverBits.join(" · ")}` : ""
-    } · span ${acct.spanDays.toFixed(1)} days${modeNote}`;
+    } · span ${acct.spanDays.toFixed(1)} days${modeNote}${
+      acct.totalsUnavailable ? " · totals unavailable: a recorder read failed" : ""
+    }`;
 
     const bucketLabel = periodLabel;
     /** @type {{section?: string, label?: string, value?: string, note?: string}[]} */
@@ -5976,10 +6006,10 @@ class PgeEnergyPanel extends HTMLElement {
           </div>
         </div>
         <div class="range-custom" id="tod-range-custom" ${customOpen ? "" : "hidden"}>
-          <input type="datetime-local" id="tod-range-start" aria-label="TOD range start" value="${this._escape(
+          <input type="datetime-local" id="tod-range-start" aria-label="TOD range start, Pacific time" value="${this._escape(
             this._toLocalInputValue(range.start)
           )}" />
-          <input type="datetime-local" id="tod-range-end" aria-label="TOD range end" value="${this._escape(
+          <input type="datetime-local" id="tod-range-end" aria-label="TOD range end, Pacific time" value="${this._escape(
             this._toLocalInputValue(endInclusive)
           )}" />
           <button type="button" class="secondary" id="tod-range-apply">Apply</button>
@@ -6012,17 +6042,12 @@ class PgeEnergyPanel extends HTMLElement {
     const apply = host.querySelector("#tod-range-apply");
     if (apply) {
       apply.addEventListener("click", async () => {
-        const startRaw = host.querySelector("#tod-range-start")?.value;
-        const endRaw = host.querySelector("#tod-range-end")?.value;
-        const start = startRaw ? new Date(startRaw) : null;
-        let end = endRaw ? new Date(endRaw) : null;
-        if (!start || !end || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) {
-          return;
-        }
-        end = new Date(end.getTime() + 60 * 1000);
-        end = clampToPublishedEnd(end);
-        if (end <= start) return;
-        const clamped = this._clampTodExactWindow(start, end);
+        const typed = this._rangeFromInputs(
+          host.querySelector("#tod-range-start")?.value,
+          host.querySelector("#tod-range-end")?.value
+        );
+        if (!typed) return;
+        const clamped = this._clampTodExactWindow(typed.start, typed.end);
         this._todCustomRange = { start: clamped.start, end: clamped.end };
         this._todRangeCustomOpen = true;
         this._todRangeTouched = true;

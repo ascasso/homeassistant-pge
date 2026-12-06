@@ -162,7 +162,9 @@ describe("Billing ledger months (B)", () => {
 });
 
 describe("At a glance sparklines (C)", () => {
-  it("cover the same 30 closed Pacific days, end at yesterday, and are not downsampled", async () => {
+  // 30 day rows never reach a downsample limit of 30 or more, so a read with
+  // maxPoints 40 gives the same result here: the test cannot tell them apart.
+  it("cover the same 30 closed Pacific days and end at yesterday", async () => {
     // Published end 2026-11-20 (after the fall-back change); today's 00:00 hour imported.
     const publishedEnd = new Date(laDay("2026-11-20"));
     const tip = laDay("2026-11-20") + HOUR_MS;
