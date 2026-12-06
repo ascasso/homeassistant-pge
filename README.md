@@ -22,7 +22,7 @@ The version offered matches the latest GitHub Release, e.g. `0.14.3`.
 
 From Home Assistant 2026.11, HACS is built in as the Marketplace.
 
-1. Settings → **Marketplace** → **Add from link** (upper-right corner). The Marketplace asks you to connect GitHub if you have not done so yet.
+1. Settings → **Marketplace** → **Add from link** (upper-right corner). The Marketplace asks you to connect GitHub if you have not done so yet; keep it connected, because the Marketplace looks for new releases of this repository only while GitHub is connected (see [Updating](#updating)).
 2. Under **GitHub link**, enter `https://github.com/ascasso/homeassistant-pge` and select **Add**. If it asks for a **Type**, choose **Integration** and select **Add** again.
 3. Open **Portland General Electric Energy Usage**, select **Install**, review the version in the dialog, and select **Install** again.
 4. The integration setup page opens when the installation is complete. If a repair under Settings → System → Repairs asks for a restart, restart Home Assistant first.
@@ -31,6 +31,16 @@ From Home Assistant 2026.11, HACS is built in as the Marketplace.
 
 1. Copy `custom_components/pge_energy` into `config/custom_components/`.
 2. Restart Home Assistant.
+
+### Updating
+
+A new release shows up at the top of the Settings page and under Settings → System → **Updates**, with the release notes from your installed version up to the new one. Install it from there.
+
+- The Marketplace checks a repository added from a link when Home Assistant starts and every 48 hours, and only while a GitHub account is connected to it. If no update appears, check that GitHub is still connected.
+- If a repair under Settings → System → Repairs asks for a restart after the update, restart Home Assistant.
+- Reload an open `/pge` page once after the restart.
+- Update through the Marketplace. Do not remove the integration and add it again: removing it deletes its imported history (see [Removal](#removal)). An update keeps your history and settings.
+- A manual install is updated by copying the new `custom_components/pge_energy` over the old one and restarting Home Assistant.
 
 <!-- ha-marketplace:exclude-end -->
 
