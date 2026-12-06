@@ -981,8 +981,8 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_migrate_null_hours_if_needed(self) -> None:
         """Build the null-hour record of days completed before it existed, once (fork issue 170).
 
-        Reads the recorder only. Needs the coarse-total record, so it runs
-        after that migration and does nothing while that one has not succeeded.
+        Reads the recorder only. Setup runs it after the coarse-total
+        migration, but it does not depend on that record.
         """
         if self._import_store.null_hours_migration_done:
             return
@@ -994,14 +994,13 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         An import with DAILY or MONTHLY rows must not run before it: a day
         completed hourly before the record existed would take a DAILY total
-        and lose its real hours. Builds the coarse-total record first, because
-        the days it lists are not candidates. A failed migration (recorder
-        read) is retried here. All-HOURLY imports do not call this. Never raises.
+        and lose its real hours. A checkpoint reset must not run before it
+        either: the reset clears ``completed_local_dates``, the migration's
+        only input. A failed migration (recorder read) is retried here.
+        All-HOURLY imports do not call this. Never raises.
         """
         if self._import_store.null_hours_migration_done:
             return True
-        if not await self.async_coarse_record_ready_locked():
-            return False
         try:
             return await async_migrate_null_hours(
                 self.hass,
@@ -1029,12 +1028,14 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # this reset cannot erase a durable dirty_from mid-import.
                 async with self.import_lock:
                     # The null-hour migration reads ``completed_local_dates``
-                    # (fork issue 170): run it before the reset clears them.
+                    # (fork issue 170): run it before the reset clears them,
+                    # and refuse the reset while it cannot run. Cleared days
+                    # would never be read again, and the backfill after the
+                    # reset would zero their hours with DAILY totals.
                     if not await self.async_null_hours_ready_locked():
-                        _LOGGER.warning(
-                            "Checkpoint reset before the null-hour record could be built (recorder read failed): "
-                            "days stored hourly with PGE null hours by an older version are not protected from "
-                            "a DAILY total"
+                        raise UpdateFailed(
+                            "Import checkpoint not reset: the null-hour record of days stored before this "
+                            "version could not be built (recorder read failed). Try again later."
                         )
                     # In place, on the one live object (fork issue 87): only
                     # usage import progress is forgotten. The coarse record,

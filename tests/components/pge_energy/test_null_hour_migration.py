@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.pge_energy import coordinator as coordinator_mod
 from custom_components.pge_energy import statistics as stats_mod
@@ -19,7 +20,11 @@ from custom_components.pge_energy.const import (
     STATISTIC_ID_SUFFIX_CONSUMPTION,
 )
 from custom_components.pge_energy.coordinator import PGECoordinator
-from custom_components.pge_energy.statistics import NULL_HOURS_MIGRATION_READ_DAYS, async_migrate_null_hours
+from custom_components.pge_energy.statistics import (
+    NULL_HOURS_MIGRATION_READ_DAYS,
+    _reconcile_coarse_fine_rows,
+    async_migrate_null_hours,
+)
 from custom_components.pge_energy.store import ImportStoreData
 from custom_components.pge_energy.time_util import local_day_bounds
 
@@ -137,12 +142,41 @@ async def test_a_day_with_every_hour_stored_gets_no_entry(env):
     assert store.null_hours_migration_done is True
 
 
-async def test_a_day_in_the_coarse_record_is_not_read(env):
-    env.rows.update(_hourly_day(DAY, (2,)))
+async def test_a_coarse_listed_day_holding_a_total_gets_no_entry(env):
+    slots = _slots(DAY)
+    env.rows.update(dict.fromkeys(slots[1:20], 0.0))
+    env.rows[slots[0]] = 30.0
     store = _store(DAY, coarse_kwh_dates={DAY.isoformat(): COARSE_TIER_DAILY})
     assert await _migrate(env, store) is True
     assert store.hourly_null_hours == {}
-    assert env.reads == []
+
+
+async def test_a_coarse_listed_day_with_hourly_rows_and_missing_hours_gets_an_entry(env):
+    """A stale entry (failed write-ahead, lost save) beside hourly rows protects nothing by itself."""
+    env.rows.update(_hourly_day(DAY, (2, 3)))
+    store = _store(DAY, coarse_kwh_dates={DAY.isoformat(): COARSE_TIER_DAILY})
+    assert await _migrate(env, store) is True
+    assert store.hourly_null_hours == {DAY.isoformat(): _isos(DAY, (2, 3))}
+
+
+async def test_a_completed_hourly_day_with_a_stale_coarse_entry_is_still_protected(env):
+    """Review finding: the reconcile decides on the stored rows and the null-hour record, not the coarse entry."""
+    env.rows.update(_hourly_day(DAY, (2,)))
+    store = _store(DAY, coarse_kwh_dates={DAY.isoformat(): COARSE_TIER_DAILY})
+    assert await _migrate(env, store) is True
+
+    midnight = _slots(DAY)[0]
+    null_hours = {datetime.fromisoformat(raw) for raw in store.hourly_null_hours.get(DAY.isoformat(), ())}
+    overlay = {midnight: 30.0}
+    result = _reconcile_coarse_fine_rows(
+        {start: {"state": state} for start, state in env.rows.items()},
+        overlay,
+        coarse_starts={midnight: COARSE_TIER_DAILY},
+        record=dict(store.coarse_kwh_dates),
+        null_hours=null_hours,
+    )
+    assert result.rejected == (DAY.isoformat(),)
+    assert overlay == {}
 
 
 async def test_a_stored_zero_midnight_row_is_not_taken_for_null_hours(env):
@@ -256,41 +290,44 @@ def _coordinator(store: ImportStoreData) -> PGECoordinator:
     return coord
 
 
-async def test_start_runs_it_under_the_import_lock_after_the_coarse_record_and_retries_next_start(env, monkeypatch):
+async def test_start_runs_it_under_the_import_lock_and_retries_next_start(env, monkeypatch):
     monkeypatch.setattr(coordinator_mod, "async_save_import_state", AsyncMock())
     env.rows.update(_hourly_day(DAY, (2,)))
     store = _store(DAY)
     coord = _coordinator(store)
-    order: list[str] = []
+    locked: list[bool] = []
+    real = stats_mod.async_migrate_null_hours
 
-    async def _coarse(*args, **kwargs):  # noqa: ARG001
-        order.append(f"coarse locked={coord.import_lock.locked()}")
-        store.coarse_provenance_migration_done = True
-        return True
+    async def _migrate_spy(*args, **kwargs):
+        locked.append(coord.import_lock.locked())
+        return await real(*args, **kwargs)
 
-    monkeypatch.setattr(coordinator_mod, "async_migrate_coarse_provenance", _coarse)
+    monkeypatch.setattr(coordinator_mod, "async_migrate_null_hours", _migrate_spy)
     env.fail["count"] = 1
 
     await coord.async_migrate_null_hours_if_needed()  # first start: the read fails
     assert store.null_hours_migration_done is False
-    assert order == ["coarse locked=True"]
 
     await coord.async_migrate_null_hours_if_needed()  # next start
     assert store.null_hours_migration_done is True
     assert store.hourly_null_hours == {DAY.isoformat(): _isos(DAY, (2,))}
-    assert order == ["coarse locked=True"]  # the coarse record was already built
+    assert locked == [True, True]
 
 
-async def test_nothing_is_read_while_the_coarse_record_is_not_built(env, monkeypatch):
+async def test_it_does_not_wait_for_the_coarse_record(env, monkeypatch):
+    """A failed coarse migration must not also block this one (and, with it, every reset)."""
     env.rows.update(_hourly_day(DAY, (2,)))
     store = _store(DAY)
+    assert store.coarse_provenance_migration_done is False
     coord = _coordinator(store)
-    monkeypatch.setattr(coordinator_mod, "async_migrate_coarse_provenance", AsyncMock(return_value=False))
+    coarse = AsyncMock(return_value=False)
+    monkeypatch.setattr(coordinator_mod, "async_migrate_coarse_provenance", coarse)
+    monkeypatch.setattr(coordinator_mod, "async_save_import_state", AsyncMock())
 
     async with coord.import_lock:
-        assert await coord.async_null_hours_ready_locked() is False
-    assert env.reads == []
-    assert store.null_hours_migration_done is False
+        assert await coord.async_null_hours_ready_locked() is True
+    coarse.assert_not_awaited()
+    assert store.hourly_null_hours == {DAY.isoformat(): _isos(DAY, (2,))}
 
 
 async def test_a_reset_runs_the_migration_before_clearing_completed_days(env, monkeypatch):
@@ -306,17 +343,46 @@ async def test_a_reset_runs_the_migration_before_clearing_completed_days(env, mo
     assert store.null_hours_migration_done is True
 
 
-async def test_a_reset_still_runs_when_the_migration_fails(env, monkeypatch, caplog):
-    caplog.set_level(logging.WARNING, logger="custom_components.pge_energy.coordinator")
+async def test_a_reset_is_refused_while_the_migration_fails_and_runs_once_it_works(env, monkeypatch):
     monkeypatch.setattr(coordinator_mod, "async_save_import_state", AsyncMock())
     env.rows.update(_hourly_day(DAY, (2,)))
     env.fail["count"] = 1
-    store = _store(DAY, coarse_provenance_migration_done=True)
+    store = _store(DAY, coarse_provenance_migration_done=True, target_start="2025-01-01")
     coord = _coordinator(store)
 
-    await coord.async_reset_checkpoint()
+    with pytest.raises(UpdateFailed, match="Import checkpoint not reset.*recorder read failed.*Try again later"):
+        await coord.async_reset_checkpoint()
 
-    assert store.completed_local_dates == []
-    assert store.hourly_null_hours == {}
+    # Nothing was cleared, so the migration still has its input.
+    assert store.completed_local_dates == [DAY.isoformat()]
+    assert store.target_start == "2025-01-01"
     assert store.null_hours_migration_done is False
-    assert "not protected from a DAILY total" in caplog.text
+    assert not coord._backfill_reserved
+
+    await coord.async_reset_checkpoint()  # the recorder answers again
+
+    assert store.null_hours_migration_done is True
+    assert store.hourly_null_hours == {DAY.isoformat(): _isos(DAY, (2,))}
+    assert store.completed_local_dates == []
+    assert store.target_start is None
+
+
+async def test_reset_during_a_read_failure_does_not_drop_old_days_from_the_migration(env, monkeypatch):
+    """Review finding: a reset that cleared the completed days left the migration nothing to read.
+
+    The next attempt then found no candidate, set the flag with nothing
+    recorded, and the backfill after the reset zeroed the day's hours.
+    """
+    monkeypatch.setattr(coordinator_mod, "async_save_import_state", AsyncMock())
+    env.rows.update(_hourly_day(DAY, (2,)))
+    store = _store(DAY, coarse_provenance_migration_done=True)
+    coord = _coordinator(store)
+    env.fail["count"] = 1
+
+    with pytest.raises(UpdateFailed):
+        await coord.async_reset_checkpoint()
+    # Recorder healthy again: the next import with DAILY rows retries the migration.
+    async with coord.import_lock:
+        assert await coord.async_null_hours_ready_locked() is True
+
+    assert store.hourly_null_hours == {DAY.isoformat(): _isos(DAY, (2,))}

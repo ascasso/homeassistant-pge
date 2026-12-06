@@ -1427,19 +1427,32 @@ async def async_migrate_null_hours(
     Versions before fork issue 170 wrote no record, and a day older than the
     hourly window is never downloaded hourly again, so without this a DAILY
     total (after a checkpoint reset, for example) would zero its real hours.
-    Reads the ``_consumption`` rows of each candidate (a date in
-    ``completed_local_dates`` that the coarse record does not list and that
-    has no entry yet), in reads of up to ``NULL_HOURS_MIGRATION_READ_DAYS``
-    days; writes no statistics. The hours without a row become the day's
-    null hours under the rules of ``_inferred_null_hours``.
+    Reads the ``_consumption`` rows of each candidate (a closed date in
+    ``completed_local_dates`` with no entry yet; days the coarse record lists
+    are read too), in reads of up to ``NULL_HOURS_MIGRATION_READ_DAYS`` days;
+    writes no statistics. The hours without a row become the day's null hours
+    under the rules of ``_inferred_null_hours``.
 
     This is an inference. Hourly validation completes a day only when every
     hour has a row or an explicit null, so on a day completed hourly a missing
-    row was a PGE null hour. It is wrong when rows left the recorder outside
-    the integration (a database restored from an older backup, rows deleted
-    by hand), or for a day that a lower tier completed without importing while
-    it held partial hourly rows. Then a later DAILY total for that day is
-    rejected and the stored hours stay as they are.
+    row was a PGE null hour. A completed day can also lack rows PGE did
+    publish:
+
+    - the MONTHLY tier closed the days of a period it skipped (a deferred
+      DAILY batch no longer lets it), or closed a day the DAILY response left
+      out;
+    - a DAILY row with a null kWh completed the day without a write;
+    - versions before 0.10.6 (upstream commit a140bc1) could leave a DAILY
+      total on the midnight row beside partial hours;
+    - rows left the recorder outside the integration (a database restored
+      from an older backup, rows deleted by hand).
+
+    A wrong entry costs little: a later DAILY total for the day is rejected,
+    so the day stays as it is instead of being repaired; nothing is zeroed,
+    and a complete hourly download of the day replaces the entry. Days it
+    misses: a real 0.0 midnight row (export at midnight, for example), days
+    not completed, and every day of a lost or corrupt Store, which loads as a
+    new object with no completed day.
 
     Returns True when done (or already done). False means a read failed; the
     flag stays unset and the next import with DAILY or MONTHLY rows, the next
@@ -1449,10 +1462,13 @@ async def async_migrate_null_hours(
         return True
 
     today = today_local()
+    # Days the coarse record lists are read too: a stale entry beside hourly
+    # rows does not protect them (the reconcile decides on the stored rows),
+    # and a real total's shape yields no entry anyway.
     candidates = sorted(
         date.fromisoformat(iso)
         for iso in set(store.completed_local_dates)
-        if iso not in store.coarse_kwh_dates and iso not in store.hourly_null_hours and _is_iso_date(iso)
+        if iso not in store.hourly_null_hours and _is_iso_date(iso)
     )
     candidates = [day for day in candidates if day < today]
     consumption_id = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_CONSUMPTION)
