@@ -25,10 +25,11 @@ from custom_components.pge_energy.api import _parse_usage_response
 from custom_components.pge_energy.const import (
     STATISTIC_ID_SUFFIX_CONSUMPTION,
     STATISTIC_ID_SUFFIX_COST,
+    STATISTIC_ID_SUFFIX_RETURN,
 )
 from custom_components.pge_energy.coordinator import PGECoordinator
 from custom_components.pge_energy.day_validation import clip_hourly_to_local_day, validate_hourly_day
-from custom_components.pge_energy.models import UsageInterval, UsageResolution
+from custom_components.pge_energy.models import UsageInterval, UsageResolution, UsageResponse
 from custom_components.pge_energy.statistics import (
     _as_utc_datetime,
     _build_consumption_metadata,
@@ -778,3 +779,266 @@ async def test_daily_total_over_a_complete_fall_back_hourly_day_is_rejected(reco
     assert [float(row["state"]) for row in kwh_rows] == pytest.approx([12.5, *[1.25] * 23])
     assert [float(row["state"]) for row in cost_rows] == pytest.approx([3.50, *[0.25] * 23])
     assert float(kwh_rows[-1]["sum"]) == pytest.approx(12.5 + 23 * 1.25)
+
+
+# --- A DAILY total over a day with PGE null hours (fork issue 170) ---------------------
+
+NULL_DAY = date(2025, 12, 17)  # the owner's day with 6 null hours
+NULL_HOURS = (0, 1, 2, 13, 14, 15)  # without the record, a null midnight takes the total
+REAL_MIDNIGHT_DAY = date(2025, 12, 18)
+
+
+def _null_hours_day(account_key: str, day: date, null_hours: tuple[int, ...]) -> list[UsageInterval]:
+    """A complete_with_gap HOURLY day: a real 12.5 kWh / $3.50 hour, an exported hour, the rest 1.25 kWh."""
+    day_start, _ = local_day_bounds(day)
+    rows = []
+    for hour in range(24):
+        if hour in null_hours:
+            kwh, amount = None, None
+        elif hour == 18:
+            kwh, amount = 12.5, 3.50
+        elif hour == 12:
+            kwh, amount = -0.75, -0.08  # net export: return and compensation, consumption 0
+        else:
+            kwh, amount = 1.25, 0.25
+        rows.append(_maybe_null_hour(account_key, day_start + timedelta(hours=hour), kwh, amount))
+    return rows
+
+
+def _daily_total(account_key: str, day: date, kwh: str, amount: str) -> UsageInterval:
+    day_start, day_end = local_day_bounds(day)
+    return UsageInterval(
+        account_key=account_key,
+        resolution=UsageResolution.DAILY,
+        start=day_start,
+        end=day_end,
+        kwh=Decimal(kwh),
+        amount=Decimal(amount),
+        temperature=None,
+        usage_status=None,
+        interval_size=None,
+        source_timestamp=None,
+    )
+
+
+def _real_coordinator(hass, account_key: str, monkeypatch) -> PGECoordinator:
+    entry = MagicMock()
+    entry.entry_id = f"entry-{account_key}"
+    entry.data = {"account_id": "acct", "account_key": account_key}
+    entry.options = {"include_cost": True}
+    coord = PGECoordinator(hass, entry, MagicMock(account_key=account_key), MagicMock())
+    coord.async_refresh_lifetime_totals = AsyncMock()
+    coord.import_store.coarse_provenance_migration_done = True
+    monkeypatch.setattr(coordinator_mod, "async_save_import_state", AsyncMock())
+    return coord
+
+
+async def _series_states(hass, statistic_id: str, day: date) -> list[tuple[datetime, float, float]]:
+    await async_wait_recorder_queue(hass)
+    day_start, day_end = local_day_bounds(day)
+    rows = (await _read_rows(hass, statistic_id, day_start, day_end)).get(statistic_id) or []
+    return [(_as_utc_datetime(row["start"]), float(row["state"]), float(row["sum"])) for row in rows]
+
+
+@pytest.mark.asyncio
+async def test_daily_total_over_a_day_with_recorded_null_hours_is_rejected(recorder_mock, hass, monkeypatch):
+    """Fork issue 170: 18 stored hours plus 6 recorded null hours keep the day; no total is written.
+
+    Two days: one whose null hours include midnight (the total would land on an
+    empty row) and one whose midnight hour is a real 12.5 kWh / $3.50 (issue 45).
+    """
+    assert await async_setup_component(hass, "homeassistant", {})
+    await hass.async_block_till_done()
+
+    account_key = "recordernull170"
+    coord = _real_coordinator(hass, account_key, monkeypatch)
+    store = coord.import_store
+    kwh_sid = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_CONSUMPTION)
+    cost_sid = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_COST)
+    return_sid = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_RETURN)
+    real_midnight_nulls = (3, 4, 5, 13, 14, 15)
+    days = {NULL_DAY: NULL_HOURS, REAL_MIDNIGHT_DAY: real_midnight_nulls}
+
+    hourly: list[UsageInterval] = []
+    for day, nulls in days.items():
+        rows = _null_hours_day(account_key, day, nulls)
+        if day == REAL_MIDNIGHT_DAY:
+            rows[0] = _maybe_null_hour(account_key, rows[0].start, 12.5, 3.50)
+        assert validate_hourly_day(day, rows, clip_boundary=False) == (True, "complete_with_gap")
+        hourly.extend(rows)
+    isos = [day.isoformat() for day in days]
+    assert await backfill._async_import_batch(hass, coord.entry.entry_id, coord, hourly, complete_days=isos) == (
+        backfill.BATCH_OK
+    )
+    assert set(store.hourly_null_hours) == set(isos)
+    assert store.hourly_null_hours[NULL_DAY.isoformat()] == sorted(
+        (local_day_bounds(NULL_DAY)[0] + timedelta(hours=h)).isoformat() for h in NULL_HOURS
+    )
+
+    before = {
+        sid: {day: await _series_states(hass, sid, day) for day in days} for sid in (kwh_sid, cost_sid, return_sid)
+    }
+    for day in days:
+        assert len(before[kwh_sid][day]) == 18
+        assert len(before[cost_sid][day]) == 18
+    assert [state for _, state, _ in before[kwh_sid][REAL_MIDNIGHT_DAY]][0] == 12.5
+    assert sum(state for _, state, _ in before[kwh_sid][NULL_DAY]) == pytest.approx(12.5 + 16 * 1.25)
+    assert sum(state for _, state, _ in before[return_sid][NULL_DAY]) == pytest.approx(0.75)
+
+    # The DAILY tier of the same job fetches both days (a soft ack failure marked them failed).
+    store.completed_local_dates = []
+    totals = [_daily_total(account_key, day, "33.0", "7.50") for day in days]
+    assert await backfill._async_import_batch(hass, coord.entry.entry_id, coord, totals, complete_days=isos) == (
+        backfill.BATCH_OK
+    )
+
+    for sid in (kwh_sid, cost_sid, return_sid):
+        for day in days:
+            assert await _series_states(hass, sid, day) == before[sid][day], (sid, day)
+    assert store.coarse_kwh_dates == {}
+    assert store.coarse_cost_dates == {}
+    assert sorted(store.completed_local_dates) == isos
+    assert set(store.hourly_null_hours) == set(isos)
+
+
+@pytest.mark.asyncio
+async def test_null_hour_day_keeps_its_hours_through_a_cost_ack_failure_and_a_reset(recorder_mock, hass, monkeypatch):
+    """Both ways of issue 170, through the backfill tiers.
+
+    1. The hourly tier imports the day, its cost ack fails (soft), the day is
+       marked failed, and the same job's daily tier fetches its DAILY total.
+    2. ``reset_import_checkpoint``, then the daily tier fetches the day again
+       (as after a transient hourly fetch failure inside a full backfill).
+    Each DAILY total is rejected and the day is completed.
+    """
+    assert await async_setup_component(hass, "homeassistant", {})
+    await hass.async_block_till_done()
+
+    account_key = "recordernull170t"
+    coord = _real_coordinator(hass, account_key, monkeypatch)
+    coord.async_persist_sync_progress = AsyncMock()
+    coord.update_sync_progress(total=10, done=0)
+    monkeypatch.setattr(backfill, "BACKFILL_DELAY_BETWEEN_CHUNKS", 0)
+    store = coord.import_store
+    iso = NULL_DAY.isoformat()
+    kwh_sid = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_CONSUMPTION)
+    cost_sid = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_COST)
+
+    async def _fetch(_coordinator, day):
+        return day, _null_hours_day(account_key, day, NULL_HOURS)
+
+    monkeypatch.setattr(backfill, "async_fetch_hourly_day", _fetch)
+    real_ack = stats_mod.async_ack_external_statistics
+    failed_acks: list[str] = []
+
+    async def _ack(hass_, *, statistic_id, **kwargs):
+        if statistic_id == cost_sid and not failed_acks:
+            failed_acks.append(statistic_id)
+            raise RuntimeError("cost ack timed out")
+        return await real_ack(hass_, statistic_id=statistic_id, **kwargs)
+
+    monkeypatch.setattr(stats_mod, "async_ack_external_statistics", _ack)
+
+    assert await backfill._async_backfill_hourly(hass, coord.entry.entry_id, coord, NULL_DAY, NULL_DAY) is False
+    assert failed_acks == [cost_sid]
+    assert store.failed_local_dates == [iso]
+    assert iso not in store.completed_local_dates
+    assert iso in store.hourly_null_hours
+    kwh_before = await _series_states(hass, kwh_sid, NULL_DAY)
+    cost_before = await _series_states(hass, cost_sid, NULL_DAY)
+    assert len(kwh_before) == 18
+    assert len(cost_before) == 18
+    assert kwh_before[-1][2] == pytest.approx(12.5 + 16 * 1.25)
+
+    requests: list[UsageResolution] = []
+
+    async def _daily(start, end, resolution):
+        requests.append(resolution)
+        return UsageResponse(resolution, [_daily_total(account_key, NULL_DAY, "33.0", "7.50")], None, None, None, None)
+
+    coord.async_get_usage_with_auth_retry = _daily
+
+    async def _daily_tier_rejects_the_total() -> None:
+        assert await backfill._async_backfill_daily(hass, coord.entry.entry_id, coord, NULL_DAY, NULL_DAY) is False
+        assert await _series_states(hass, kwh_sid, NULL_DAY) == kwh_before
+        assert await _series_states(hass, cost_sid, NULL_DAY) == cost_before
+        assert store.coarse_kwh_dates == {}
+        assert store.coarse_cost_dates == {}
+        assert store.completed_local_dates == [iso]
+        assert store.failed_local_dates == []
+
+    await _daily_tier_rejects_the_total()
+    assert requests == [UsageResolution.DAILY]
+
+    await coord.async_reset_checkpoint()
+    assert store.completed_local_dates == []
+    assert iso in store.hourly_null_hours  # not import progress: the reset keeps it
+    await _daily_tier_rejects_the_total()
+    assert requests == [UsageResolution.DAILY, UsageResolution.DAILY]
+
+
+@pytest.mark.parametrize("migrated_by", ["start", "reset"])
+@pytest.mark.asyncio
+async def test_null_hour_day_stored_by_an_older_version_keeps_its_hours_after_a_reset(
+    recorder_mock, hass, monkeypatch, migrated_by
+):
+    """Fork issue 170 review: a null-hour day completed hourly before the record existed.
+
+    Once older than ``hourly_backfill_days`` it is never downloaded hourly
+    again, so only the one-time migration can give it an entry. After
+    ``reset_import_checkpoint`` the DAILY tier visits it with no fetch failure
+    needed. The migration runs at start, or else first thing in the reset.
+    """
+    assert await async_setup_component(hass, "homeassistant", {})
+    await hass.async_block_till_done()
+
+    account_key = f"recordernull170{migrated_by}"
+    coord = _real_coordinator(hass, account_key, monkeypatch)
+    coord.async_persist_sync_progress = AsyncMock()
+    coord.update_sync_progress(total=10, done=0)
+    monkeypatch.setattr(backfill, "BACKFILL_DELAY_BETWEEN_CHUNKS", 0)
+    iso = NULL_DAY.isoformat()
+    kwh_sid = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_CONSUMPTION)
+    cost_sid = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_COST)
+    nulls = (2, 3, 4, 13, 14, 15)
+
+    hourly = _null_hours_day(account_key, NULL_DAY, nulls)
+    hourly[0] = _maybe_null_hour(account_key, hourly[0].start, 12.5, 3.50)  # a real 12.5 kWh / $3.50 midnight
+    assert validate_hourly_day(NULL_DAY, hourly, clip_boundary=False) == (True, "complete_with_gap")
+    assert await backfill._async_import_batch(hass, coord.entry.entry_id, coord, hourly, complete_days=[iso]) == (
+        backfill.BATCH_OK
+    )
+    # The Store as 0.14.4 left it: neither the record nor the migration flag.
+    old = coord.import_store.to_dict()
+    del old["hourly_null_hours"]
+    del old["null_hours_migration_done"]
+    coord._import_store = store = ImportStoreData.from_dict(old)
+    assert store.hourly_null_hours == {}
+    assert store.null_hours_migration_done is False
+    assert store.completed_local_dates == [iso]
+
+    kwh_before = await _series_states(hass, kwh_sid, NULL_DAY)
+    cost_before = await _series_states(hass, cost_sid, NULL_DAY)
+    assert len(kwh_before) == 18
+    assert kwh_before[0][1] == 12.5
+    assert cost_before[0][1] == pytest.approx(3.50)
+
+    if migrated_by == "start":
+        await coord.async_migrate_null_hours_if_needed()
+        assert store.null_hours_migration_done is True
+    await coord.async_reset_checkpoint()
+    assert store.completed_local_dates == []
+    assert store.hourly_null_hours == {
+        iso: sorted((local_day_bounds(NULL_DAY)[0] + timedelta(hours=h)).isoformat() for h in nulls)
+    }
+
+    async def _daily(start, end, resolution):
+        return UsageResponse(resolution, [_daily_total(account_key, NULL_DAY, "33.0", "7.50")], None, None, None, None)
+
+    coord.async_get_usage_with_auth_retry = _daily
+    assert await backfill._async_backfill_daily(hass, coord.entry.entry_id, coord, NULL_DAY, NULL_DAY) is False
+
+    assert await _series_states(hass, kwh_sid, NULL_DAY) == kwh_before
+    assert await _series_states(hass, cost_sid, NULL_DAY) == cost_before
+    assert store.coarse_kwh_dates == {}
+    assert store.completed_local_dates == [iso]

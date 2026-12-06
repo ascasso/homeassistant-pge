@@ -98,6 +98,20 @@ def _load_coarse_dates(raw: Any) -> dict[str, str]:
     return {str(day): str(tier) for day, tier in raw.items() if str(tier) in (COARSE_TIER_DAILY, COARSE_TIER_MONTHLY)}
 
 
+def _load_null_hours(raw: Any) -> dict[str, list[str]]:
+    """Keep only well-formed entries; a missing or malformed field loads empty."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for day, starts in raw.items():
+        if not isinstance(starts, list):
+            continue
+        kept = sorted({str(start) for start in starts if isinstance(start, str)})
+        if kept:
+            out[str(day)] = kept
+    return out
+
+
 @dataclass
 class ImportStoreData:
     """Versioned per-entry import/backfill state."""
@@ -153,6 +167,21 @@ class ImportStoreData:
     coarse_cost_dates: dict[str, str] = field(default_factory=dict)
     # One-time build of the two maps above from the stored rows.
     coarse_provenance_migration_done: bool = False
+    # Pacific local date (ISO) -> sorted UTC ISO starts of the hours PGE
+    # returned with a null kWh when the day was last imported as a complete
+    # HOURLY day (fork issue 170). Those hours have no recorder row, and this
+    # is how a stored day missing only them still counts as complete hourly
+    # detail, so a later DAILY total is rejected. Only days with null hours
+    # are listed; the next complete hourly import of a day replaces its entry.
+    # Like the coarse record it describes the recorder rows, not progress.
+    hourly_null_hours: dict[str, list[str]] = field(default_factory=dict)
+    # One-time build of ``hourly_null_hours`` from the stored rows of days a
+    # version before the field completed hourly (fork issue 170). Kept by a
+    # checkpoint reset, like the record itself. True on a new object: a Store
+    # this version creates (no file yet) has no completed day, and every day
+    # it completes later goes through the record, so there is nothing to
+    # migrate. A saved Store without the key (an older version's) loads False.
+    null_hours_migration_done: bool = True
     # Bill PDF index (bill identities, retained files, failed download attempts).
     bill_pdf_index: dict[str, BillPdfIndexEntry] = field(default_factory=dict)
     bill_pdf_last_success: str | None = None
@@ -238,6 +267,8 @@ class ImportStoreData:
             coarse_kwh_dates=_load_coarse_dates(data.get("coarse_kwh_dates")),
             coarse_cost_dates=_load_coarse_dates(data.get("coarse_cost_dates")),
             coarse_provenance_migration_done=bool(data.get("coarse_provenance_migration_done", False)),
+            hourly_null_hours=_load_null_hours(data.get("hourly_null_hours")),
+            null_hours_migration_done=bool(data.get("null_hours_migration_done", False)),
             bill_pdf_index=_load_bill_pdf_index(data),
             bill_pdf_last_success=data.get("bill_pdf_last_success"),
             bill_pdf_last_error=data.get("bill_pdf_last_error"),
@@ -284,7 +315,9 @@ def _load_dict_snapshot(data: dict[str, Any], key: str) -> dict[str, Any] | None
 
 
 # Usage import progress: what ``reset_import_checkpoint`` clears (fork issue
-# 87). Every other field survives a reset: the coarse record, bill PDF index,
+# 87). Every other field survives a reset: the coarse record and the null-hour
+# record (both describe recorder rows, fork issue 170) with their migration
+# flags, bill PDF index,
 # Peak Time Rebate state, one-time clean-up flags, auth cooldown, API host,
 # last-good snapshots and billing paging do not describe usage progress.
 IMPORT_PROGRESS_FIELDS: tuple[str, ...] = (

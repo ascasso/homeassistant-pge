@@ -33,6 +33,8 @@ class _Coordinator:
         self.retired = False
         self.stale = False
         self.record_ready = True
+        self.null_hours_ready = True
+        self.null_hours_calls = 0
         self.repairs: list[tuple[bool, str | None]] = []  # (lock held, marker in memory)
 
     def _is_stale_backfill_generation(self) -> bool:
@@ -40,6 +42,13 @@ class _Coordinator:
 
     async def async_coarse_record_ready_locked(self) -> bool:
         return self.record_ready
+
+    async def async_null_hours_ready_locked(self) -> bool:
+        assert self.import_lock.locked()
+        self.null_hours_calls += 1
+        if self.null_hours_ready:
+            self.import_store.null_hours_migration_done = True
+        return self.null_hours_ready
 
     async def async_repair_dirty_if_needed(self) -> None:
         self.repairs.append((self.import_lock.locked(), self.import_store.dirty_from))
@@ -241,3 +250,92 @@ async def test_success_clears_the_marker_and_lands_days_and_bounds_in_one_save(r
     assert settled["failed_local_dates"] == [NEXT_DAY]
     assert settled["last_imported_end"] == store.last_imported_end
     assert coord.repairs == []
+
+
+def _null_hour(start: datetime) -> UsageInterval:
+    return UsageInterval(
+        account_key="acct",
+        resolution=UsageResolution.HOURLY,
+        start=start,
+        end=start + timedelta(hours=1),
+        kwh=None,
+        amount=None,
+        temperature=None,
+        usage_status=None,
+        interval_size=None,
+        source_timestamp=None,
+    )
+
+
+def _day_with_nulls(day_start: datetime, null_hours: set[int]) -> list[UsageInterval]:
+    return [
+        _null_hour(day_start + timedelta(hours=h)) if h in null_hours else _interval(day_start + timedelta(hours=h))
+        for h in range(24)
+    ]
+
+
+async def test_null_hours_of_complete_days_are_recorded_even_when_a_cost_ack_failed() -> None:
+    """Fork issue 170: the record is in memory before the day is settled, failed or not, in the one enqueued save."""
+    coord = _Coordinator()
+    store = coord.import_store
+    recorder = _Recorder()
+    # The cost ack of DAY failed after its consumption rows landed.
+    recorder.result = ImportBaselineResult(48, cost_failed_days=(DAY,))
+    next_start = START + timedelta(days=1)
+    intervals = _day_with_nulls(START, {2, 3}) + _day_with_nulls(next_start, {5})
+
+    # NEXT_DAY did not validate as complete (still being published): not recorded.
+    attempt = await _run(coord, recorder, intervals, (DAY,))
+
+    assert attempt.outcome is ImportOutcome.OK
+    expected = {DAY: [(START + timedelta(hours=h)).isoformat() for h in (2, 3)]}
+    assert store.hourly_null_hours == expected
+    assert store.failed_local_dates == [DAY]
+    # No durable save of its own: the record rides on the enqueued save.
+    assert [critical for critical, _ in recorder.saves] == [False]
+    assert recorder.saves[0][1]["hourly_null_hours"] == expected
+
+
+async def test_null_hours_are_not_recorded_when_the_import_fails() -> None:
+    coord = _Coordinator()
+    recorder = _Recorder(import_error=RuntimeError("consumption ack failed"))
+
+    attempt = await _run(coord, recorder, _day_with_nulls(START, {2}), (DAY,))
+
+    assert attempt.outcome is ImportOutcome.FATAL
+    assert coord.import_store.hourly_null_hours == {}
+
+
+@pytest.mark.parametrize("ready", [False, True])
+async def test_coarse_import_waits_for_the_null_hour_migration(ready: bool) -> None:
+    """Fork issue 170: an import with DAILY rows runs only once the null-hour record of older days exists."""
+    coord = _Coordinator()
+    coord.import_store.null_hours_migration_done = False  # a Store saved by an older version
+    coord.null_hours_ready = ready
+    recorder = _Recorder()
+
+    attempt = await _run(coord, recorder, [_interval(START, UsageResolution.DAILY)], (DAY,))
+
+    assert coord.null_hours_calls == 1
+    if ready:
+        assert attempt.outcome is ImportOutcome.OK
+        assert recorder.imports == 1
+    else:
+        assert attempt.outcome is ImportOutcome.RECORD_PENDING
+        assert recorder.saves == [] and recorder.imports == 0
+        assert coord.import_store.dirty_from is None
+        assert coord.import_store.coarse_kwh_dates == {}
+        assert coord.import_store.completed_local_dates == []
+
+
+async def test_hourly_import_does_not_wait_for_the_null_hour_migration() -> None:
+    coord = _Coordinator()
+    coord.import_store.null_hours_migration_done = False
+    coord.null_hours_ready = False
+    recorder = _Recorder()
+
+    attempt = await _run(coord, recorder, [_interval(START)], (DAY,))
+
+    assert attempt.outcome is ImportOutcome.OK
+    assert coord.null_hours_calls == 0
+    assert [critical for critical, _ in recorder.saves] == [False]

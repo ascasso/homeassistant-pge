@@ -501,6 +501,7 @@ async def test_setup_builds_the_record_before_the_first_poll_and_the_auto_backfi
         return AsyncMock(side_effect=lambda *args, **kwargs: order.append(name))
 
     coord.async_migrate_coarse_provenance_if_needed = _step("migrate")
+    coord.async_migrate_null_hours_if_needed = _step("null_hours")
     coord.async_start_tod = AsyncMock()
     coord.async_start_ptr = AsyncMock()
     coord.async_refresh = _step("first_refresh")
@@ -520,8 +521,10 @@ async def test_setup_builds_the_record_before_the_first_poll_and_the_auto_backfi
         await _async_post_setup_body(hass, entry, coord)
 
     # The fall-back reopen (fork issue 19) needs the record and must run
-    # before the auto backfill decides whether history is incomplete.
-    assert order == ["migrate", "reopen_fall_back", "first_refresh", "auto_backfill"]
+    # before the auto backfill decides whether history is incomplete. The
+    # null-hour migration (fork issue 170) needs the coarse record and must
+    # read completed days before anything imports a DAILY total.
+    assert order == ["migrate", "null_hours", "reopen_fall_back", "first_refresh", "auto_backfill"]
 
 
 # --- No reconciling import before the record is built (review finding on PR 71) -------

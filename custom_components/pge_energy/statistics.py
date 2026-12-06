@@ -1023,15 +1023,24 @@ def _holds_parked_total(stored: Mapping[datetime, float], day_start: datetime) -
     return all(state == 0.0 for start, state in stored.items() if start != day_start)
 
 
-def _is_complete_hourly_day(stored: Mapping[datetime, float], slots: list[datetime]) -> bool:
+def _is_complete_hourly_day(
+    stored: Mapping[datetime, float],
+    slots: list[datetime],
+    null_hours: Collection[datetime] = frozenset(),
+) -> bool:
     """Every hour of the day is stored and more than one of them carries energy.
 
     One non-zero row among zeros is the shape of a total with deferred hours,
-    so it never counts as complete hourly detail. The second 01:00 hour of the
-    fall-back day may be missing: when PGE sends that hour once, the parser
-    adds an explicit null hour there, which writes no row (fork issue 19).
+    so it never counts as complete hourly detail. An hour PGE returned with a
+    null kWh writes no row, so two kinds of missing hour still count:
+
+    - ``null_hours``: the null hours the Store recorded when the day was last
+      imported as a complete hourly day (fork issue 170).
+    - The second 01:00 hour of the fall-back day: when PGE sends that hour
+      once, the parser adds a null hour there (fork issue 19). It needs no
+      record, so the null-hour migration leaves it out.
     """
-    if not all(slot in stored or is_second_repeated_hour(slot) for slot in slots):
+    if not all(slot in stored or slot in null_hours or is_second_repeated_hour(slot) for slot in slots):
         return False
     return sum(1 for state in stored.values() if state != 0.0) >= 2
 
@@ -1048,6 +1057,7 @@ def _reconcile_coarse_fine_rows(
     coarse_starts: Mapping[datetime, str],
     record: Mapping[str, str],
     gap_starts: Collection[datetime] = frozenset(),
+    null_hours: Collection[datetime] = frozenset(),
 ) -> CoarseReconcile:
     """Keep a coarse total and finer rows from counting the same energy twice.
 
@@ -1077,8 +1087,10 @@ def _reconcile_coarse_fine_rows(
       written as 0.
     - Partial hourly rows on a day holding a MONTHLY total retire it.
     - An incoming DAILY total over a complete stored hourly day is rejected.
-      Otherwise it is written and every other non-zero row of the day is set
-      to 0, because the total already contains that energy.
+      A stored hour may be missing when ``null_hours`` (the Store's record of
+      hours PGE returned as null when the day was imported hourly) lists it.
+      Otherwise the total is written and every other non-zero row of the day
+      is set to 0, because the total already contains that energy.
     - An incoming MONTHLY total is rejected when finer rows already carry
       energy on that day (a total written there could never be recognized
       again, and its billing period starts later than the hours of the 1st).
@@ -1167,7 +1179,7 @@ def _reconcile_coarse_fine_rows(
                 finer_energy = any(state != 0.0 for row_start, state in stored.items() if row_start != start) or any(
                     overlay[row_start] != 0.0 for row_start in fine if row_start != start
                 )
-                if (tier == COARSE_TIER_DAILY and _is_complete_hourly_day(stored, slots)) or (
+                if (tier == COARSE_TIER_DAILY and _is_complete_hourly_day(stored, slots, null_hours)) or (
                     tier == COARSE_TIER_MONTHLY and finer_energy
                 ):
                     overlay.pop(start)
@@ -1368,6 +1380,181 @@ async def async_migrate_coarse_provenance(
     return True
 
 
+# Days per recorder read of the null-hour migration (about 2,200 hourly rows).
+NULL_HOURS_MIGRATION_READ_DAYS = 92
+
+
+def _null_hour_migration_windows(days: list[date]) -> list[tuple[date, date]]:
+    """Group sorted dates into read windows of at most ``NULL_HOURS_MIGRATION_READ_DAYS`` days."""
+    windows: list[tuple[date, date]] = []
+    for day in days:
+        if windows and (day - windows[-1][0]).days < NULL_HOURS_MIGRATION_READ_DAYS:
+            windows[-1] = (windows[-1][0], day)
+        else:
+            windows.append((day, day))
+    return windows
+
+
+def _inferred_null_hours(rows: Mapping[datetime, float], day: date) -> list[str]:
+    """UTC ISO starts of the hours a completed hourly day has no row for, or [].
+
+    [] when the day does not look like complete hourly detail: fewer than two
+    non-zero rows (no rows, or the shape of a total with deferred hours), or a
+    stored 0.0 on the midnight row (what a zero DAILY total writes over a
+    partial day; such a total is not in the coarse record). The second 01:00
+    hour of the fall-back day is left out: it is exempt without a record.
+    """
+    slots = _hour_slots(day)
+    if sum(1 for state in rows.values() if state != 0.0) < 2:
+        return []
+    midnight = rows.get(slots[0])
+    if midnight is not None and midnight == 0.0:
+        return []
+    return [
+        slot.astimezone(UTC).isoformat() for slot in slots if slot not in rows and not is_second_repeated_hour(slot)
+    ]
+
+
+async def async_migrate_null_hours(
+    hass: HomeAssistant,
+    account_key: str,
+    store: ImportStoreData,
+    *,
+    save_store: SaveStore | None = None,
+) -> bool:
+    """One-time build of ``hourly_null_hours`` for days completed before the record existed.
+
+    Versions before fork issue 170 wrote no record, and a day older than the
+    hourly window is never downloaded hourly again, so without this a DAILY
+    total (after a checkpoint reset, for example) would zero its real hours.
+    Reads the ``_consumption`` rows of each candidate (a date in
+    ``completed_local_dates`` that the coarse record does not list and that
+    has no entry yet), in reads of up to ``NULL_HOURS_MIGRATION_READ_DAYS``
+    days; writes no statistics. The hours without a row become the day's
+    null hours under the rules of ``_inferred_null_hours``.
+
+    This is an inference. Hourly validation completes a day only when every
+    hour has a row or an explicit null, so on a day completed hourly a missing
+    row was a PGE null hour. It is wrong when rows left the recorder outside
+    the integration (a database restored from an older backup, rows deleted
+    by hand), or for a day that a lower tier completed without importing while
+    it held partial hourly rows. Then a later DAILY total for that day is
+    rejected and the stored hours stay as they are.
+
+    Returns True when done (or already done). False means a read failed; the
+    flag stays unset and the next import with DAILY or MONTHLY rows, the next
+    checkpoint reset, or the next start runs it again.
+    """
+    if store.null_hours_migration_done:
+        return True
+
+    today = today_local()
+    candidates = sorted(
+        date.fromisoformat(iso)
+        for iso in set(store.completed_local_dates)
+        if iso not in store.coarse_kwh_dates and iso not in store.hourly_null_hours and _is_iso_date(iso)
+    )
+    candidates = [day for day in candidates if day < today]
+    consumption_id = _get_statistic_id(account_key, STATISTIC_ID_SUFFIX_CONSUMPTION)
+    found: dict[str, list[str]] = {}
+    wanted = set(candidates)
+    try:
+        for first, last in _null_hour_migration_windows(candidates):
+            start, _ = local_day_bounds(first)
+            _, end = local_day_bounds(last)
+            stored = await _async_get_stats_map(hass, consumption_id, start.astimezone(UTC), end.astimezone(UTC))
+            by_day: dict[date, dict[datetime, float]] = defaultdict(dict)
+            for row_start, row in stored.items():
+                day = row_start.astimezone(PGE_TZ).date()
+                if day not in wanted:
+                    continue
+                try:
+                    by_day[day][row_start] = float(row["state"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+            for day in sorted(by_day):
+                nulls = _inferred_null_hours(by_day[day], day)
+                if nulls:
+                    found[day.isoformat()] = nulls
+    except Exception as exc:  # noqa: BLE001 - soft-fail; retried by the next coarse import, reset or start
+        _LOGGER.warning("Null-hour record migration read failed for %s: %s", account_key[:8], exc)
+        return False
+
+    for iso, nulls in found.items():
+        store.hourly_null_hours.setdefault(iso, nulls)
+    _LOGGER.info(
+        "Null-hour record built from stored rows: %s of %s completed day(s) have hours PGE sent as null",
+        len(found),
+        len(candidates),
+    )
+    store.null_hours_migration_done = True
+    if save_store is not None:
+        await save_store(critical=False)
+    return True
+
+
+def _is_iso_date(value: str) -> bool:
+    try:
+        date.fromisoformat(value)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def record_hourly_null_hours(
+    store: ImportStoreData,
+    intervals: list[UsageInterval],
+    days: Iterable[str],
+) -> None:
+    """Record the null hours of each day in ``days`` that ``intervals`` imported hourly.
+
+    Call after a confirmed import, with the days that validated as complete
+    (``complete`` or ``complete_with_gap``): their consumption rows landed, so
+    every hour of the day now has a recorder row except the hours PGE returned
+    with a null kWh. A day still being published is missing rows (validation
+    reason ``gap``), is not complete, and is never recorded. Each listed day
+    with HOURLY rows replaces its entry; a day with no null hour removes it,
+    so only days with null hours stay in the record (fork issue 170).
+    """
+    wanted = set(days)
+    if not wanted:
+        return
+    hourly_days: set[str] = set()
+    nulls: dict[str, list[str]] = defaultdict(list)
+    for iv in _dedupe_intervals(intervals):
+        if iv.resolution != UsageResolution.HOURLY:
+            continue
+        start = iv.start.astimezone(UTC)
+        iso = start.astimezone(PGE_TZ).date().isoformat()
+        if iso not in wanted:
+            continue
+        hourly_days.add(iso)
+        if iv.kwh is None:
+            nulls[iso].append(start.isoformat())
+    for iso in hourly_days:
+        if iso in nulls:
+            store.hourly_null_hours[iso] = sorted(nulls[iso])
+        else:
+            store.hourly_null_hours.pop(iso, None)
+
+
+def _recorded_null_hours(store: ImportStoreData, overlays: _Overlays) -> frozenset[datetime]:
+    """Recorded null hours of the days that receive a DAILY or MONTHLY total."""
+    days = {
+        start.astimezone(PGE_TZ).date().isoformat() for start in (*overlays.coarse_consumption, *overlays.coarse_costs)
+    }
+    out: set[datetime] = set()
+    for iso in days:
+        for raw in store.hourly_null_hours.get(iso, ()):
+            try:
+                start = datetime.fromisoformat(raw)
+            except (TypeError, ValueError):
+                continue
+            if start.tzinfo is not None:
+                out.add(start.astimezone(UTC))
+    return frozenset(out)
+
+
 def _local_dates_from_starts(starts: list[datetime] | set[datetime]) -> tuple[str, ...]:
     return tuple(sorted({start.astimezone(PGE_TZ).date().isoformat() for start in starts}))
 
@@ -1395,15 +1582,18 @@ async def _async_upsert_cumulative_overlay(
     coarse_record: dict[str, str] | None,
     hard_ack: bool,
     gap_starts: Collection[datetime] = frozenset(),
+    null_hours: Collection[datetime] = frozenset(),
 ) -> _UpsertResult:
     """Merge ``overlay`` into a cumulative external series.
 
     ``coarse_starts`` (None for series that never carry totals) switches on
     coarse/fine reconciliation against ``coarse_record``, the Store record map
-    for this series; ``gap_starts`` are the hours PGE returned with a null kWh.
-    The record is brought in line only once the write is confirmed, so it
-    keeps describing what the recorder holds. Returns local dates whose ack
-    failed (empty when ``hard_ack`` raises) and the applied coarse outcome.
+    for this series; ``gap_starts`` are the hours PGE returned with a null kWh
+    in this import, ``null_hours`` the ones the Store recorded for earlier
+    complete hourly imports (``record_hourly_null_hours``). The record is
+    brought in line only once the write is confirmed, so it keeps describing
+    what the recorder holds. Returns local dates whose ack failed (empty when
+    ``hard_ack`` raises) and the applied coarse outcome.
     """
     if not overlay:
         return _UpsertResult()
@@ -1429,6 +1619,7 @@ async def _async_upsert_cumulative_overlay(
             coarse_starts=coarse_starts,
             record=coarse_record if coarse_record is not None else {},
             gap_starts=gap_starts,
+            null_hours=null_hours,
         )
         series = statistic_suffix.lstrip("_")
         if coarse.adjusted:
@@ -1512,7 +1703,9 @@ async def async_import_with_baseline(
 
     ``coarse_record`` is the import Store whose ``coarse_kwh_dates`` /
     ``coarse_cost_dates`` tell which stored midnight rows hold a DAILY or
-    MONTHLY total. Each map is updated in place once its series write is
+    MONTHLY total, and whose ``hourly_null_hours`` tell which missing hours of
+    a stored hourly day PGE returned as null (read here; the transaction
+    writes it). Each coarse map is updated in place once its series write is
     confirmed; the caller persists it with its post-import save. Without it no
     stored row is treated as a total. Callers that import DAILY or MONTHLY
     rows also call ``stage_coarse_totals`` before their durable pre-import save,
@@ -1525,6 +1718,7 @@ async def async_import_with_baseline(
     intervals = _dedupe_intervals(intervals)
     soft_failed: set[str] = set()
     overlays = _directional_overlays(intervals)
+    null_hours = _recorded_null_hours(coarse_record, overlays) if coarse_record is not None else frozenset()
     coarse_kwh = CoarseReconcile()
     coarse_cost = CoarseReconcile()
 
@@ -1543,6 +1737,7 @@ async def async_import_with_baseline(
                 coarse_record=coarse_record.coarse_kwh_dates if coarse_record is not None else None,
                 hard_ack=True,
                 gap_starts=overlays.gap_starts,
+                null_hours=null_hours,
             )
             coarse_kwh = outcome.coarse
 
@@ -1580,6 +1775,7 @@ async def async_import_with_baseline(
                 hard_ack=False,
                 # A null-kWh hour carries no cost either.
                 gap_starts=overlays.gap_starts,
+                null_hours=null_hours,
             )
             coarse_cost = outcome.coarse
             if outcome.failed_days:
