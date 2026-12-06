@@ -23,7 +23,8 @@
   - Never force push or rebase a pushed branch: merge `develop` into it instead. Never delete a remote branch.
   - Batches: fix branches carry no version bump and leave the release notes alone; a separate notes pull request adds the bullets for the batch.
   - Pull request text: `Closes #N` on its own line, or `Part of #N` for one step of a larger issue. End the body with the Claude Code line and no session link; commits carry `Co-Authored-By` only.
-  - Subagents for fixes run on Opus or Sonnet at high effort, never Fable, with one branch per fix.
+  - Subagents for fixes run on Opus or Sonnet at high effort, never Fable, with one branch per fix. They never run `git stash`: the stash list is shared by every worktree, so one agent can pop another's changes. A fails-without check copies the file to a scratch directory and restores it from there.
+  - A stored-data fix gets an independent review, and the fixes for its findings go back to the same reviewer to be checked. On fork issue 170 each of three rounds found real defects, and one of them was a gap the previous round's fix had re-opened.
   - Text the owner will paste into another tool is plain ASCII.
   - Before every push: `bash scripts/run_tests.sh`; `tests/recorder/test_end_to_end.py` three times; both ruff commands from the local-checks bullet below; `node scripts/check_frontend_types.mjs` for frontend changes.
   - Release: the owner may ask an agent to open the `develop` → `stable` pull request and merge it once its CI is green (0.14.0 went this way: #139, then `stable` merged back into `develop` with #145 after the Release workflow published).
