@@ -59,11 +59,19 @@ DEFAULT_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=5, sock_connect=5)
 
 
 class PaymentHistoryPage(NamedTuple):
-    """One payment history response: parsed events, server total, raw row count."""
+    """One payment history response: parsed events, server total, raw row count.
+
+    ``total_reported`` is True only when the response carried a positive
+    ``totalDetailsRecords``; without it ``total`` is the row count of this
+    response. The ledger walk pages the same either way; only the panel's
+    "PGE lists no earlier statement" needs a total PGE actually reported
+    (fork issue 189).
+    """
 
     events: list[LedgerEvent]
     total: int
     row_count: int
+    total_reported: bool = False
 
 
 # Portal-style origin (account/bill/programs calls originate from the main
@@ -756,7 +764,16 @@ class PGEBillingApiClient:
         rows = history.get("paymentHistoryDetails") or []
         if not isinstance(rows, list):
             rows = []
-        total = int(history.get("totalDetailsRecords") or len(rows))
+        raw_total = history.get("totalDetailsRecords")
+        total = int(raw_total or len(rows))
+        # Whether PGE said how long the history is; paging uses ``total`` either way.
+        # A zero beside rows is not a count of them, so only a positive value counts.
+        total_reported = (
+            isinstance(raw_total, (int, float, str))
+            and not isinstance(raw_total, bool)
+            and bool(raw_total)
+            and total > 0
+        )
 
         events: list[LedgerEvent] = []
         for row in rows:
@@ -765,7 +782,7 @@ class PGEBillingApiClient:
             event = self._parse_ledger_event(row)
             if event is not None:
                 events.append(event)
-        return PaymentHistoryPage(events, total, len(rows))
+        return PaymentHistoryPage(events, total, len(rows), total_reported)
 
     def _parse_ledger_event(self, row: dict[str, Any]) -> LedgerEvent | None:
         event_date = _parse_date(row.get("date"))
