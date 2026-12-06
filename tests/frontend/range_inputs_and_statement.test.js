@@ -280,6 +280,16 @@ describe("Range accounting shows no total without an exact source (item 5)", () 
     assert.equal(acct.totalCost, null);
     assert.equal(acct.avgKwhPerDay, null);
     assert.equal(acct.avgRate, null);
+    // Nothing else is summed, rolled up or ranked from the downsampled chart either.
+    assert.deepEqual([acct.hours, acct.days, acct.months, acct.years], [[], [], [], []]);
+    assert.deepEqual([acct.bestDay, acct.worstDay, acct.bestMonth, acct.bestYear], [null, null, null, null]);
+    assert.deepEqual([acct.daysCovered, acct.monthsCovered, acct.yearsCovered], [0, 0, 0]);
+    assert.equal(acct.kwh.count, 0);
+    assert.equal(acct.cost.count, 0);
+    assert.equal(acct.temp.count, 0);
+    assert.equal(acct.hour, null);
+    assert.equal(acct.chartHasSamples, true, "the view still shows the block, not 'No samples'");
+    assert.equal(p._accountingGapNote(acct), " · totals unavailable: a recorder read failed");
   });
 
   it("only a partial-day edge read fails: no total that leaves those hours out", async () => {
@@ -289,6 +299,30 @@ describe("Range accounting shows no total without an exact source (item 5)", () 
     const { acct } = await withFailingReads(p, short);
     assert.equal(acct.totalsUnavailable, true);
     assert.equal(acct.totalKwh, null);
+    assert.deepEqual([acct.days, acct.months, acct.years], [[], [], []]);
+  });
+
+  it("Day, 10 days, only the hourly read fails: exact totals, no hours table", async () => {
+    const p = panel({ period: "day" });
+    p._customRange = { start: new Date(laDay("2026-11-10")), end: new Date(laDay("2026-11-20")) };
+    const { acct } = await withFailingReads(p, (m) => m.period === "hour");
+    assert.equal(acct.totalsUnavailable, false);
+    assert.equal(acct.totalKwh, 240);
+    assert.equal(acct.days.reduce((sum, row) => sum + row.kwh, 0), 240);
+    assert.deepEqual(acct.hours, []);
+    assert.equal(acct.hour, null);
+    assert.equal(p._accountingGapNote(acct), " · some tables unavailable: a recorder read failed");
+  });
+
+  it("Hour, 7 days, only the day read fails: exact totals and days from the hourly rows", async () => {
+    const p = panel({ period: "hour" });
+    p._customRange = { start: new Date(laDay("2026-11-10")), end: new Date(laDay("2026-11-17")) };
+    const { acct } = await withFailingReads(p, (m) => m.period === "day");
+    assert.equal(acct.totalsUnavailable, false);
+    assert.equal(acct.totalKwh, 168);
+    assert.equal(acct.days.length, 7);
+    assert.equal(acct.days.reduce((sum, row) => sum + row.kwh, 0), 168);
+    assert.equal(p._accountingGapNote(acct), "");
   });
 
   it("the same range with every read working has an exact total", async () => {
@@ -297,16 +331,81 @@ describe("Range accounting shows no total without an exact source (item 5)", () 
     const { acct, exact } = await usage(p);
     assert.equal(acct.totalsUnavailable, false);
     assert.equal(acct.totalKwh, exact);
+    assert.equal(acct.days.reduce((sum, row) => sum + row.kwh, 0), exact);
+    assert.equal(p._accountingGapNote(acct), "");
   });
 
   it("computeUsageAccounting keeps a missing total null and a real zero zero", () => {
     const chart = { kwh: { xs: [1, 2], values: [0, 0] }, cost: { xs: [1, 2], values: [0, 0] } };
     const start = new Date(0);
     const end = new Date(3000);
-    assert.equal(computeUsageAccounting(chart, { start, end, period: "hour", complete: false }).totalKwh, null);
+    // No hourly or day rows (their reads failed): no total, not the chart's.
+    assert.equal(computeUsageAccounting(chart, { start, end, period: "month" }).totalKwh, null);
     assert.equal(computeUsageAccounting(chart, { start, end, period: "hour" }).totalKwh, 0);
     // A downsampled chart with no exact rows beside it gives no total either.
     const thinned = { ...chart, downsampled: true };
-    assert.equal(computeUsageAccounting(thinned, { start, end, period: "month" }).totalKwh, null);
+    assert.equal(computeUsageAccounting(thinned, { start, end, period: "hour" }).totalKwh, null);
+    // An exact source that is present but empty is a real 0, not the chart's total.
+    const empty = { kwh: { xs: [], values: [] }, cost: { xs: [], values: [] } };
+    const full = { kwh: { xs: [1], values: [9] }, cost: { xs: [1], values: [2] }, downsampled: true };
+    assert.equal(computeUsageAccounting(full, { start, end, period: "hour", hourly: empty }).totalKwh, 0);
+  });
+});
+
+describe("Apply with the inputs as shown keeps the window (fall-back day)", () => {
+  // A datetime-local value cannot name the second 01:00 hour of 2026-11-01.
+  const SHOWN_STEPPED = ["2026-10-31T03:00", "2026-11-01T01:59"];
+
+  it("Usage: Newer, then Apply without editing, keeps all 24 hours", async () => {
+    const p = panel({ period: "hour" });
+    p._renderRangeScope = async () => {};
+    p._bindFilterInteractionGuard = () => {};
+    const el = fakeHost();
+    p.shadowRoot = { getElementById: (id) => (id === "filters" ? el : null) };
+    p._customRange = p._rangeFromInputs("2026-10-30T03:00", "2026-10-31T02:59", NOW);
+    p._stepCustomRange(1, NOW);
+    const before = p._resolveChartRange(NOW);
+    assert.equal(before.end.toISOString(), "2026-11-01T10:00:00.000Z");
+    p._renderFilters();
+    p._syncRangeWindowText(el);
+    assert.deepEqual([el.querySelector("#range-start").value, el.querySelector("#range-end").value], SHOWN_STEPPED);
+    await el.querySelector("#range-apply").listeners.click();
+    const after = p._resolveChartRange(NOW);
+    assert.equal(after.start.getTime(), before.start.getTime());
+    assert.equal(after.end.getTime(), before.end.getTime());
+  });
+
+  it("Usage: an edited input is still read as typed", async () => {
+    const p = panel({ period: "hour" });
+    p._renderRangeScope = async () => {};
+    p._bindFilterInteractionGuard = () => {};
+    const el = fakeHost();
+    p.shadowRoot = { getElementById: (id) => (id === "filters" ? el : null) };
+    p._customRange = { start: new Date("2026-10-31T10:00:00Z"), end: new Date("2026-11-01T10:00:00Z") };
+    p._renderFilters();
+    el.querySelector("#range-start").value = SHOWN_STEPPED[0];
+    el.querySelector("#range-end").value = "2026-11-01T00:59";
+    await el.querySelector("#range-apply").listeners.click();
+    assert.equal(p._customRange.end.toISOString(), "2026-11-01T08:00:00.000Z");
+  });
+
+  it("Time of Day: Apply without editing keeps the window", async () => {
+    const p = panel();
+    p._clampTodExactWindow = (start, end) => ({ start, end, capped: false });
+    p._renderTod = async () => {};
+    p._todCustomRange = { start: new Date("2026-10-31T10:00:00Z"), end: new Date("2026-11-01T10:00:00Z") };
+    const host = fakeHost();
+    p._bindTodRange(host);
+    host.querySelector("#tod-range-start").value = SHOWN_STEPPED[0];
+    host.querySelector("#tod-range-end").value = SHOWN_STEPPED[1];
+    await host.querySelector("#tod-range-apply").listeners.click();
+    assert.equal(p._todCustomRange.end.toISOString(), "2026-11-01T10:00:00.000Z");
+    assert.equal(p._todCustomRange.start.toISOString(), "2026-10-31T10:00:00.000Z");
+  });
+
+  it("an end typed with seconds is floored to the minute", () => {
+    const p = panel();
+    const typed = p._rangeFromInputs("2026-11-10T00:00", "2026-11-10T23:59:30", NOW);
+    assert.equal(typed.end.getTime(), laDay("2026-11-11"));
   });
 });
