@@ -502,7 +502,7 @@ Ledger dollars in Billing is the billed-versus-paid chart. Cost intelligence kee
 - Where: Load shape details, `#chart-published-week`.
 - Represents: Hourly kWh for the latest fully closed Pacific Sunday-through-Saturday week.
 - Data: `publishedWeekDays` on hourly `consumption`.
-- Window: That closed week, ending before `publishedDataEnd`. Hidden when the week is incomplete.
+- Window: That closed week, ending before `publishedDataEnd`. Hidden when any hour of the week is missing. The second 01:00 hour of the fall-back day is optional, because PGE sends that hour once.
 
 #### Day fingerprint
 

@@ -95,16 +95,33 @@ function expectedHourlySamples(ymd) {
   return Math.round((end - start) / 3600000);
 }
 
-function publishedWeekComplete(samples, keys) {
-  if (!keys || keys.length !== 7) return false;
-  for (const ymd of keys) {
-    let count = 0;
-    for (const sample of samples) {
-      if (pacificYmd(sample.ts) === ymd && sample.kwh != null) count += 1;
-    }
-    if (count < expectedHourlySamples(ymd)) return false;
+/**
+ * True when every hour of the Pacific day has a sample. PGE sends the repeated
+ * 01:00 hour of the fall-back day once, so its second occurrence is optional.
+ * Counts distinct hour starts, so a duplicated sample fills no other hour.
+ */
+export function pacificDayHasAllHours(samples, ymd) {
+  const start = pacificMidnightUtc(ymd).getTime();
+  const slots = expectedHourlySamples(ymd);
+  const seen = new Set();
+  for (const sample of samples) {
+    if (sample.kwh == null || pacificYmd(sample.ts) !== ymd) continue;
+    const ms = sample.ts < 1e12 ? sample.ts * 1000 : sample.ts;
+    seen.add(Math.floor((ms - start) / 3600000));
+  }
+  let previousHour = null;
+  for (let slot = 0; slot < slots; slot++) {
+    const hour = pacificParts(new Date(start + slot * 3600000)).hour;
+    const repeated = hour === previousHour;
+    previousHour = hour;
+    if (!repeated && !seen.has(slot)) return false;
   }
   return true;
+}
+
+export function publishedWeekComplete(samples, keys) {
+  if (!keys || keys.length !== 7) return false;
+  return keys.every((ymd) => pacificDayHasAllHours(samples, ymd));
 }
 
 async function mountCycleRace(panel, fns, stamp, end) {
