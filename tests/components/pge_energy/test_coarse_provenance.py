@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.pge_energy import _async_post_setup_body, backfill
 from custom_components.pge_energy import statistics as stats_mod
@@ -488,6 +489,77 @@ async def test_checkpoint_reset_keeps_the_record():
     assert store.coarse_kwh_dates == {"2026-11-11": COARSE_TIER_DAILY}
     assert store.coarse_cost_dates == {"2026-09-01": COARSE_TIER_MONTHLY}
     assert store.coarse_provenance_migration_done is True
+
+
+def _store_before_the_migration(day: date, **extra) -> ImportStoreData:
+    """A Store as an older version left it: the coarse migration has not run yet."""
+    return ImportStoreData.from_dict(
+        {
+            "account_key": ACCOUNT_KEY,
+            "completed_local_dates": [day.isoformat()],
+            "coarse_provenance_migration_done": False,
+            "null_hours_migration_done": True,
+            **extra,
+        }
+    )
+
+
+async def test_checkpoint_reset_builds_the_record_before_it_clears_the_completed_days(migration_env):
+    """Review finding on fork issue 170: a reset cleared the evidence the coarse migration needs.
+
+    The migration takes a lone midnight value for a DAILY total only on a
+    completed day. A reset made before the migration had run (its start read
+    failed) cleared those days first, so the total went unrecorded, and
+    partial hours imported later would land on top of it.
+    """
+    day = date(2025, 6, 10)
+    migration_env.maps[migration_env.kwh_id] = _rows({_midnight(day): 30.0})  # a lone DAILY total
+    coord = _make_coordinator()
+    coord._import_store = _store_before_the_migration(day)
+
+    with patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock()):
+        await coord.async_reset_checkpoint()
+
+    store = coord.import_store
+    assert store.coarse_kwh_dates == {day.isoformat(): COARSE_TIER_DAILY}
+    assert store.coarse_provenance_migration_done is True
+    assert store.completed_local_dates == []
+
+
+async def test_checkpoint_reset_is_refused_while_the_record_cannot_be_built(migration_env, monkeypatch):
+    day = date(2025, 6, 10)
+    migration_env.maps[migration_env.kwh_id] = _rows({_midnight(day): 30.0})
+    healthy_read = stats_mod._async_get_stats_map
+    failures = {"left": 1}
+
+    async def _flaky_read(*args, **kwargs):
+        if failures["left"]:
+            failures["left"] -= 1
+            raise RuntimeError("recorder down")
+        return await healthy_read(*args, **kwargs)
+
+    monkeypatch.setattr(stats_mod, "_async_get_stats_map", _flaky_read)
+    coord = _make_coordinator()
+    coord._import_store = _store_before_the_migration(day, target_start="2025-01-01")
+    store = coord.import_store
+
+    with patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock()):
+        with pytest.raises(
+            UpdateFailed, match="Import checkpoint not reset.*DAILY and MONTHLY totals.*Try again later"
+        ):
+            await coord.async_reset_checkpoint()
+
+        # Nothing was cleared, so the migration still has its input.
+        assert store.completed_local_dates == [day.isoformat()]
+        assert store.target_start == "2025-01-01"
+        assert store.coarse_provenance_migration_done is False
+        assert not coord._backfill_reserved
+
+        await coord.async_reset_checkpoint()  # the recorder answers again
+
+    assert store.coarse_kwh_dates == {day.isoformat(): COARSE_TIER_DAILY}
+    assert store.completed_local_dates == []
+    assert store.target_start is None
 
 
 async def test_setup_builds_the_record_before_the_first_poll_and_the_auto_backfill():

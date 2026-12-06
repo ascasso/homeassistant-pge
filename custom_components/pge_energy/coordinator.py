@@ -1027,11 +1027,20 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # nothing acquires job_lock while holding import_lock) guarantees
                 # this reset cannot erase a durable dirty_from mid-import.
                 async with self.import_lock:
-                    # The null-hour migration reads ``completed_local_dates``
-                    # (fork issue 170): run it before the reset clears them,
-                    # and refuse the reset while it cannot run. Cleared days
-                    # would never be read again, and the backfill after the
+                    # Both one-time records read ``completed_local_dates``,
+                    # which the reset clears: build them first, and refuse the
+                    # reset while either cannot be built, because cleared days
+                    # are never read again. The coarse-total migration takes a
+                    # lone midnight value for a DAILY total only on a completed
+                    # day; unrecorded, partial hours imported later land on top
+                    # of it. The null-hour migration reads completed days only
+                    # (fork issue 170); without it, the backfill after the
                     # reset would zero their hours with DAILY totals.
+                    if not await self.async_coarse_record_ready_locked():
+                        raise UpdateFailed(
+                            "Import checkpoint not reset: the record of stored DAILY and MONTHLY totals could not "
+                            "be built (recorder read failed). Try again later."
+                        )
                     if not await self.async_null_hours_ready_locked():
                         raise UpdateFailed(
                             "Import checkpoint not reset: the null-hour record of days stored before this "
