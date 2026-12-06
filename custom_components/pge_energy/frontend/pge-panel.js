@@ -1835,6 +1835,11 @@ class PgeEnergyPanel extends HTMLElement {
     }
     const promise = fetchStatisticSeries(this._hass, statisticId, options);
     this._fetchCache.set(key, promise);
+    // A failed read is not kept, so the next render or chip click tries again
+    // (fork issue 188); the caller still sees the rejection.
+    promise.catch(() => {
+      if (this._fetchCache.get(key) === promise) this._fetchCache.delete(key);
+    });
     return promise;
   }
 

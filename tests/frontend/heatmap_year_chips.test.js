@@ -946,3 +946,37 @@ describe("a downsampled statistics read keeps its fields paired (fork issue 188)
     assert.ok(out.xs.includes((start + 777 * HOUR_MS) / 1000), "the spike is kept");
   });
 });
+
+describe("the year list and the read cache (fork issue 188)", () => {
+  it("another account's years never appear on this account's chips", async () => {
+    await atClock("2026-12-06T20:00:00Z", async () => {
+      const view = heatPanel(history("2023-03-15", laDay("2026-12-06") + HOUR_MS));
+      view.panel._rememberHeatmapYears("a|c", ["2019", "2020", "2021", "2022", "2023", "2024", "2025", "2026"]);
+      view.panel._rememberHeatmapYears("b|d", ["2025", "2026"]);
+      assert.deepEqual(view.panel._knownHeatmapYears("b|d", ["2026"]), ["2025", "2026"]);
+    });
+  });
+
+  it("a failed calendar read is tried again for the same window", async () => {
+    await atClock("2026-12-06T20:00:00Z", async () => {
+      const real = history("2023-03-15", laDay("2026-12-06") + HOUR_MS);
+      let failNext = true;
+      const hass = {
+        ...real,
+        callWS: async (msg) => {
+          if (failNext && msg.period === "day") {
+            failNext = false;
+            throw new Error("transient");
+          }
+          return real.callWS(msg);
+        },
+      };
+      const view = heatPanel(hass);
+      const end = publishedDataEnd();
+      await assert.rejects(view.panel._readHeatmapDays(IDS, "12mo", end), /transient/);
+      const again = await view.panel._readHeatmapDays(IDS, "12mo", end);
+      assert.equal(again.window, "12mo");
+      assert.ok(again.kwh.xs.length > 300, `days: ${again.kwh.xs.length}`);
+    });
+  });
+});
