@@ -13,6 +13,7 @@ import {
   lastCycleWindow,
   pacificYmd,
   projectUsageSeries,
+  snapRangeToPacificDays,
   sumStatisticChange,
 } from "../../custom_components/pge_energy/frontend/data.js";
 import { everyHour, haAlignedRecorder, hoursIn, laDay } from "./ha_recorder_standin.mjs";
@@ -165,10 +166,17 @@ describe("lastCycleWindow: previous statement not known (R3)", () => {
     assert.equal(days(w), 32);
   });
 
-  it("current dates off midnight are taken to the nearer midnight", () => {
+  it("current dates off midnight are taken to the nearer midnight, ending no later than This cycle starts", () => {
     // A date-only statement read as UTC midnight is 17:00 Pacific the day before.
-    const w = lastCycleWindow({ start: new Date("2026-06-04T00:00:00Z"), end: new Date("2026-07-06T00:00:00Z") }, []);
-    assertWindow(w, "2026-05-03", "2026-06-04", true);
+    const cur = { start: new Date("2026-06-04T00:00:00Z"), end: new Date("2026-07-06T00:00:00Z") };
+    const w = lastCycleWindow(cur, []);
+    // 32 days counted between the nearer midnights, ending where This cycle starts.
+    assert.equal(pacificYmd(w.start), "2026-05-03");
+    assert.ok(isPacificMidnight(w.start));
+    assert.equal(w.end.getTime(), cur.start.getTime());
+    assert.equal(w.approximate, true);
+    // Whole days (Usage Day and Month): the nearer midnight, like This cycle's start.
+    assertWindow({ ...snapRangeToPacificDays(w, NOW, { nearest: true }), approximate: true }, "2026-05-03", "2026-06-04", true);
   });
 
   it("no current statement: no window", () => {
@@ -180,6 +188,7 @@ describe("lastCycleWindow: previous statement not known (R3)", () => {
 // -- The panel ---------------------------------------------------------------
 
 let Panel;
+let syncStateChanged;
 before(async () => {
   globalThis.HTMLElement ??= class {};
   globalThis.requestAnimationFrame ??= (callback) => {
@@ -192,7 +201,7 @@ before(async () => {
       Panel = cls;
     },
   };
-  await import("../../custom_components/pge_energy/frontend/pge-panel.js");
+  ({ syncStateChanged } = await import("../../custom_components/pge_energy/frontend/pge-panel.js"));
 });
 
 beforeEach(() => invalidateStatsCache());
@@ -332,5 +341,282 @@ describe("Time of Day tab: the default Last cycle range", () => {
   it("Last cycle stays available when it fits the hourly cap", () => {
     const p = panel({ statements: FIXTURE_STATEMENTS });
     assert.equal(p._todAvailablePresets().has("last_cycle"), true);
+  });
+});
+
+// -- Review items (fork issue 189, second round) -----------------------------
+
+describe("lastCycleWindow: when the list is known to hold the previous statement", () => {
+  it("a real gap over the limit is still the previous statement", () => {
+    // The billing fixtures: 03-06 -> 04-06, then 04-15 -> 05-05 (a 9-day gap).
+    const w = lastCycleWindow(current("2026-04-15", "2026-05-05"), [statement("2026-03-06", "2026-04-06")], {
+      previousKnown: true,
+    });
+    assertWindow(w, "2026-03-06", "2026-04-06", false);
+    assert.equal(w.reason, null);
+  });
+
+  it("no earlier statement: approximate, because PGE lists none", () => {
+    const w = lastCycleWindow(current("2026-06-04", "2026-07-06"), [statement("2026-06-04", "2026-07-06")], {
+      previousKnown: true,
+    });
+    assertWindow(w, "2026-05-03", "2026-06-04", true);
+    assert.equal(w.reason, "none");
+  });
+
+  it("not known yet: approximate, because the dates are not known", () => {
+    const w = lastCycleWindow(current("2026-06-04", "2026-07-06"), [statement("2026-06-04", "2026-07-06")]);
+    assert.equal(w.reason, "unknown");
+    const gap = lastCycleWindow(current("2026-04-15", "2026-05-05"), [statement("2026-03-06", "2026-04-06")]);
+    assert.equal(gap.reason, "unknown");
+  });
+
+  it("a short previous statement is used as it is", () => {
+    const w = lastCycleWindow(
+      current("2026-06-04", "2026-07-06"),
+      [statement("2026-05-30", "2026-06-04"), statement("2026-04-29", "2026-05-30")],
+      { previousKnown: true }
+    );
+    assertWindow(w, "2026-05-30", "2026-06-04", false);
+    assert.equal(days(w), 5);
+  });
+});
+
+describe("lastCycleWindow: a stored version of the current statement is not the previous one", () => {
+  it("(a) a re-issued current statement that starts a day later", () => {
+    const w = lastCycleWindow(current("2026-06-05", "2026-07-06"), [
+      statement("2026-06-04", "2026-07-06"), // the old version, still stored
+      statement("2026-05-05", "2026-06-04"),
+    ]);
+    // Not 06-04 -> 06-05 (one day of the current statement).
+    assertWindow(w, "2026-05-05", "2026-06-04", false);
+  });
+
+  it("an earlier-starting version lying mostly inside the current statement is skipped", () => {
+    const w = lastCycleWindow(current("2026-06-04", "2026-07-06"), [
+      statement("2026-06-02", "2026-07-06"),
+      statement("2026-05-05", "2026-06-04"),
+    ]);
+    assertWindow(w, "2026-05-05", "2026-06-04", false);
+  });
+
+  it("(b) the same statements stored at UTC midnight", () => {
+    const utc = (start, end) => ({ start: `${start}T00:00:00.000Z`, end: `${end}T00:00:00.000Z` });
+    const w = lastCycleWindow(current("2026-06-04", "2026-07-06"), [
+      utc("2026-06-04", "2026-07-06"),
+      utc("2026-05-05", "2026-06-04"),
+    ]);
+    assertWindow(w, "2026-05-05", "2026-06-04", false);
+  });
+
+  it("(b) a current statement at UTC midnight against stored Pacific midnights", () => {
+    const w = lastCycleWindow({ start: "2026-06-04T00:00:00Z", end: "2026-07-06T00:00:00Z" }, [
+      statement("2026-06-04", "2026-07-06"),
+      statement("2026-05-05", "2026-06-04"),
+    ]);
+    // The previous statement, not the current one's other copy; it ends where
+    // This cycle starts (17:00 Pacific on 06-03 while the sensor reads UTC midnight).
+    assert.equal(pacificYmd(w.start), "2026-05-05");
+    assert.ok(isPacificMidnight(w.start));
+    assert.equal(w.end.toISOString(), "2026-06-04T00:00:00.000Z");
+    assert.equal(w.approximate, false);
+    assertWindow({ ...snapRangeToPacificDays(w, NOW, { nearest: true }), approximate: false }, "2026-05-05", "2026-06-04", false);
+  });
+
+  it("(b) once the current start is on its midnight, the window is the stored statement exactly", () => {
+    const w = lastCycleWindow(current("2026-06-04", "2026-07-06"), [
+      statement("2026-06-04", "2026-07-06"),
+      { start: "2026-05-05T00:00:00.000Z", end: "2026-06-04T00:00:00.000Z" },
+    ]);
+    assertWindow(w, "2026-05-05", "2026-06-04", false);
+  });
+
+  it("a current start off midnight never overlaps This cycle", () => {
+    const start = new Date(laDay("2026-06-04") + 13 * HOUR_MS); // nearer to 06-05
+    for (const statements of [[], [statement("2026-05-05", "2026-06-04")], [statement("2026-05-05", "2026-06-06")]]) {
+      const w = lastCycleWindow({ start, end: new Date(laDay("2026-07-06")) }, statements, { previousKnown: true });
+      assert.ok(w.end.getTime() <= start.getTime(), `${w.end.toISOString()} after ${start.toISOString()}`);
+    }
+  });
+
+  it("a one-day overlap is cut at the current start", () => {
+    const w = lastCycleWindow(current("2026-06-04", "2026-07-06"), [statement("2026-05-05", "2026-06-05")]);
+    assertWindow(w, "2026-05-05", "2026-06-04", false);
+  });
+});
+
+/** A `#filters` host for `_renderFilters`: keeps the HTML, ignores bindings. */
+function filtersHost(p) {
+  const stub = { addEventListener() {}, value: "", dataset: {} };
+  const el = {
+    innerHTML: "",
+    dataset: {},
+    addEventListener() {},
+    contains: () => false,
+    querySelector: () => stub,
+    querySelectorAll: () => [],
+  };
+  p.shadowRoot = { activeElement: null, getElementById: (id) => (id === "filters" ? el : null) };
+  return el;
+}
+
+function rendered(p) {
+  const el = filtersHost(p);
+  p._renderFilters();
+  return el.innerHTML;
+}
+
+const APPROX_SPAN = /<span class="range-approx" title="[^"]*">\(approximate\)<\/span>/;
+
+describe("Rendered text of an approximate Last cycle", () => {
+  it("Usage: the range label is followed by (approximate), with the reason as title", () => {
+    const html = rendered(panel({ statements: [statement("2026-06-04", "2026-07-06")] }));
+    assert.match(html, APPROX_SPAN);
+    assert.match(html, /title="Last cycle is approximate: the previous statement's dates are not known yet, so this is the same number of days as This cycle, ending where it starts"/);
+    // Right after the stepper that holds the dates.
+    assert.match(html, /<span class="range-label">May 3, 12:00 AM → Jun 3, 11:59 PM PT<\/span>/);
+    assert.ok(html.indexOf("range-label") < html.indexOf("range-approx"));
+  });
+
+  it("Usage: PGE lists no earlier statement", () => {
+    const p = panel({ statements: [statement("2026-06-04", "2026-07-06")] });
+    p._account.previous_statement_known = true;
+    const html = rendered(p);
+    assert.match(html, /Last cycle is approximate: PGE lists no statement before This cycle/);
+  });
+
+  it("Usage: no marker when exact, for a custom range, or after stepping away", () => {
+    assert.doesNotMatch(rendered(panel({ statements: FIXTURE_STATEMENTS })), /range-approx/);
+    const stepped = panel({ statements: [statement("2026-06-04", "2026-07-06")], shift: 1 });
+    assert.doesNotMatch(rendered(stepped), /range-approx/);
+    const custom = panel({ statements: [statement("2026-06-04", "2026-07-06")] });
+    custom._customRange = { start: new Date(laDay("2026-05-03")), end: new Date(laDay("2026-06-04")) };
+    assert.doesNotMatch(rendered(custom), /range-approx/);
+    const other = panel({ statements: [statement("2026-06-04", "2026-07-06")] });
+    other._rangeKey = "cycle";
+    assert.doesNotMatch(rendered(other), /range-approx/);
+  });
+
+  it("Usage and Time of Day chip titles, exact and approximate", () => {
+    const exact = panel({ statements: FIXTURE_STATEMENTS });
+    assert.match(rendered(exact), /data-range="last_cycle" class="active"  title="Last cycle">/);
+    assert.match(exact._todRangeControlsHtml(), /data-tod-range="last_cycle"[^>]*title="Last cycle">/);
+    const approx = panel({ statements: [] });
+    const title =
+      "Last cycle (approximate: the previous statement's dates are not known yet, so this is the same number of days as This cycle, ending where it starts)";
+    assert.ok(rendered(approx).includes(`title="${title}"`));
+    assert.ok(approx._todRangeControlsHtml().includes(`title="${title}"`));
+  });
+
+  it("Time of Day: the visible window note says approximate, and why", () => {
+    const approx = panel({ statements: [] });
+    const window = approx._todAnalysisWindow(approx._resolveTodRange());
+    assert.equal(
+      approx._todWindowNote(window),
+      "Imported hourly intervals, May 3, 12:00 AM → Jun 3, 11:59 PM PT. Last cycle is approximate: the previous statement's dates are not known yet, so this is the same number of days as This cycle, ending where it starts."
+    );
+    // The hidden picker label keeps its marker too.
+    assert.match(approx._todRangeControlsHtml(), /<span class="range-label">Last cycle \(approximate\) · /);
+    const exact = panel({ statements: FIXTURE_STATEMENTS });
+    const exactWindow = exact._todAnalysisWindow(exact._resolveTodRange());
+    assert.equal(exact._todWindowNote(exactWindow), "Imported hourly intervals, May 5, 12:00 AM → Jun 3, 11:59 PM PT.");
+  });
+});
+
+describe("Refetching the statements while Last cycle is approximate", () => {
+  function refetchPanel({ statements = [], known = false, answer } = {}) {
+    const p = panel({ statements });
+    p._account.previous_statement_known = known;
+    filtersHost(p);
+    const calls = [];
+    p._hass.callWS = async (msg) => {
+      calls.push(msg);
+      return typeof answer === "function" ? answer(p) : answer;
+    };
+    const redraws = { scope: 0, tod: 0 };
+    p._renderRangeScope = async () => {
+      redraws.scope += 1;
+    };
+    p._renderTod = async () => {
+      redraws.tod += 1;
+    };
+    p._todRangeKey = "last_cycle";
+    return { p, calls, redraws };
+  }
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const freshAccount = (p, fields) => ({ accounts: [{ ...p._account, ...fields }] });
+
+  it("reads the list once the interval since the last read has passed, and redraws when it changed", async () => {
+    const { p, calls, redraws } = refetchPanel({
+      answer: (pp) => freshAccount(pp, { billing_statements: FIXTURE_STATEMENTS, previous_statement_known: true }),
+    });
+    p._statementsFetchedAt = Date.now() - 5 * 60 * 1000 - 1;
+    p._maybeRefreshStatements();
+    await settle();
+    assert.deepEqual(calls, [{ type: "pge_energy/accounts" }]);
+    assert.equal(p._lastCycleBounds().approximate, false);
+    assert.deepEqual(redraws, { scope: 1, tod: 1 });
+  });
+
+  it("no read when Last cycle is exact, or when PGE lists no earlier statement", async () => {
+    for (const setup of [
+      { statements: FIXTURE_STATEMENTS },
+      { statements: [statement("2026-06-04", "2026-07-06")], known: true },
+    ]) {
+      const { p, calls } = refetchPanel(setup);
+      p._statementsFetchedAt = 0;
+      p._maybeRefreshStatements();
+      await settle();
+      assert.deepEqual(calls, []);
+      assert.equal(p._statementsRefreshTimer ?? null, null);
+    }
+  });
+
+  it("at most once per interval: an early call waits for its end", async () => {
+    const { p, calls } = refetchPanel({ answer: (pp) => freshAccount(pp, {}) });
+    p._statementsFetchedAt = Date.now();
+    p._maybeRefreshStatements();
+    p._maybeRefreshStatements();
+    await settle();
+    assert.deepEqual(calls, []);
+    assert.ok(p._statementsRefreshTimer, "a read is scheduled at the end of the interval");
+    clearTimeout(p._statementsRefreshTimer);
+  });
+
+  it("an unchanged list redraws nothing", async () => {
+    const { p, calls, redraws } = refetchPanel({ answer: (pp) => freshAccount(pp, {}) });
+    p._statementsFetchedAt = 0;
+    p._maybeRefreshStatements();
+    await settle();
+    assert.equal(calls.length, 1);
+    assert.deepEqual(redraws, { scope: 0, tod: 0 });
+  });
+
+  it("ignores the answer when the account changed meanwhile", async () => {
+    const { p, redraws } = refetchPanel({
+      answer: (pp) => {
+        const answer = freshAccount(pp, { billing_statements: FIXTURE_STATEMENTS, previous_statement_known: true });
+        pp._accounts.push({ ...pp._account, entry_id: "e2" });
+        pp._activeEntryId = "e2";
+        return answer;
+      },
+    });
+    p._statementsFetchedAt = 0;
+    const changed = await p._refreshStatements();
+    assert.equal(changed, false);
+    assert.equal(p._accounts[0].billing_statements.length, 0);
+    assert.deepEqual(redraws, { scope: 0, tod: 0 });
+  });
+});
+
+describe("The sync message that starts a statement refetch", () => {
+  const base = { entry_id: "e1", status: "idle", last_successful_update: "2026-12-06T08:00:00Z", last_api_error: null, done: 0 };
+  it("a finished poll, a status change or a new error counts; a repeat or progress alone does not", () => {
+    assert.equal(syncStateChanged(undefined, base), false); // the first snapshot
+    assert.equal(syncStateChanged(base, { ...base }), false);
+    assert.equal(syncStateChanged(base, { ...base, done: 5 }), false);
+    assert.equal(syncStateChanged(base, { ...base, last_successful_update: "2026-12-06T12:00:00Z" }), true);
+    assert.equal(syncStateChanged(base, { ...base, status: "complete" }), true);
+    assert.equal(syncStateChanged(base, { ...base, last_api_error: "failed_days=2026-12-05" }), true);
   });
 });

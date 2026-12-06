@@ -700,11 +700,13 @@ export const RANGE_PRESET_LABELS = {
   ytd: "Year to date",
 };
 /**
- * Longest gap, in Pacific calendar days, between the end of the statement
- * before the current one and the current statement's start for Last cycle to
- * still use that statement. A wider gap means a statement in between is not
- * known yet (an older Store, a history walk still under way), so Last cycle
- * falls back to the approximation instead of showing an older statement.
+ * Longest gap, in Pacific calendar days, between the end of the latest stored
+ * statement before the current one and the current statement's start for Last
+ * cycle to still use that statement while the account payload's
+ * `previous_statement_known` is false. A wider gap may hide a statement that is
+ * not recorded yet (an older Store, a history walk still under way), so Last
+ * cycle falls back to the approximation instead of showing an older statement.
+ * Once `previous_statement_known` is true the gap does not matter.
  */
 export const LAST_CYCLE_MAX_GAP_DAYS = 7;
 
@@ -713,57 +715,91 @@ export const LAST_CYCLE_MAX_GAP_DAYS = 7;
  *
  * ``current`` is the current statement (`current_bill_start` / `current_bill_end`).
  * ``statements`` is the account payload's `billing_statements` (`{start, end}`
- * ISO strings, any order). The previous statement is the one with the latest
- * start before the current start. It is used with its own start and end, with
+ * ISO strings, newest first). ``previousKnown`` is the payload's
+ * `previous_statement_known`: the list holds the current statement's
+ * predecessor, or PGE lists none.
+ *
+ * Every instant, stored or current, is first taken to its nearer Pacific
+ * midnight, so one statement written at UTC midnight and at Pacific midnight is
+ * one date. The previous statement is then the stored one with the latest start
+ * before the current start (list order breaks a tie), except that one lying
+ * mostly inside the current statement (more than half of its own Pacific days
+ * at or after the current start: a re-issued or shifted version of the current
+ * statement) is skipped for the next older one. Its own dates are used, with
  * two rules:
  *
  * - It ends after the current start (overlap): the end is cut to the current
- *   start, so Last cycle and This cycle never count the same hours.
+ *   start, so Last cycle and This cycle never count the same day. Every end is
+ *   also kept at or before ``current.start`` as given, so an off-midnight
+ *   current start (a date read as UTC midnight) shares no hour with This cycle
+ *   either; the Usage Day and Month periods take that end to its nearer
+ *   midnight like the This cycle start.
  * - It ends before the current start (gap): the days between belong to neither
- *   statement and are left out, as PGE gives them, while the gap is at most
- *   {@link LAST_CYCLE_MAX_GAP_DAYS}; a wider gap counts as not known.
+ *   statement and are left out, as PGE gives them. While ``previousKnown`` is
+ *   false, a gap over {@link LAST_CYCLE_MAX_GAP_DAYS} days counts as not known.
  *
- * When no previous statement is known, the window is approximate: as many whole
- * Pacific calendar days as the current statement, ending at the current start,
- * on Pacific midnights (each current bound taken to its nearer midnight).
+ * Otherwise the window is approximate: as many whole Pacific days as the
+ * current statement, ending at the current start. ``reason`` says why:
+ * `"none"` when ``previousKnown`` says PGE lists no earlier statement,
+ * `"unknown"` while its dates are not known yet.
  *
  * @param {{start: Date|string, end: Date|string}|null} current
  * @param {Array<{start: string, end: string}>|null|undefined} statements
- * @returns {{start: Date, end: Date, approximate: boolean}|null}
+ * @param {{previousKnown?: boolean}} [options]
+ * @returns {{start: Date, end: Date, approximate: boolean, reason: "none"|"unknown"|null}|null}
  */
-export function lastCycleWindow(current, statements) {
+export function lastCycleWindow(current, statements, { previousKnown = false } = {}) {
   if (!current) return null;
-  const curStart = _asDate(current.start);
-  const curEnd = _asDate(current.end);
+  const rawStart = _asDate(current.start);
+  const rawEnd = _asDate(current.end);
   if (
-    !Number.isFinite(curStart.getTime()) ||
-    !Number.isFinite(curEnd.getTime()) ||
-    curEnd.getTime() <= curStart.getTime()
+    !Number.isFinite(rawStart.getTime()) ||
+    !Number.isFinite(rawEnd.getTime()) ||
+    rawEnd.getTime() <= rawStart.getTime()
   ) {
     return null;
   }
-  let previous = null;
+  const curStart = _nearestPacificMidnight(rawStart);
+  const curYmd = pacificYmd(curStart);
+  const candidates = [];
   for (const row of Array.isArray(statements) ? statements : []) {
     if (!row || typeof row.start !== "string" || typeof row.end !== "string") continue;
-    const start = new Date(row.start);
-    const end = new Date(row.end);
-    if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) continue;
+    const rawRowStart = new Date(row.start);
+    const rawRowEnd = new Date(row.end);
+    if (!Number.isFinite(rawRowStart.getTime()) || !Number.isFinite(rawRowEnd.getTime())) continue;
+    const start = _nearestPacificMidnight(rawRowStart);
+    const end = _nearestPacificMidnight(rawRowEnd);
     if (end.getTime() <= start.getTime()) continue;
     // The current statement itself, or a later one.
     if (start.getTime() >= curStart.getTime()) continue;
-    if (!previous || start.getTime() > previous.start.getTime()) previous = { start, end };
+    candidates.push({ start, end });
   }
+  // Latest start first; the sort is stable, so list order breaks a tie.
+  candidates.sort((a, b) => b.start.getTime() - a.start.getTime());
+  let previous = null;
+  for (const row of candidates) {
+    const days = _ymdDayDiff(pacificYmd(row.start), pacificYmd(row.end));
+    const inside = Math.max(0, _ymdDayDiff(curYmd, pacificYmd(row.end)));
+    if (inside * 2 > days) continue;
+    previous = row;
+    break;
+  }
+  // This cycle starts at ``current.start`` as given; never end after it, so no
+  // hour is in both when that is off midnight (a date read as UTC midnight).
+  const cut = (end) => new Date(Math.min(end.getTime(), curStart.getTime(), rawStart.getTime()));
   if (previous) {
-    const end = previous.end.getTime() > curStart.getTime() ? curStart : previous.end;
-    const gapDays = _ymdDayDiff(pacificYmd(end), pacificYmd(curStart));
-    if (gapDays <= LAST_CYCLE_MAX_GAP_DAYS) {
-      return { start: previous.start, end, approximate: false };
+    const end = cut(previous.end);
+    if (previousKnown || _ymdDayDiff(pacificYmd(previous.end), curYmd) <= LAST_CYCLE_MAX_GAP_DAYS) {
+      return { start: previous.start, end, approximate: false, reason: null };
     }
   }
-  const end = _nearestPacificMidnight(curStart);
-  const endYmd = pacificYmd(end);
-  const days = Math.max(1, _ymdDayDiff(endYmd, pacificYmd(_nearestPacificMidnight(curEnd))));
-  return { start: pacificMidnightUtc(addPacificDays(endYmd, -days)), end, approximate: true };
+  const days = Math.max(1, _ymdDayDiff(curYmd, pacificYmd(_nearestPacificMidnight(rawEnd))));
+  return {
+    start: pacificMidnightUtc(addPacificDays(curYmd, -days)),
+    end: cut(curStart),
+    approximate: true,
+    reason: previousKnown && !previous ? "none" : "unknown",
+  };
 }
 
 /** Cap an end instant so it never includes the incomplete Pacific "today". */

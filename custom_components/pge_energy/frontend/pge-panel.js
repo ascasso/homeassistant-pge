@@ -141,7 +141,25 @@ export function resolveLandingSelector(section) {
   return PANEL_SECTION_ANCHORS[key] || PANEL_SECTION_ANCHORS.glance;
 }
 
+/**
+ * True when a sync message reports a finished step for an entry: its status,
+ * `last_successful_update` or `last_api_error` changed since the previous
+ * message. Progress counters alone do not count. The billing sync runs inside
+ * the poll and the history job, so its results are stored by then.
+ */
+export function syncStateChanged(prior, entry) {
+  if (!prior || !entry) return false;
+  return (
+    entry.status !== prior.status ||
+    entry.last_successful_update !== prior.last_successful_update ||
+    entry.last_api_error !== prior.last_api_error
+  );
+}
+
 const KPI_RECORDER_RETRY_MS = 60 * 1000;
+// Shortest time between two background reads of the account list while Last
+// cycle is approximate (fork issue 189).
+const STATEMENTS_REFRESH_MS = 5 * 60 * 1000;
 /** At a glance sparklines cover this many closed Pacific days. */
 const KPI_SPARK_DAYS = 30;
 
@@ -837,6 +855,12 @@ details.sync-gaps-panel {
   max-width: min(28rem, 46vw);
   padding: 0 2px;
 }
+.filters .range-approx {
+  flex: 0 0 auto;
+  font-size: 0.8rem;
+  color: var(--secondary-text-color);
+  white-space: nowrap;
+}
 .filters .ghost {
   border: 1px solid var(--pge-border);
   background: var(--pge-surface);
@@ -1399,6 +1423,7 @@ details.usage-accounting .usage-accounting-body { padding: 0 0 4px; }
     max-width: 100%;
   }
   .filters .range-label { flex: 1 1 auto; min-width: 0; text-align: center; max-width: none; }
+  .filters .range-approx { flex: 1 1 100%; text-align: center; }
   .filters .range-custom {
     display: grid;
     grid-template-columns: 1fr;
@@ -1871,6 +1896,11 @@ class PgeEnergyPanel extends HTMLElement {
       clearTimeout(this._billPdfLinkTimer);
       this._billPdfLinkTimer = null;
     }
+    if (this._statementsRefreshTimer) {
+      clearTimeout(this._statementsRefreshTimer);
+      this._statementsRefreshTimer = null;
+    }
+    this._statementsRefreshGen = (this._statementsRefreshGen || 0) + 1;
     if (this._onHintOutside) {
       document.removeEventListener("click", this._onHintOutside);
       this._onHintOutside = null;
@@ -1898,12 +1928,15 @@ class PgeEnergyPanel extends HTMLElement {
     try {
       const res = await this._hass.callWS({ type: "pge_energy/accounts" });
       this._accounts = res.accounts || [];
+      // The statement refetch waits its full interval after this read (fork issue 189).
+      this._statementsFetchedAt = Date.now();
       if (!this._activeEntryId && this._accounts.length) {
         this._activeEntryId = this._accounts[0].entry_id;
       }
       this._unsubSync = await this._hass.connection.subscribeMessage(
         (msg) => {
           let refreshGalleries = false;
+          let refreshStatements = false;
           for (const entry of msg.entries || []) {
             const prior = this._syncByEntry[entry.entry_id];
             const seen = !!this._syncObserved[entry.entry_id];
@@ -1916,7 +1949,11 @@ class PgeEnergyPanel extends HTMLElement {
             if (seen && entry.entry_id === this._activeEntryId && finished) {
               refreshGalleries = true;
             }
+            if (seen && entry.entry_id === this._activeEntryId && syncStateChanged(prior, entry)) {
+              refreshStatements = true;
+            }
           }
+          if (refreshStatements) this._maybeRefreshStatements();
           invalidateStatsCache();
           // The panel's own read cache holds data from before this sync too.
           this._clearFetchCache();
@@ -2564,9 +2601,7 @@ class PgeEnergyPanel extends HTMLElement {
       const totalKwh = kwh.off_peak + kwh.mid_peak + kwh.on_peak;
       const importedCost = cost.off_peak + cost.mid_peak + cost.on_peak;
 
-      windowNote = window.capped
-        ? `Newest 60 days of ${this._escape(formatRangeLabel(window.start, window.end))} — long ranges stay capped so hourly totals stay exact.`
-        : `Imported hourly intervals, ${this._escape(formatRangeLabel(window.start, window.end))}.`;
+      windowNote = this._todWindowNote(window);
 
       if (totalKwh > 0) {
         const rows = TOD_PERIODS.map((p) => {
@@ -2788,14 +2823,80 @@ class PgeEnergyPanel extends HTMLElement {
 
   /** Last cycle window from the account's statement periods; see `lastCycleWindow`. */
   _lastCycleBounds(bill = this._billBounds()) {
-    return lastCycleWindow(bill, this._account?.billing_statements);
+    return lastCycleWindow(bill, this._account?.billing_statements, {
+      previousKnown: this._account?.previous_statement_known === true,
+    });
   }
 
-  /** Chip tooltip: says when Last cycle is an approximation. */
+  /** Why an approximate Last cycle is approximate, for its tooltips. */
+  _lastCycleApproxNote(reason) {
+    const why =
+      reason === "none"
+        ? "PGE lists no statement before This cycle"
+        : "the previous statement's dates are not known yet";
+    return `approximate: ${why}, so this is the same number of days as This cycle, ending where it starts`;
+  }
+
+  /** Chip tooltip: says when Last cycle is an approximation, and why. */
   _presetTitle(key) {
     const text = RANGE_PRESET_LABELS[key] || key;
-    if (key !== "last_cycle" || !this._lastCycleBounds()?.approximate) return text;
-    return `${text} (approximate: the previous statement's dates are not known yet, so this is the same number of days as This cycle, ending where it starts)`;
+    const last = key === "last_cycle" ? this._lastCycleBounds() : null;
+    if (!last?.approximate) return text;
+    return `${text} (${this._lastCycleApproxNote(last.reason)})`;
+  }
+
+  /**
+   * After a sync changed the active entry's status, `last_successful_update` or
+   * `last_api_error` (the billing sync runs inside the poll and the history
+   * job, before that message), read the account list again, but only while
+   * Last cycle resolves as approximate because its dates are not known yet,
+   * and at most once per {@link STATEMENTS_REFRESH_MS}: a call inside that
+   * time is moved to its end (fork issue 189). No recorder read.
+   */
+  _maybeRefreshStatements() {
+    const last = this._account ? this._lastCycleBounds() : null;
+    if (!last?.approximate || last.reason !== "unknown") return;
+    const wait = (this._statementsFetchedAt || 0) + STATEMENTS_REFRESH_MS - Date.now();
+    if (wait > 0) {
+      if (!this._statementsRefreshTimer) {
+        this._statementsRefreshTimer = setTimeout(() => {
+          this._statementsRefreshTimer = null;
+          this._maybeRefreshStatements();
+        }, wait);
+      }
+      return;
+    }
+    void this._refreshStatements();
+  }
+
+  /** Read `pge_energy/accounts` and redraw Last cycle when the active account's statements changed. */
+  async _refreshStatements() {
+    const entryId = this._activeEntryId;
+    const gen = (this._statementsRefreshGen = (this._statementsRefreshGen || 0) + 1);
+    this._statementsFetchedAt = Date.now();
+    let res;
+    try {
+      res = await this._hass.callWS({ type: "pge_energy/accounts" });
+    } catch (_err) {
+      return false;
+    }
+    // Another account, a newer read, or the panel left the page meanwhile.
+    if (gen !== this._statementsRefreshGen || entryId !== this._activeEntryId) return false;
+    const fresh = (res?.accounts || []).find((a) => a?.entry_id === entryId);
+    const account = this._account;
+    if (!fresh || !account) return false;
+    const sig = (a) => JSON.stringify([a.billing_statements ?? null, a.previous_statement_known ?? null]);
+    if (sig(fresh) === sig(account)) return false;
+    account.billing_statements = fresh.billing_statements;
+    account.previous_statement_known = fresh.previous_statement_known;
+    if (this._filterControlFocused()) this._filtersDirty = true;
+    else this._renderFilters();
+    if (!this._customRange && this._rangeKey === "last_cycle") void this._renderRangeScope();
+    if (!this._todCustomRange && this._todRangeKey === "last_cycle") {
+      if (this._hostFocused("tod")) this._todDirty = true;
+      else void this._renderTod();
+    }
+    return true;
   }
 
   _basePresetRange(key = this._rangeKey, now = new Date()) {
@@ -2820,6 +2921,7 @@ class PgeEnergyPanel extends HTMLElement {
           period: "day",
           label: "last_cycle",
           approximate: last.approximate,
+          approximateReason: last.reason,
         };
       }
     }
@@ -3102,6 +3204,14 @@ class PgeEnergyPanel extends HTMLElement {
       ? range.end.getTime() < published.getTime()
       : (this._rangeShift || 0) > 0;
     const label = formatRangeLabel(range.start, range.end);
+    // An approximate Last cycle says so next to its dates (fork issue 189); not
+    // for a custom range or a window stepped away from the preset.
+    const approxNote =
+      !this._customRange && !((this._rangeShift || 0) > 0) && this._rangeKey === "last_cycle" && range.approximate
+        ? `<span class="range-approx" title="${this._escape(
+            `Last cycle is ${this._lastCycleApproxNote(range.approximateReason)}`
+          )}">(approximate)</span>`
+        : "";
     const customOpen = !!this._rangeCustomOpen;
     const intervalButtons = ["hour", "day", "month"]
       .map((period) => {
@@ -3140,6 +3250,7 @@ class PgeEnergyPanel extends HTMLElement {
               canStepNewer ? "" : "disabled"
             }>›</button>
           </div>
+          ${approxNote}
           <div class="seg interval" role="group" aria-label="Chart interval">${intervalButtons}</div>
           <button type="button" class="ghost range-custom-toggle" id="range-custom-toggle" aria-expanded="${
             customOpen ? "true" : "false"
@@ -5867,6 +5978,17 @@ class PgeEnergyPanel extends HTMLElement {
       hasCost: seriesCostCoverageComplete(kwhSeries, costSeries),
       window,
     };
+  }
+
+  /** The visible line naming the Time of Day estimate's window (HTML-escaped). */
+  _todWindowNote(window) {
+    const note = window.capped
+      ? `Newest 60 days of ${this._escape(formatRangeLabel(window.start, window.end))} — long ranges stay capped so hourly totals stay exact.`
+      : `Imported hourly intervals, ${this._escape(formatRangeLabel(window.start, window.end))}.`;
+    // The range label in the picker is hidden on Time of Day (`.tod-range
+    // .range-label`), so an approximate Last cycle says so here (fork issue 189).
+    if (!window.approximate || window.key !== "last_cycle") return note;
+    return `${note} Last cycle is ${this._escape(this._lastCycleApproxNote(window.approximateReason))}.`;
   }
 
   _todRangeControlsHtml() {

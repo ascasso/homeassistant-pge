@@ -205,6 +205,13 @@ class ImportStoreData:
     # the current one. Kept by a checkpoint reset: it is billing data, not
     # usage import progress. Missing on older stores until the next billing sync.
     billing_statements: list[dict[str, str]] = field(default_factory=list)
+    # Start (ISO, as the snapshot's bill has it) of the current statement for
+    # which a payment-history walk from the top reached an earlier statement's
+    # BILL row or the real end of the history: the list then holds that
+    # statement's predecessor, or PGE lists none (fork issue 189,
+    # ``billing_statements.previous_statement_known``). Kept by a checkpoint
+    # reset like the list. None on older stores until such a walk runs.
+    billing_statements_known_for: str | None = None
     tip_intervals: list[dict[str, Any]] = field(default_factory=list)
     last_successful_update: str | None = None
     newest_interval: str | None = None
@@ -286,6 +293,11 @@ class ImportStoreData:
             programs_snapshot=_load_dict_snapshot(data, "programs_snapshot"),
             tracker_estimates=_load_dict_snapshot(data, "tracker_estimates"),
             billing_statements=load_statement_periods(data.get("billing_statements")),
+            billing_statements_known_for=(
+                data["billing_statements_known_for"]
+                if isinstance(data.get("billing_statements_known_for"), str)
+                else None
+            ),
             tip_intervals=list(tip_raw) if isinstance(tip_raw, list) else [],
             last_successful_update=data.get("last_successful_update"),
             newest_interval=data.get("newest_interval"),

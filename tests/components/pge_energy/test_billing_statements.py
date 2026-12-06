@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -32,6 +32,8 @@ from custom_components.pge_energy.billing_models import (
 )
 from custom_components.pge_energy.billing_statements import (
     STATEMENT_HISTORY_LIMIT,
+    is_earlier_statement,
+    previous_statement_known,
     record_statement_from_snapshot,
     record_statement_period,
     record_statements_from_ledger,
@@ -204,19 +206,49 @@ def _sync_coordinator(*, include_billing: bool = True) -> MagicMock:
     return coord
 
 
-def _fixture_client(coord: MagicMock, *, ledger_rows: int | None = None) -> PGEBillingApiClient:
-    """A real billing client whose GraphQL answers come from the billing fixtures."""
+def _bill_row(start: str, end: str, *, date: str | None = None) -> dict[str, Any]:
+    """A payment-history ``Bill`` row as PGE sends it (dates as UTC ISO)."""
+    return {
+        "date": f"{date or end}T07:00:00.000Z",
+        "amountPaid": 0,
+        "type": "Bill",
+        "amountDue": 100.0,
+        "kwh": 500,
+        "billingPeriodStartDate": _midnight(start).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+        "billingPeriodEndDate": _midnight(end).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+        "encryptedBillId": "<REDACTED>",
+    }
+
+
+def _fixture_client(
+    coord: MagicMock,
+    *,
+    ledger_rows: int | None = None,
+    rows: list[dict[str, Any]] | None = None,
+    current: tuple[str, str] | None = None,
+) -> PGEBillingApiClient:
+    """A real billing client whose GraphQL answers come from the billing fixtures.
+
+    ``rows`` replaces the payment-history rows (newest first) and ``current``
+    the snapshot bill's start and end.
+    """
     client = PGEBillingApiClient(MagicMock(), coord.auth_manager)
 
     async def _graphql(_query: str, variables: dict[str, Any], _op: str) -> dict[str, Any]:
         if "php" not in variables:
-            return _load("get_account_detail_list.json")
+            detail = copy.deepcopy(_load("get_account_detail_list.json"))
+            if current is not None:
+                bill = detail["getAccountDetailList"]["accounts"][0]["billInfo"]["billDetails"]
+                bill["billingPeriodStartDate"] = _midnight(current[0]).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+                bill["billingPeriodEndDate"] = _midnight(current[1]).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+            return detail
         page = copy.deepcopy(_load("payment_history_page.json"))
         history = page["getAccountDetailList"]["accounts"][0]["paymentHistory"]
-        rows = history["paymentHistoryDetails"][:ledger_rows]
+        all_rows = copy.deepcopy(rows) if rows is not None else history["paymentHistoryDetails"]
+        rows_now = all_rows[:ledger_rows]
         paging = variables["php"]["pagingParams"]
-        history["totalDetailsRecords"] = len(rows)
-        history["paymentHistoryDetails"] = rows[paging["offset"] : paging["offset"] + paging["limit"]]
+        history["totalDetailsRecords"] = len(rows_now)
+        history["paymentHistoryDetails"] = rows_now[paging["offset"] : paging["offset"] + paging["limit"]]
         return page
 
     client._post_graphql = AsyncMock(side_effect=_graphql)
@@ -226,7 +258,7 @@ def _fixture_client(coord: MagicMock, *, ledger_rows: int | None = None) -> PGEB
     return client
 
 
-async def _run_sync(coord: MagicMock, client: PGEBillingApiClient | MagicMock) -> None:
+async def _run_sync(coord: MagicMock, client: PGEBillingApiClient | MagicMock, **kwargs: int) -> None:
     with (
         patch("custom_components.pge_energy.billing_sync.aiohttp_client.async_get_clientsession"),
         patch("custom_components.pge_energy.billing_sync.PGEBillingApiClient", return_value=client),
@@ -239,7 +271,7 @@ async def _run_sync(coord: MagicMock, client: PGEBillingApiClient | MagicMock) -
             new=AsyncMock(return_value=(None, None)),
         ),
     ):
-        await async_run_billing_sync(MagicMock(spec=HomeAssistant), coord)
+        await async_run_billing_sync(MagicMock(spec=HomeAssistant), coord, **kwargs)
 
 
 @pytest.mark.asyncio
@@ -390,3 +422,218 @@ def test_payload_with_one_statement_and_with_none():
     assert account["billing_statements"] == [_period("2026-06-04", "2026-07-06")]
     # Dates only: no amount, bill id or account number in the new field.
     assert set(account["billing_statements"][0]) == {"start", "end"}
+
+
+# -- Precedence for one start (review item 3) ------------------------------
+
+
+def test_rows_in_ledger_order_keep_the_row_nearest_the_top():
+    """Newest first, as PGE serves the history: the top row's end is kept."""
+    store = ImportStoreData(account_key="k")
+    reissued = _bill("2026-05-05", "2026-06-05")  # listed first: nearer the top
+    original = _bill("2026-05-05", "2026-06-04")
+    assert record_statements_from_ledger(store, [reissued, original]) is True
+    assert store.billing_statements == [_period("2026-05-05", "2026-06-05")]
+
+
+def test_settled_starts_are_not_overwritten_by_later_pages():
+    store = ImportStoreData(account_key="k")
+    settled: set[datetime] = set()
+    record_statements_from_ledger(store, [_bill("2026-05-05", "2026-06-05")], settled)
+    # The next page of the same walk re-reads an older row with the same start.
+    assert record_statements_from_ledger(store, [_bill("2026-05-05", "2026-06-04")], settled) is False
+    assert store.billing_statements == [_period("2026-05-05", "2026-06-05")]
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_bill_wins_over_a_ledger_row_with_the_same_start():
+    coord = _sync_coordinator()
+    rows = [_bill_row("2026-06-04", "2026-07-05"), *_load_rows()[1:]]  # the snapshot says 07-06
+    await _run_sync(coord, _fixture_client(coord, rows=rows))
+    assert coord.import_store.billing_statements[0] == _period("2026-06-04", "2026-07-06")
+
+
+@pytest.mark.asyncio
+async def test_a_same_start_pair_split_across_two_pages_keeps_the_top_row():
+    coord = _sync_coordinator()
+    rows = [
+        _bill_row("2026-06-04", "2026-07-06", date="2026-07-13"),
+        _bill_row("2026-05-05", "2026-06-05", date="2026-06-10"),  # re-issued, last row of page 0
+        _bill_row("2026-05-05", "2026-06-04", date="2026-06-04"),  # original, first row of page 1
+        _bill_row("2026-04-15", "2026-05-05", date="2026-05-05"),
+    ]
+    await _run_sync(coord, _fixture_client(coord, rows=rows), page_limit=2)
+    assert coord.import_store.billing_statements[:2] == [
+        _period("2026-06-04", "2026-07-06"),
+        _period("2026-05-05", "2026-06-05"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_is_recorded_when_the_walk_fails():
+    coord = _sync_coordinator()
+    # Recorded earlier from a ledger row with another end.
+    coord.import_store.billing_statements = [_period("2026-06-04", "2026-07-05")]
+    client = _fixture_client(coord)
+    client.fetch_payment_history_page = AsyncMock(side_effect=PGEGraphQLError("history down"))
+    await _run_sync(coord, client)
+    assert coord.billing_freshness.last_error
+    assert coord.import_store.billing_statements == [_period("2026-06-04", "2026-07-06")]
+
+
+def _load_rows() -> list[dict[str, Any]]:
+    page = _load("payment_history_page.json")
+    return list(page["getAccountDetailList"]["accounts"][0]["paymentHistory"]["paymentHistoryDetails"])
+
+
+# -- Whether the previous statement is known (review item 1) -----------------
+
+
+def test_is_earlier_statement():
+    current = _midnight("2026-06-04")
+    assert is_earlier_statement(_midnight("2026-05-05"), _midnight("2026-06-04"), current)
+    # The same date written at UTC midnight is not earlier.
+    utc = datetime(2026, 6, 4, tzinfo=UTC)
+    assert not is_earlier_statement(utc, datetime(2026, 7, 6, tzinfo=UTC), current)
+    # A version of the current statement that starts a day earlier lies mostly after the current start.
+    assert not is_earlier_statement(current - timedelta(days=1), _midnight("2026-07-06"), current)
+    # A one-day overlap and a short earlier statement still count.
+    assert is_earlier_statement(_midnight("2026-05-05"), _midnight("2026-06-05"), current)
+    assert is_earlier_statement(_midnight("2026-05-29"), _midnight("2026-06-04"), current)
+
+
+@pytest.mark.asyncio
+async def test_a_first_walk_from_the_top_knows_the_previous_statement():
+    coord = _sync_coordinator()
+    await _run_sync(coord, _fixture_client(coord))
+    assert coord.import_store.billing_statements_known_for == _midnight("2026-06-04").isoformat()
+    assert previous_statement_known(coord.import_store, coord.account_snapshot) is True
+
+
+@pytest.mark.asyncio
+async def test_a_new_account_with_no_earlier_statement_is_known():
+    coord = _sync_coordinator()
+    # The ledger holds the current bill and a payment: the walk reaches the end.
+    await _run_sync(coord, _fixture_client(coord, ledger_rows=2))
+    assert coord.import_store.billing_statements == [_period("2026-06-04", "2026-07-06")]
+    assert previous_statement_known(coord.import_store, coord.account_snapshot) is True
+
+
+def _older_store(**fields: Any) -> ImportStoreData:
+    """An import Store written before fork issue 189 (no statement fields)."""
+    raw = ImportStoreData(account_key="keykeykeykeykeyk").to_dict()
+    del raw["billing_statements"]
+    del raw["billing_statements_known_for"]
+    raw.update(fields)
+    return ImportStoreData.from_dict(raw)
+
+
+@pytest.mark.asyncio
+async def test_an_upgraded_install_with_a_complete_walk_learns_the_previous_statement_in_one_sync():
+    coord = _sync_coordinator()
+    coord.import_store = _older_store(
+        billing_history_complete=True, billing_history_offset=15, billing_history_total=15
+    )
+    assert coord.import_store.billing_statements_known_for is None
+    await _run_sync(coord, _fixture_client(coord))
+    # Only the newest page is refreshed, and it holds the previous statement.
+    assert coord.import_store.billing_statements[:2] == FIXTURE_STATEMENTS[:2]
+    assert previous_statement_known(coord.import_store, coord.account_snapshot) is True
+
+
+@pytest.mark.asyncio
+async def test_an_upgraded_install_with_a_walk_deep_in_the_history_waits_for_the_top():
+    coord = _sync_coordinator()
+    coord.import_store = _older_store(billing_history_complete=False, billing_history_offset=6)
+    await _run_sync(coord, _fixture_client(coord))
+    store = coord.import_store
+    # The walk resumed at offset 6 and finished: the previous statement (row 2) was never read.
+    assert store.billing_history_complete is True
+    assert _period("2026-05-05", "2026-06-04") not in store.billing_statements
+    assert previous_statement_known(store, coord.account_snapshot) is False
+    # The next sync refreshes the newest page.
+    await _run_sync(coord, _fixture_client(coord))
+    assert store.billing_statements[:2] == FIXTURE_STATEMENTS[:2]
+    assert previous_statement_known(store, coord.account_snapshot) is True
+
+
+@pytest.mark.asyncio
+async def test_a_newest_page_without_an_earlier_bill_does_not_make_it_known():
+    coord = _sync_coordinator()
+    coord.import_store.billing_history_complete = True
+    # The refresh reads two rows: the current bill and a payment; more follow.
+    await _run_sync(coord, _fixture_client(coord), page_limit=2)
+    assert previous_statement_known(coord.import_store, coord.account_snapshot) is False
+
+
+@pytest.mark.asyncio
+async def test_a_new_current_statement_is_known_after_the_same_sync_and_never_flaps():
+    coord = _sync_coordinator()
+    await _run_sync(coord, _fixture_client(coord))
+    assert previous_statement_known(coord.import_store, coord.account_snapshot) is True
+    # PGE issues the next statement: the same sync reads it and the newest page.
+    rows = [_bill_row("2026-07-06", "2026-08-05"), *_load_rows()]
+    for _ in range(2):
+        await _run_sync(coord, _fixture_client(coord, rows=rows, current=("2026-07-06", "2026-08-05")))
+        assert coord.import_store.billing_statements[:2] == [
+            _period("2026-07-06", "2026-08-05"),
+            _period("2026-06-04", "2026-07-06"),
+        ]
+        assert previous_statement_known(coord.import_store, coord.account_snapshot) is True
+
+
+@pytest.mark.asyncio
+async def test_a_new_current_statement_with_the_walk_deep_in_the_history_is_not_known():
+    coord = _sync_coordinator()
+    coord.import_store.billing_statements_known_for = _midnight("2026-05-05").isoformat()
+    coord.import_store.billing_history_offset = 6
+    await _run_sync(coord, _fixture_client(coord))
+    assert previous_statement_known(coord.import_store, coord.account_snapshot) is False
+
+
+@pytest.mark.asyncio
+async def test_the_empty_page_rule_does_not_make_it_known():
+    coord = _sync_coordinator()
+    coord.import_store.billing_history_empty_runs = 2  # the third empty run gives up
+    client = _fixture_client(coord, rows=[])
+    real = client._post_graphql.side_effect
+
+    async def _overstated(query: str, variables: dict[str, Any], op: str) -> dict[str, Any]:
+        page = await real(query, variables, op)
+        if "php" in variables:
+            page["getAccountDetailList"]["accounts"][0]["paymentHistory"]["totalDetailsRecords"] = 9
+        return page
+
+    client._post_graphql = AsyncMock(side_effect=_overstated)
+    await _run_sync(coord, client)
+    assert coord.import_store.billing_history_complete is True
+    assert previous_statement_known(coord.import_store, coord.account_snapshot) is False
+
+
+def test_payload_flag_follows_the_store_and_billing():
+    hass = _spec_hass()
+    coord = _payload_coordinator(hass)
+    snapshot = AccountSnapshot(
+        account_number="1234567890",
+        bill=BillDetails(period_start=_midnight("2026-06-04"), period_end=_midnight("2026-07-06")),
+    )
+    coord.account_snapshot = snapshot
+    assert _account_payload(hass, coord)["previous_statement_known"] is False
+    coord.import_store.billing_statements_known_for = _midnight("2026-06-04").isoformat()
+    hass = _spec_hass()
+    assert _account_payload(hass, coord)["previous_statement_known"] is True
+    # Billing turned off: no statements and nothing known.
+    hass = _spec_hass()
+    coord_off = _payload_coordinator(hass, include_billing=False)
+    coord_off.account_snapshot = snapshot
+    coord_off.import_store.billing_statements_known_for = _midnight("2026-06-04").isoformat()
+    assert _account_payload(hass, coord_off)["previous_statement_known"] is False
+
+
+def test_the_known_marker_survives_a_store_round_trip_and_an_older_store_loads_none():
+    store = ImportStoreData(account_key="k", billing_statements_known_for=_midnight("2026-06-04").isoformat())
+    assert ImportStoreData.from_dict(store.to_dict()).billing_statements_known_for == store.billing_statements_known_for
+    assert _older_store().billing_statements_known_for is None
+    raw = store.to_dict()
+    raw["billing_statements_known_for"] = 12
+    assert ImportStoreData.from_dict(raw).billing_statements_known_for is None

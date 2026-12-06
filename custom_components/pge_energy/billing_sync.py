@@ -23,7 +23,12 @@ from .billing_models import (
     NetMeteringSnapshot,
     RateCompareSnapshot,
 )
-from .billing_statements import record_statement_from_snapshot, record_statements_from_ledger
+from .billing_statements import (
+    mark_previous_statement_known,
+    page_reaches_previous,
+    record_statement_from_snapshot,
+    record_statements_from_ledger,
+)
 from .billing_statistics import (
     _floor_hour,
     async_import_billing_snapshot,
@@ -115,6 +120,7 @@ async def async_run_billing_sync(
                 encrypted_person_id=encrypted_person_id,
                 page_limit=page_limit,
                 max_pages=max_pages,
+                current_bill_start=snapshot.bill.period_start if snapshot.bill is not None else None,
             )
         else:
             _LOGGER.debug("Skipping ledger paging — encrypted account/person id missing")
@@ -360,6 +366,7 @@ async def _async_page_ledger(
     encrypted_person_id: str,
     page_limit: int,
     max_pages: int,
+    current_bill_start: datetime | None = None,
 ) -> None:
     """Import ledger rows a whole UTC hour at a time, checkpointing after each import.
 
@@ -395,6 +402,14 @@ async def _async_page_ledger(
     cannot keep the history open forever. A run that imports rows or reaches
     the end resets the count. An empty response to a completed history's
     refresh changes nothing.
+
+    Statement dates (fork issue 189): the ``BILL`` rows of every response are
+    recorded top row first, with one set of settled starts for the whole walk
+    that begins with ``current_bill_start`` (the snapshot's current bill, which
+    the caller recorded first), so the snapshot and the row nearest the top of
+    the history win their start. A walk that began at offset 0 marks the
+    predecessor of ``current_bill_start`` known once a response holds an
+    earlier statement's row or the feed really ends (not the empty-page rule).
     """
     store = coordinator.import_store
     account_key = coordinator.account_key
@@ -404,6 +419,9 @@ async def _async_page_ledger(
     offset = 0 if already_complete else max(0, store.billing_history_offset)
     requests = 0
     pending: list[LedgerEvent] = []
+    # Statement starts settled in this walk: the snapshot's bill wins its start.
+    settled_starts: set[datetime] = {current_bill_start} if current_bill_start is not None else set()
+    from_top = offset == 0 and current_bill_start is not None
 
     while requests < max_pages:
         page = await client.fetch_payment_history_page(
@@ -418,7 +436,10 @@ async def _async_page_ledger(
         store.billing_history_total = total
         # Only the dates are recorded, so a row's hour batching does not matter
         # here (fork issue 189). The sync's save writes them.
-        record_statements_from_ledger(store, events)
+        record_statements_from_ledger(store, events, settled_starts)
+        if from_top and current_bill_start is not None and page_reaches_previous(events, current_bill_start):
+            mark_previous_statement_known(store, current_bill_start)
+            from_top = False
         _set_phase(
             coordinator,
             SYNC_PHASE_BILLING_HISTORY,
@@ -450,6 +471,10 @@ async def _async_page_ledger(
             )
             gave_up = True
         reached_end = gave_up or offset + row_count >= total
+        if from_top and current_bill_start is not None and not gave_up and reached_end:
+            # The whole feed from the top was read: PGE lists no earlier statement.
+            mark_previous_statement_known(store, current_bill_start)
+            from_top = False
         if reached_end:
             cut = len(batch)
             next_offset = offset + row_count

@@ -13,7 +13,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 
 from .bill_pdf_view import retained_bill_pdf_url
-from .billing_statements import statement_periods_payload
+from .billing_statements import previous_statement_known, statement_periods_payload
 from .const import (
     BILL_PDF_SIGNED_URL_TTL,
     BINARY_UNIQUE_AUTOPAY,
@@ -301,6 +301,13 @@ def _account_payload(hass: HomeAssistant, entry_id: str, coordinator: PGECoordin
         # Statement periods for the Last cycle preset, newest first (fork issue
         # 189). Empty with billing import off, like the bill sensors.
         "billing_statements": statement_periods_payload(coordinator.import_store) if include_billing else [],
+        # True when the list holds the current statement's predecessor, or PGE
+        # lists none before it; False while that is not known (fork issue 189).
+        "previous_statement_known": (
+            previous_statement_known(coordinator.import_store, coordinator.account_snapshot)
+            if include_billing
+            else False
+        ),
         "tod": _tod_payload(coordinator),
         "entity_ids": _entity_ids(hass, account_key),
     }

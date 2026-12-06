@@ -504,10 +504,15 @@ FIXTURE_LAST_TWO_STATEMENTS = [
 
 
 def _panel_statements(hass: HomeAssistant) -> list[dict[str, str]]:
-    """``billing_statements`` of the one account in the panel's ``pge_energy/accounts`` answer."""
+    """``billing_statements`` of the one account in the panel's ``pge_energy/accounts`` answer.
+
+    The billing sync walked the history from its top, so the answer also says
+    the list holds the previous statement (``previous_statement_known``).
+    """
     connection = MagicMock()
     websocket_accounts(hass, connection, {"id": 1, "type": f"{DOMAIN}/accounts"})
     (account,) = connection.send_result.call_args.args[1]["accounts"]
+    assert account["previous_statement_known"] is True
     return account["billing_statements"]
 
 
