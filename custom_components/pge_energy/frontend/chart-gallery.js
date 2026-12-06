@@ -19,6 +19,7 @@ import {
   billingDataEnd,
   estimatePlanCostSeries,
   fetchStatisticSeries,
+  isSecondRepeatedPacificHour,
   pacificParts,
   pacificMidnightUtc,
   pacificYmd,
@@ -98,8 +99,10 @@ function expectedHourlySamples(ymd) {
 
 /**
  * True when every hour of the Pacific day has a sample. PGE sends the repeated
- * 01:00 hour of the fall-back day once, so its second occurrence is optional.
- * Counts distinct hour starts, so a duplicated sample fills no other hour.
+ * 01:00 hour of the fall-back day once, so its second occurrence is optional
+ * (`isSecondRepeatedPacificHour`, the rule `estimatePlanCostSeries` and
+ * `overnightFloorDays` share). Counts distinct hour starts, so a duplicated
+ * sample fills no other hour.
  */
 export function pacificDayHasAllHours(samples, ymd) {
   const start = pacificMidnightUtc(ymd).getTime();
@@ -110,12 +113,9 @@ export function pacificDayHasAllHours(samples, ymd) {
     const ms = sample.ts < 1e12 ? sample.ts * 1000 : sample.ts;
     seen.add(Math.floor((ms - start) / 3600000));
   }
-  let previousHour = null;
   for (let slot = 0; slot < slots; slot++) {
-    const hour = pacificParts(new Date(start + slot * 3600000)).hour;
-    const repeated = hour === previousHour;
-    previousHour = hour;
-    if (!repeated && !seen.has(slot)) return false;
+    if (seen.has(slot)) continue;
+    if (!isSecondRepeatedPacificHour(new Date(start + slot * 3600000))) return false;
   }
   return true;
 }
