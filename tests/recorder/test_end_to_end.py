@@ -809,6 +809,71 @@ async def test_unload_and_reload_from_stored_state(e2e: EndToEnd, caplog: pytest
     await async_wait_recording_done(hass)
 
 
+async def test_poll_after_a_history_sync_imports_while_the_next_sync_runs(
+    e2e: EndToEnd, freezer: FrozenDateTimeFactory, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fork issue 178: polls armed by a finished history sync must not be taken for that run.
+
+    The set-up sync's last act is a refresh request that arms the interval
+    polls. Home Assistant copies the caller's context into those timers, so
+    unless the run unbinds its generation first, every later poll carries it. A
+    second run (held open here) moves the generation on, and each poll would
+    then defer its correction import until that run ends.
+    """
+    hass, backend, coordinator = e2e.hass, e2e.backend, e2e.coordinator
+    # The refresh the set-up sync asked for fell inside the reload breaker and
+    # waits for it to open; it arms the poll chain once it ran.
+    freezer.tick(timedelta(seconds=62))
+    await _settle(hass)
+    assert coordinator.update_interval is not None
+    interval = coordinator.update_interval
+
+    # Hold the second history sync open: it ends only when the test says so.
+    release = asyncio.Event()
+
+    async def _held_backfill(*_args: Any, **_kwargs: Any) -> None:
+        await release.wait()
+
+    monkeypatch.setattr(pge_init, "async_backfill_range", _held_backfill)
+    generation = coordinator.backfill_generation
+    await e2e.call(
+        "backfill",
+        {
+            "entry_id": e2e.entry.entry_id,
+            "start_date": "2026-07-14T07:00:00+00:00",
+            "end_date": "2026-07-16T06:59:59+00:00",
+        },
+    )
+    assert coordinator.backfill_generation == generation + 1
+    assert coordinator.backfill_in_progress
+    try:
+        hourly_before = len(backend.usage_requests("HOURLY"))
+        updated_before = coordinator.freshness.last_successful_update
+        freezer.tick(interval + timedelta(minutes=1))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done()
+        # Wait for the poll to end, in success or in a soft failure.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 15
+        while loop.time() < deadline:
+            await asyncio.sleep(0.05)
+            await hass.async_block_till_done()
+            freshness = coordinator.freshness
+            if freshness.last_successful_update != updated_before or freshness.last_api_error is not None:
+                break
+        # The poll fetched the correction window 07-20..07-22 and imported it.
+        assert len(backend.usage_requests("HOURLY")) == hourly_before + 3
+        await async_wait_recording_done(hass)
+        assert "correction import deferred" not in caplog.text
+        freshness = coordinator.freshness
+        assert freshness.last_api_error is None
+        assert freshness.last_successful_update != updated_before
+        assert coordinator.backfill_in_progress  # the run was still going
+    finally:
+        release.set()
+    await _settle(hass)
+
+
 async def test_open_panel_subscription_follows_an_entry_reload(e2e: EndToEnd) -> None:
     """Fork issue 107: the subscription moves to the coordinator of a reloaded entry."""
     hass, entry = e2e.hass, e2e.entry
