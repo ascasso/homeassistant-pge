@@ -13,6 +13,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 
 from .bill_pdf_view import retained_bill_pdf_url
+from .billing_statements import statement_periods_payload
 from .const import (
     BILL_PDF_SIGNED_URL_TTL,
     BINARY_UNIQUE_AUTOPAY,
@@ -264,6 +265,7 @@ def _account_payload(hass: HomeAssistant, entry_id: str, coordinator: PGECoordin
     account_key = entry.data.get(CONF_ACCOUNT_KEY) or coordinator.account_key
     account_id = entry.data.get(CONF_ACCOUNT_ID) or coordinator.account_id
     device = async_device_for_entry(hass, entry_id, account_key)
+    include_billing = bool(get_entry_option(entry, CONF_INCLUDE_BILLING, DEFAULT_INCLUDE_BILLING))
     return {
         "entry_id": entry_id,
         "title": entry.title,
@@ -271,7 +273,7 @@ def _account_payload(hass: HomeAssistant, entry_id: str, coordinator: PGECoordin
         "account_key": account_key,
         "device_id": device.id if device is not None else None,
         "options": {
-            "include_billing": bool(get_entry_option(entry, CONF_INCLUDE_BILLING, DEFAULT_INCLUDE_BILLING)),
+            "include_billing": include_billing,
             "include_cost": bool(get_entry_option(entry, CONF_INCLUDE_COST, DEFAULT_INCLUDE_COST)),
             "include_diagnostics": bool(get_entry_option(entry, CONF_INCLUDE_DIAGNOSTICS, DEFAULT_INCLUDE_DIAGNOSTICS)),
             "auto_backfill": bool(get_entry_option(entry, CONF_AUTO_BACKFILL, DEFAULT_AUTO_BACKFILL)),
@@ -296,6 +298,9 @@ def _account_payload(hass: HomeAssistant, entry_id: str, coordinator: PGECoordin
         },
         "statistic_ids": _statistic_ids(account_key),
         "bill_pdf": dict(coordinator.bill_pdf_summary or {}),
+        # Statement periods for the Last cycle preset, newest first (fork issue
+        # 189). Empty with billing import off, like the bill sensors.
+        "billing_statements": statement_periods_payload(coordinator.import_store) if include_billing else [],
         "tod": _tod_payload(coordinator),
         "entity_ids": _entity_ids(hass, account_key),
     }

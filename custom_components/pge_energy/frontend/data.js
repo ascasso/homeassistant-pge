@@ -699,6 +699,73 @@ export const RANGE_PRESET_LABELS = {
   "12mo": "12 months",
   ytd: "Year to date",
 };
+/**
+ * Longest gap, in Pacific calendar days, between the end of the statement
+ * before the current one and the current statement's start for Last cycle to
+ * still use that statement. A wider gap means a statement in between is not
+ * known yet (an older Store, a history walk still under way), so Last cycle
+ * falls back to the approximation instead of showing an older statement.
+ */
+export const LAST_CYCLE_MAX_GAP_DAYS = 7;
+
+/**
+ * The Last cycle window: the statement before the current one (fork issue 189).
+ *
+ * ``current`` is the current statement (`current_bill_start` / `current_bill_end`).
+ * ``statements`` is the account payload's `billing_statements` (`{start, end}`
+ * ISO strings, any order). The previous statement is the one with the latest
+ * start before the current start. It is used with its own start and end, with
+ * two rules:
+ *
+ * - It ends after the current start (overlap): the end is cut to the current
+ *   start, so Last cycle and This cycle never count the same hours.
+ * - It ends before the current start (gap): the days between belong to neither
+ *   statement and are left out, as PGE gives them, while the gap is at most
+ *   {@link LAST_CYCLE_MAX_GAP_DAYS}; a wider gap counts as not known.
+ *
+ * When no previous statement is known, the window is approximate: as many whole
+ * Pacific calendar days as the current statement, ending at the current start,
+ * on Pacific midnights (each current bound taken to its nearer midnight).
+ *
+ * @param {{start: Date|string, end: Date|string}|null} current
+ * @param {Array<{start: string, end: string}>|null|undefined} statements
+ * @returns {{start: Date, end: Date, approximate: boolean}|null}
+ */
+export function lastCycleWindow(current, statements) {
+  if (!current) return null;
+  const curStart = _asDate(current.start);
+  const curEnd = _asDate(current.end);
+  if (
+    !Number.isFinite(curStart.getTime()) ||
+    !Number.isFinite(curEnd.getTime()) ||
+    curEnd.getTime() <= curStart.getTime()
+  ) {
+    return null;
+  }
+  let previous = null;
+  for (const row of Array.isArray(statements) ? statements : []) {
+    if (!row || typeof row.start !== "string" || typeof row.end !== "string") continue;
+    const start = new Date(row.start);
+    const end = new Date(row.end);
+    if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) continue;
+    if (end.getTime() <= start.getTime()) continue;
+    // The current statement itself, or a later one.
+    if (start.getTime() >= curStart.getTime()) continue;
+    if (!previous || start.getTime() > previous.start.getTime()) previous = { start, end };
+  }
+  if (previous) {
+    const end = previous.end.getTime() > curStart.getTime() ? curStart : previous.end;
+    const gapDays = _ymdDayDiff(pacificYmd(end), pacificYmd(curStart));
+    if (gapDays <= LAST_CYCLE_MAX_GAP_DAYS) {
+      return { start: previous.start, end, approximate: false };
+    }
+  }
+  const end = _nearestPacificMidnight(curStart);
+  const endYmd = pacificYmd(end);
+  const days = Math.max(1, _ymdDayDiff(endYmd, pacificYmd(_nearestPacificMidnight(curEnd))));
+  return { start: pacificMidnightUtc(addPacificDays(endYmd, -days)), end, approximate: true };
+}
+
 /** Cap an end instant so it never includes the incomplete Pacific "today". */
 export function clampToPublishedEnd(end, now = new Date()) {
   const published = publishedDataEnd(now);

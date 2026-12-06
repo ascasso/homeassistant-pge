@@ -968,6 +968,7 @@ _KEPT_FIELDS = {
     "account_snapshot",
     "programs_snapshot",
     "tracker_estimates",
+    "billing_statements",
     "tip_intervals",
     "last_successful_update",
     "newest_interval",

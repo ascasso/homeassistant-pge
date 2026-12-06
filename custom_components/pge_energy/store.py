@@ -14,6 +14,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
 from .bill_pdf_models import BillPdfIndexEntry
+from .billing_statements import load_statement_periods
 from .const import (
     COARSE_TIER_DAILY,
     COARSE_TIER_MONTHLY,
@@ -198,6 +199,12 @@ class ImportStoreData:
     account_snapshot: dict[str, Any] | None = None
     programs_snapshot: dict[str, Any] | None = None
     tracker_estimates: dict[str, Any] | None = None
+    # Start and end (UTC ISO) of the newest statements, newest start first,
+    # from the account snapshot's bill and the payment history's BILL rows
+    # (fork issue 189). The panel's Last cycle preset is the statement before
+    # the current one. Kept by a checkpoint reset: it is billing data, not
+    # usage import progress. Missing on older stores until the next billing sync.
+    billing_statements: list[dict[str, str]] = field(default_factory=list)
     tip_intervals: list[dict[str, Any]] = field(default_factory=list)
     last_successful_update: str | None = None
     newest_interval: str | None = None
@@ -278,6 +285,7 @@ class ImportStoreData:
             account_snapshot=_load_dict_snapshot(data, "account_snapshot"),
             programs_snapshot=_load_dict_snapshot(data, "programs_snapshot"),
             tracker_estimates=_load_dict_snapshot(data, "tracker_estimates"),
+            billing_statements=load_statement_periods(data.get("billing_statements")),
             tip_intervals=list(tip_raw) if isinstance(tip_raw, list) else [],
             last_successful_update=data.get("last_successful_update"),
             newest_interval=data.get("newest_interval"),

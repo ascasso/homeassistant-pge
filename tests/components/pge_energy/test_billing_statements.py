@@ -1,0 +1,392 @@
+"""Statement periods for the panel's Last cycle preset (fork issue 189).
+
+The billing sync records each statement's start and end in the import Store
+(``billing_statements``); the websocket account payload hands them to the
+panel, which takes the statement before the current one as Last cycle.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
+
+import pytest
+from homeassistant.core import HomeAssistant
+
+from custom_components.pge_energy import store as store_mod
+from custom_components.pge_energy.billing_api import PGEBillingApiClient
+from custom_components.pge_energy.billing_models import (
+    AccountSnapshot,
+    BillDetails,
+    BillingFreshness,
+    EnergyTrackerEstimates,
+    LedgerEvent,
+    LedgerEventType,
+    ProgramsSnapshot,
+)
+from custom_components.pge_energy.billing_statements import (
+    STATEMENT_HISTORY_LIMIT,
+    record_statement_from_snapshot,
+    record_statement_period,
+    record_statements_from_ledger,
+    statement_periods_payload,
+)
+from custom_components.pge_energy.billing_sync import async_run_billing_sync
+from custom_components.pge_energy.const import CONF_ACCOUNT_ID, CONF_ACCOUNT_KEY, CONF_INCLUDE_BILLING, DOMAIN
+from custom_components.pge_energy.coordinator import PGECoordinator
+from custom_components.pge_energy.exceptions import PGEConnectionError, PGEGraphQLError
+from custom_components.pge_energy.store import ImportStoreData, async_load_import_state, async_save_import_state
+from custom_components.pge_energy.websocket import websocket_accounts
+from tests.loaded_entries import add_loaded_entry
+
+FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "billing"
+PACIFIC = ZoneInfo("America/Los_Angeles")
+
+
+def _load(name: str) -> dict[str, Any]:
+    return json.loads((FIXTURES / name).read_text())
+
+
+def _midnight(ymd: str) -> datetime:
+    """UTC instant of Pacific midnight on ``ymd``."""
+    year, month, day = (int(part) for part in ymd.split("-"))
+    return datetime(year, month, day, tzinfo=PACIFIC).astimezone(UTC)
+
+
+def _period(start: str, end: str) -> dict[str, str]:
+    return {"start": _midnight(start).isoformat(), "end": _midnight(end).isoformat()}
+
+
+def _bill(start: str, end: str, *, amount: float = 100.0) -> LedgerEvent:
+    return LedgerEvent(
+        event_type=LedgerEventType.BILL,
+        date=_midnight(end),
+        amount_due=amount,
+        period_start=_midnight(start),
+        period_end=_midnight(end),
+    )
+
+
+# Every BILL row of tests/fixtures/billing/payment_history_page.json, newest first.
+FIXTURE_STATEMENTS = [
+    _period("2026-06-04", "2026-07-06"),
+    _period("2026-05-05", "2026-06-04"),
+    _period("2026-04-15", "2026-05-05"),
+    _period("2026-03-06", "2026-04-06"),
+    _period("2026-02-05", "2026-03-06"),
+    _period("2026-01-06", "2026-02-05"),
+    _period("2025-12-04", "2026-01-06"),
+    _period("2025-11-03", "2025-12-04"),
+]
+
+
+# -- Recording ------------------------------------------------------------
+
+
+def test_record_keeps_newest_start_first_and_replaces_a_corrected_end():
+    store = ImportStoreData(account_key="k")
+    assert record_statement_period(store, _midnight("2026-05-05"), _midnight("2026-06-04")) is True
+    assert record_statement_period(store, _midnight("2026-06-04"), _midnight("2026-07-06")) is True
+    assert store.billing_statements == [_period("2026-06-04", "2026-07-06"), _period("2026-05-05", "2026-06-04")]
+    # The same dates again change nothing.
+    assert record_statement_period(store, _midnight("2026-06-04"), _midnight("2026-07-06")) is False
+    # A corrected statement with the same start replaces the end, not a second entry.
+    assert record_statement_period(store, _midnight("2026-06-04"), _midnight("2026-07-07")) is True
+    assert store.billing_statements == [_period("2026-06-04", "2026-07-07"), _period("2026-05-05", "2026-06-04")]
+
+
+def test_record_keeps_only_the_newest_statements():
+    store = ImportStoreData(account_key="k")
+    for year in (2025, 2026):
+        for month in range(1, 13):
+            start = datetime(year, month, 1, 8, tzinfo=UTC)
+            record_statement_period(store, start, start.replace(day=20))
+    assert len(store.billing_statements) == STATEMENT_HISTORY_LIMIT
+    assert store.billing_statements[0]["start"] == datetime(2026, 12, 1, 8, tzinfo=UTC).isoformat()
+    assert store.billing_statements[-1]["start"] == datetime(2025, 12, 1, 8, tzinfo=UTC).isoformat()
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        (None, datetime(2026, 6, 4, 7, tzinfo=UTC)),
+        (datetime(2026, 5, 5, 7, tzinfo=UTC), None),
+        (datetime(2026, 5, 5, 7), datetime(2026, 6, 4, 7)),  # no time zone
+        (datetime(2026, 6, 4, 7, tzinfo=UTC), datetime(2026, 6, 4, 7, tzinfo=UTC)),  # empty
+        (datetime(2026, 6, 4, 7, tzinfo=UTC), datetime(2026, 5, 5, 7, tzinfo=UTC)),  # reversed
+    ],
+)
+def test_record_refuses_a_period_without_two_ordered_aware_dates(start, end):
+    store = ImportStoreData(account_key="k")
+    assert record_statement_period(store, start, end) is False
+    assert store.billing_statements == []
+
+
+def test_ledger_records_bill_rows_only_and_a_zero_dollar_statement_counts():
+    store = ImportStoreData(account_key="k")
+    payment = LedgerEvent(
+        event_type=LedgerEventType.PAYMENT,
+        date=_midnight("2026-06-30"),
+        amount_paid=293.01,
+        period_start=_midnight("2026-06-10"),
+        period_end=_midnight("2026-06-20"),
+    )
+    no_dates = LedgerEvent(event_type=LedgerEventType.BILL, date=_midnight("2026-04-01"), amount_due=5.0)
+    zero = _bill("2026-05-05", "2026-06-04", amount=0.0)
+    assert record_statements_from_ledger(store, [payment, no_dates, zero]) is True
+    assert store.billing_statements == [_period("2026-05-05", "2026-06-04")]
+
+
+def test_snapshot_without_a_bill_records_nothing():
+    store = ImportStoreData(account_key="k")
+    assert record_statement_from_snapshot(store, None) is False
+    assert record_statement_from_snapshot(store, AccountSnapshot(account_number="1")) is False
+    assert store.billing_statements == []
+
+
+def test_a_store_without_the_field_or_with_bad_entries_loads():
+    raw = ImportStoreData(account_key="k").to_dict()
+    del raw["billing_statements"]
+    assert ImportStoreData.from_dict(raw).billing_statements == []
+    raw["billing_statements"] = [
+        "junk",
+        {"start": "2026-06-04T07:00:00+00:00"},
+        {"start": "2026-06-04T07:00:00", "end": "2026-07-06T07:00:00"},  # naive
+        {"start": "2026-07-06T07:00:00+00:00", "end": "2026-06-04T07:00:00+00:00"},  # reversed
+        {"start": "not a date", "end": "2026-07-06T07:00:00+00:00"},
+        _period("2026-05-05", "2026-06-04"),
+        _period("2026-06-04", "2026-07-06"),
+    ]
+    assert ImportStoreData.from_dict(raw).billing_statements == [
+        _period("2026-06-04", "2026-07-06"),
+        _period("2026-05-05", "2026-06-04"),
+    ]
+    raw["billing_statements"] = {"not": "a list"}
+    assert ImportStoreData.from_dict(raw).billing_statements == []
+
+
+# -- The billing sync ------------------------------------------------------
+
+
+def _sync_coordinator(*, include_billing: bool = True) -> MagicMock:
+    coord = MagicMock()
+    entry = MagicMock()
+    entry.entry_id = "entry1"
+    entry.options = {CONF_INCLUDE_BILLING: include_billing}
+    entry.data = {}
+    coord.entry = entry
+    coord.account_key = "keykeykeykeykeyk"
+    coord.account_id = "0000000000"
+    auth = MagicMock()
+    auth.ensure_valid_token = AsyncMock(return_value="tok")
+    auth.force_renew = AsyncMock(return_value="tok2")
+    auth.encrypted_account_number = "enc-a"
+    auth.encrypted_person_id = "enc-p"
+    auth.encrypted_premise_id = "enc-prem"
+    auth.encrypted_sa_id = "enc-sa"
+    coord.auth_manager = auth
+    coord.import_store = ImportStoreData(account_key="keykeykeykeykeyk")
+    coord.async_save_store = AsyncMock(return_value=True)
+    coord.sync_job_in_progress = False
+    coord.billing_freshness = BillingFreshness()
+    coord.account_snapshot = None
+    coord.programs_snapshot = None
+    coord.tracker_estimates = None
+    coord.net_metering_snapshot = None
+    coord.rate_compare_snapshot = None
+    coord.lifetime_return_kwh = None
+    return coord
+
+
+def _fixture_client(coord: MagicMock, *, ledger_rows: int | None = None) -> PGEBillingApiClient:
+    """A real billing client whose GraphQL answers come from the billing fixtures."""
+    client = PGEBillingApiClient(MagicMock(), coord.auth_manager)
+
+    async def _graphql(_query: str, variables: dict[str, Any], _op: str) -> dict[str, Any]:
+        if "php" not in variables:
+            return _load("get_account_detail_list.json")
+        page = copy.deepcopy(_load("payment_history_page.json"))
+        history = page["getAccountDetailList"]["accounts"][0]["paymentHistory"]
+        rows = history["paymentHistoryDetails"][:ledger_rows]
+        paging = variables["php"]["pagingParams"]
+        history["totalDetailsRecords"] = len(rows)
+        history["paymentHistoryDetails"] = rows[paging["offset"] : paging["offset"] + paging["limit"]]
+        return page
+
+    client._post_graphql = AsyncMock(side_effect=_graphql)
+    client.get_programs = AsyncMock(return_value=ProgramsSnapshot())
+    client.get_energy_tracker_estimates = AsyncMock(return_value=EnergyTrackerEstimates())
+    client.get_rate_compare = AsyncMock(side_effect=PGEGraphQLError("not applicable"))
+    return client
+
+
+async def _run_sync(coord: MagicMock, client: PGEBillingApiClient | MagicMock) -> None:
+    with (
+        patch("custom_components.pge_energy.billing_sync.aiohttp_client.async_get_clientsession"),
+        patch("custom_components.pge_energy.billing_sync.PGEBillingApiClient", return_value=client),
+        patch("custom_components.pge_energy.billing_sync.async_import_billing_snapshot", new=AsyncMock()),
+        patch("custom_components.pge_energy.billing_sync.async_import_ledger_events", new=AsyncMock()),
+        patch("custom_components.pge_energy.billing_sync.async_wait_recorder_queue", new=AsyncMock(return_value=True)),
+        patch("custom_components.pge_energy.billing_sync.async_import_programs_metrics", new=AsyncMock()),
+        patch(
+            "custom_components.pge_energy.billing_sync.async_refresh_billing_lifetime_totals",
+            new=AsyncMock(return_value=(None, None)),
+        ),
+    ):
+        await async_run_billing_sync(MagicMock(spec=HomeAssistant), coord)
+
+
+@pytest.mark.asyncio
+async def test_billing_sync_records_every_statement_of_the_fixtures():
+    coord = _sync_coordinator()
+    await _run_sync(coord, _fixture_client(coord))
+    assert coord.billing_freshness.last_error is None
+    assert coord.import_store.billing_statements == FIXTURE_STATEMENTS
+    # The current statement (bill sensors) and the one before it.
+    assert coord.account_snapshot.bill.period_start == _midnight("2026-06-04")
+    assert coord.import_store.billing_statements[1] == _period("2026-05-05", "2026-06-04")
+    coord.async_save_store.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_billing_sync_with_one_statement_records_only_the_current_one():
+    coord = _sync_coordinator()
+    # The ledger holds the current bill and a payment, nothing older.
+    await _run_sync(coord, _fixture_client(coord, ledger_rows=2))
+    assert coord.import_store.billing_statements == [_period("2026-06-04", "2026-07-06")]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_billing_sync_keeps_the_recorded_statements():
+    coord = _sync_coordinator()
+    coord.import_store.billing_statements = list(FIXTURE_STATEMENTS[:2])
+    client = MagicMock()
+    client.get_account_detail = AsyncMock(side_effect=PGEConnectionError("PGE unreachable"))
+    await _run_sync(coord, client)
+    assert coord.billing_freshness.last_error
+    assert coord.import_store.billing_statements == FIXTURE_STATEMENTS[:2]
+
+
+@pytest.mark.asyncio
+async def test_billing_off_records_no_statement():
+    coord = _sync_coordinator(include_billing=False)
+    client = _fixture_client(coord)
+    await _run_sync(coord, client)
+    client._post_graphql.assert_not_awaited()
+    assert coord.import_store.billing_statements == []
+
+
+# -- Payload and restart ---------------------------------------------------
+
+
+def _spec_hass() -> MagicMock:
+    hass = MagicMock(spec=HomeAssistant)
+    hass.data = {}
+    hass.config_entries = MagicMock()
+    return hass
+
+
+def _payload_coordinator(hass: MagicMock, *, include_billing: bool = True, client: Any = None) -> PGECoordinator:
+    entry = MagicMock()
+    entry.entry_id = "entry1"
+    entry.title = "PGE 123"
+    entry.data = {CONF_ACCOUNT_ID: "1234567890", CONF_ACCOUNT_KEY: "abcdabcdabcdabcd"}
+    entry.options = {CONF_INCLUDE_BILLING: include_billing}
+    auth = MagicMock()
+    auth.account_key = "abcdabcdabcdabcd"
+    auth.token_expires_at = None
+    return PGECoordinator(hass, entry, auth, client if client is not None else MagicMock())
+
+
+def _account_payload(hass: MagicMock, coord: PGECoordinator) -> dict[str, Any]:
+    add_loaded_entry(hass, coord)
+    connection = MagicMock()
+    with (
+        patch(
+            "custom_components.pge_energy.device_lookup.dr.async_get",
+            return_value=MagicMock(async_get_device_by_identifier=MagicMock(return_value=None)),
+        ),
+        patch(
+            "custom_components.pge_energy.websocket.er.async_get",
+            return_value=MagicMock(async_get_entity_id=MagicMock(return_value=None)),
+        ),
+    ):
+        websocket_accounts(hass, connection, {"id": 1, "type": f"{DOMAIN}/accounts"})
+    _msg_id, payload = connection.send_result.call_args.args
+    return payload["accounts"][0]
+
+
+class _JsonStore:
+    """The HA Store as JSON on disk, for a save and a load across a restart."""
+
+    def __init__(self) -> None:
+        self.hass = None
+        self.text: str | None = None
+
+    async def async_save(self, payload: dict[str, Any]) -> None:
+        self.text = json.dumps(payload)
+
+    async def async_load(self) -> dict[str, Any] | None:
+        return json.loads(self.text) if self.text is not None else None
+
+
+class _SaveHass:
+    is_stopping = False
+
+    def async_create_background_task(self, target, *, name=None, eager_start=False):  # noqa: ARG002
+        return asyncio.get_running_loop().create_task(target)
+
+
+@pytest.mark.asyncio
+async def test_statements_survive_a_restart_and_reach_the_payload_without_pge():
+    disk = _JsonStore()
+    with patch.object(store_mod, "_store_for_entry", return_value=disk):
+        data = ImportStoreData(account_key="abcdabcdabcdabcd", billing_statements=list(FIXTURE_STATEMENTS[:3]))
+        await async_save_import_state(_SaveHass(), "entry1", data, critical=True)
+        store_mod._SAVE_STATES.clear()
+        # Restart: a new coordinator reads the Store. No PGE request is made.
+        loaded = await async_load_import_state(_SaveHass(), "entry1")
+    store_mod._SAVE_STATES.clear()
+    store_mod._STORES.clear()
+    hass = _spec_hass()
+    client = MagicMock()
+    coord = _payload_coordinator(hass, client=client)
+    coord._import_store = loaded
+    account = _account_payload(hass, coord)
+    assert account["billing_statements"] == FIXTURE_STATEMENTS[:3]
+    # Read from the Store: no PGE client call and no login.
+    assert client.mock_calls == []
+    assert coord.auth_manager.mock_calls == []
+    assert statement_periods_payload(loaded) == FIXTURE_STATEMENTS[:3]
+
+
+def test_payload_with_billing_off_has_no_statements():
+    hass = _spec_hass()
+    coord = _payload_coordinator(hass, include_billing=False)
+    # Left over from when billing import was on.
+    coord.import_store.billing_statements = list(FIXTURE_STATEMENTS[:2])
+    assert _account_payload(hass, coord)["billing_statements"] == []
+
+
+def test_payload_with_one_statement_and_with_none():
+    hass = _spec_hass()
+    coord = _payload_coordinator(hass)
+    assert _account_payload(hass, coord)["billing_statements"] == []
+    record_statement_from_snapshot(
+        coord.import_store,
+        AccountSnapshot(
+            account_number="1234567890",
+            bill=BillDetails(period_start=_midnight("2026-06-04"), period_end=_midnight("2026-07-06")),
+        ),
+    )
+    hass = _spec_hass()
+    account = _account_payload(hass, coord)
+    assert account["billing_statements"] == [_period("2026-06-04", "2026-07-06")]
+    # Dates only: no amount, bill id or account number in the new field.
+    assert set(account["billing_statements"][0]) == {"start", "end"}

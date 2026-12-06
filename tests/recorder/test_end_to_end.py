@@ -78,7 +78,7 @@ from custom_components.pge_energy.const import DOMAIN, VERSION
 from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
 from custom_components.pge_energy.diagnostics import async_get_config_entry_diagnostics
 from custom_components.pge_energy.panel_settings import PanelSettings, async_save_panel_settings
-from custom_components.pge_energy.websocket import websocket_sync_subscribe
+from custom_components.pge_energy.websocket import websocket_accounts, websocket_sync_subscribe
 from tests.recorder.pge_fake_backend import (
     API_HOST,
     BIG_MIDNIGHT,
@@ -496,6 +496,21 @@ async def test_first_sync_requests_the_expected_ranges(e2e: EndToEnd) -> None:
     assert e2e.backend.usage_requests("MONTHLY") == []
 
 
+# From tests/fixtures/billing/payment_history_page.json: the current statement and the one before.
+FIXTURE_LAST_TWO_STATEMENTS = [
+    {"start": "2026-06-04T07:00:00+00:00", "end": "2026-07-06T07:00:00+00:00"},
+    {"start": "2026-05-05T07:00:00+00:00", "end": "2026-06-04T07:00:00+00:00"},
+]
+
+
+def _panel_statements(hass: HomeAssistant) -> list[dict[str, str]]:
+    """``billing_statements`` of the one account in the panel's ``pge_energy/accounts`` answer."""
+    connection = MagicMock()
+    websocket_accounts(hass, connection, {"id": 1, "type": f"{DOMAIN}/accounts"})
+    (account,) = connection.send_result.call_args.args[1]["accounts"]
+    return account["billing_statements"]
+
+
 async def test_entities_show_the_synced_values(e2e: EndToEnd) -> None:
     lifetime_kwh = sum(kwh for _start, kwh in _expected_consumption_rows())
     lifetime_cost = sum(cost for _start, cost in _expected_cost_rows())
@@ -521,6 +536,9 @@ async def test_entities_show_the_synced_values(e2e: EndToEnd) -> None:
     assert float(e2e.state("sensor", "current_bill_kwh").state) == 1358
     assert e2e.coordinator.billing_freshness.last_error is None
     assert NOW <= e2e.coordinator.billing_freshness.last_success <= dt_util.utcnow()
+    # The statement dates for the panel's Last cycle (fork issue 189): the
+    # current statement, then the one before it, from the payment history.
+    assert _panel_statements(e2e.hass)[:2] == FIXTURE_LAST_TWO_STATEMENTS
 
     store = e2e.coordinator.import_store
     assert sorted(store.completed_local_dates) == [d.isoformat() for d in DAILY_DAYS + HOURLY_DAYS]
@@ -804,6 +822,8 @@ async def test_unload_and_reload_from_stored_state(e2e: EndToEnd, caplog: pytest
     assert "deferred after a reload" in caplog.text
     after = {(p, s): e2e.state(p, s).state for p, suffixes in watched.items() for s in suffixes}
     assert after == before
+    # The panel's statement dates come back from the Store too (fork issue 189).
+    assert _panel_statements(hass)[:2] == FIXTURE_LAST_TWO_STATEMENTS
     # Pytest stops capturing output for a moment between the test and its
     # teardown; a busy recorder thread would log straight to the terminal.
     await async_wait_recording_done(hass)

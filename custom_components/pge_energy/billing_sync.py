@@ -23,6 +23,7 @@ from .billing_models import (
     NetMeteringSnapshot,
     RateCompareSnapshot,
 )
+from .billing_statements import record_statement_from_snapshot, record_statements_from_ledger
 from .billing_statistics import (
     _floor_hour,
     async_import_billing_snapshot,
@@ -95,6 +96,8 @@ async def async_run_billing_sync(
         coordinator.persist_auth_to_entry()
         coordinator.account_snapshot = snapshot
         index_bill_from_snapshot(store, snapshot)
+        # Statement dates for the panel's Last cycle preset (fork issue 189).
+        record_statement_from_snapshot(store, snapshot)
 
         now = datetime.now(UTC)
         await async_import_billing_snapshot(hass, account_key, account_id, snapshot, now)
@@ -413,6 +416,9 @@ async def _async_page_ledger(
         requests += 1
         events, total, row_count = page.events, page.total, page.row_count
         store.billing_history_total = total
+        # Only the dates are recorded, so a row's hour batching does not matter
+        # here (fork issue 189). The sync's save writes them.
+        record_statements_from_ledger(store, events)
         _set_phase(
             coordinator,
             SYNC_PHASE_BILLING_HISTORY,

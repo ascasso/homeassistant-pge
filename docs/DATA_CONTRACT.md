@@ -261,6 +261,7 @@ Credential login discovers which account numbers belong to the login **before** 
 - **Do not use** `getViewPaymentHistoryChargeSummary` — live portal returns opaque GraphQL errors; nested history is the working path.
 - **WAF note:** keep the paymentHistory field selection compact (one-line selection); some multiline documents have returned HTTP 403 from Apigee.
 - **Refresh after complete:** once the ledger checkpoint is complete, only the newest page is re-read (without its last hour when that hour may continue on the next page); older bill/payment corrections are not re-fetched (`reset_import_checkpoint` keeps the ledger checkpoint; only a new import Store re-pages). An empty response to that refresh changes nothing.
+- **Statement dates:** the start and end of each BILL row, and of the account snapshot's current bill, are kept in the import Store field `billing_statements` (the newest 13 by start, UTC ISO, dates only; a zero-dollar statement counts; a later row with the same start replaces the end). They feed `billing_statements` in `pge_energy/accounts` for the panel's Last cycle preset (fork issue 189). `reset_import_checkpoint` keeps them; a Store from before the field has none until the next billing sync.
 
 ### `getEnergyTrackerData` (`EnergyTrackerDataParams`) — open-cycle estimates
 
@@ -380,6 +381,7 @@ Admin-only commands used by `frontend/pge-panel.js`. Payloads never include pass
   - `options` — `include_billing`, `include_cost`, `include_diagnostics`, polling/history settings
   - `statistic_ids` — map of role → `pge_energy:<account_key>_<suffix>` for all 11 external series
   - `entity_ids` — map of role → resolved `sensor.*` / `binary_sensor.*` (or `null`)
+  - `billing_statements` — `[{ "start", "end" }]` (ISO 8601), the statement periods the billing sync recorded, newest start first; `[]` with `include_billing` off or before the first billing sync. Read from the import Store, so it is there after a restart with PGE unreachable. The panel's **Last cycle** is the latest statement starting before `current_bill_start`: its end is cut to the current start on an overlap, and a gap of more than 7 Pacific days (or no such statement) gives the approximate window instead: as many whole Pacific days as the current statement, ending at its start (fork issue 189).
 
 ### `pge_energy/sync/subscribe`
 

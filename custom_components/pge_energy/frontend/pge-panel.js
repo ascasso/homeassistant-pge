@@ -33,6 +33,7 @@ import {
   formatRangeLabel,
   formatSignedUsd,
   invalidateStatsCache,
+  lastCycleWindow,
   minPointsForPreset,
   addPacificDays,
   pacificMidnightUtc,
@@ -2785,6 +2786,18 @@ class PgeEnergyPanel extends HTMLElement {
     return { start, end };
   }
 
+  /** Last cycle window from the account's statement periods; see `lastCycleWindow`. */
+  _lastCycleBounds(bill = this._billBounds()) {
+    return lastCycleWindow(bill, this._account?.billing_statements);
+  }
+
+  /** Chip tooltip: says when Last cycle is an approximation. */
+  _presetTitle(key) {
+    const text = RANGE_PRESET_LABELS[key] || key;
+    if (key !== "last_cycle" || !this._lastCycleBounds()?.approximate) return text;
+    return `${text} (approximate: the previous statement's dates are not known yet, so this is the same number of days as This cycle, ending where it starts)`;
+  }
+
   _basePresetRange(key = this._rangeKey, now = new Date()) {
     const presets = rangePresets(now);
     const normalized = this._normalizeRangeKey(key);
@@ -2796,13 +2809,18 @@ class PgeEnergyPanel extends HTMLElement {
         range = { start: bill.start, end, period: "day", label: "cycle" };
       }
     } else if (normalized === "last_cycle" && bill) {
-      // Prior period of equal length ending at the current statement start.
-      const duration = bill.end.getTime() - bill.start.getTime();
-      const lastEnd = bill.start;
-      const lastStart = new Date(lastEnd.getTime() - duration);
-      const end = clampToPublishedEnd(lastEnd, now);
-      if (Number.isFinite(lastStart.getTime()) && end > lastStart) {
-        range = { start: lastStart, end, period: "day", label: "last_cycle" };
+      // The statement before the current one, with its own dates (fork issue
+      // 189); approximate (whole Pacific days) while its dates are not known.
+      const last = this._lastCycleBounds(bill);
+      const end = last ? clampToPublishedEnd(last.end, now) : null;
+      if (last && end > last.start) {
+        range = {
+          start: last.start,
+          end,
+          period: "day",
+          label: "last_cycle",
+          approximate: last.approximate,
+        };
       }
     }
     return { ...range, key: normalized };
@@ -3100,7 +3118,7 @@ class PgeEnergyPanel extends HTMLElement {
       const text = RANGE_PRESET_LABELS[k] || k;
       return `<button type="button" data-range="${k}" class="${active ? "active" : ""}" ${
         enabled ? "" : "disabled"
-      } title="${this._escape(text)}">${this._escape(text)}</button>`;
+      } title="${this._escape(this._presetTitle(k))}">${this._escape(text)}</button>`;
     }).join("");
     const moreOptions = RANGE_PRESET_MORE.map((k) => {
       const enabled = available.has(k);
@@ -5859,7 +5877,7 @@ class PgeEnergyPanel extends HTMLElement {
     const moreActive = !customActive && RANGE_PRESET_MORE.includes(this._todRangeKey);
     const presetLabel = customActive
       ? "Custom"
-      : RANGE_PRESET_LABELS[this._todRangeKey] || this._todRangeKey;
+      : `${RANGE_PRESET_LABELS[this._todRangeKey] || this._todRangeKey}${range.approximate ? " (approximate)" : ""}`;
     const label = `${presetLabel} · ${formatRangeLabel(range.start, range.end)}`;
     const primaryButtons = RANGE_PRESET_TOD.map((k) => {
       const enabled = available.has(k);
@@ -5867,7 +5885,7 @@ class PgeEnergyPanel extends HTMLElement {
       const text = RANGE_PRESET_LABELS[k] || k;
       return `<button type="button" data-tod-range="${k}" class="${active ? "active" : ""}" ${
         enabled ? "" : "disabled"
-      } aria-pressed="${active ? "true" : "false"}" title="${this._escape(text)}">${this._escape(text)}</button>`;
+      } aria-pressed="${active ? "true" : "false"}" title="${this._escape(this._presetTitle(k))}">${this._escape(text)}</button>`;
     }).join("");
     const moreOptions = RANGE_PRESET_MORE.map((k) => {
       const enabled = available.has(k);
