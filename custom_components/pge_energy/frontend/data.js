@@ -296,8 +296,9 @@ export function pacificInputValue(t) {
 }
 
 /**
- * Read a `datetime-local` value (`YYYY-MM-DDTHH:MM`, seconds optional) as Pacific
- * wall time, whatever the browser's own time zone (fork issue 186). Returns null
+ * Read a `datetime-local` value (`YYYY-MM-DDTHH:MM`, seconds optional and dropped)
+ * as Pacific wall time, whatever the browser's own time zone (fork issue 186). It
+ * cannot name the second 01:00 hour of the fall-back day. Returns null
  * for a value that is not a real date and time. The two daylight-saving days
  * resolve the way Temporal's "compatible" rule does: a wall time that occurs twice
  * (01:00-01:59 on the fall-back day) is the first, daylight-time occurrence, and a
@@ -307,7 +308,7 @@ export function pacificInputValue(t) {
 export function parsePacificInputValue(value) {
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$/.exec(String(value ?? "").trim());
   if (!match) return null;
-  const [y, mo, d, h, mi, sec] = match.slice(1).map((part) => Number(part || 0));
+  const [y, mo, d, h, mi] = match.slice(1).map((part) => Number(part || 0));
   const wall = Date.UTC(y, mo - 1, d, h, mi);
   const check = new Date(wall);
   if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d || h > 23 || mi > 59) {
@@ -318,7 +319,9 @@ export function parsePacificInputValue(value) {
   // Pacific is UTC-7 (PDT) or UTC-8 (PST); the PDT candidate is the earlier instant.
   const found = [7, 8].map((offset) => wall + offset * hourMs).find((ms) => pacificInputValue(ms) === key);
   const ms = found ?? wall + 8 * hourMs;
-  return new Date(ms + Math.min(sec, 59) * 1000);
+  // Seconds are dropped: the panel works in whole minutes (an end at 23:59:30
+  // would otherwise end the window at 00:00:30 and take in the next hour).
+  return new Date(ms);
 }
 
 /** Previous Pacific calendar YYYY-MM-DD (calendar arithmetic, DST-safe). */
@@ -1222,6 +1225,11 @@ function _exactUsageSamples({ startMs, endMs, hourly, daily, edges }) {
     const whole = (x) => x * 1000 >= wholeFrom && x * 1000 < wholeTo;
     const edge = (x) => inRange(x) && !whole(x);
     const edgeSources = edges ? [].concat(edges) : fineHourly ? [fineHourly] : [];
+    // A partial first or last day with no hourly rows to cover it: the day rows
+    // would leave those hours out, so they are no exact source (fork issue 186).
+    if (!edgeSources.length && partialDayEdges(new Date(startMs), new Date(endMs)).length) {
+      return { fineHourly, dayRows: null };
+    }
     dayRows = _mergeUsage(
       [
         _keepUsage(daily, whole),
@@ -1282,21 +1290,28 @@ function _partialDays(view, startMs) {
  * the window to whole Pacific days for Day and Month (``_resolveChartRange``), so a
  * window that is not on Pacific midnights covers more hours there than in Hour.
  *
- * ``complete: false`` (a recorder read for the exact rows failed) or an exact
- * source with no rows while the chart is downsampled leaves the totals and the
- * averages null, so the view omits them rather than show a sum built from a
- * downsampled or incomplete series; ``totalsUnavailable`` is then true.
+ * Nothing is summed, rolled up or ranked from a downsampled series (fork issue
+ * 186). A source that is missing (its read failed: pass null), downsampled, or day
+ * rows whose partial first or last day has no hourly rows, is no source. With
+ * neither exact hourly rows nor exact day rows, the totals and averages are null
+ * and ``totalsUnavailable`` is true; an exact source that is present but empty
+ * gives a total of 0, never the chart's. A table with no exact source is empty
+ * (``tablesUnavailable`` when the plan would show it); the day, month and year
+ * tables use exact hourly rows when the day rows are missing.
+ * The per-bucket distribution and extremes (``kwh``, ``cost``, ``temp``) are left
+ * empty when the chart is downsampled; ``chartHasSamples`` only says whether it
+ * holds any value.
  *
  * Callers should pass already-projected chart/hourly/daily/edges series
  * (``projectUsageSeries`` at each grain) so signed flow and net interval
  * amounts stay aligned.
  *
  * @param {{kwh,cost,temp,flowMode?,amountMode?}} chart
- * @param {{start,end,period,hourly?,daily?,edges?,complete?}} opts
+ * @param {{start,end,period,hourly?,daily?,edges?}} opts
  */
 export function computeUsageAccounting(
   chart,
-  { start, end, period, hourly = null, daily = null, edges = null, complete = true } = {}
+  { start, end, period, hourly = null, daily = null, edges = null } = {}
 ) {
   const kwh = chart?.kwh;
   const cost = chart?.cost;
@@ -1312,9 +1327,13 @@ export function computeUsageAccounting(
   const spanYears = spanDays / 365.25;
   const plan = accountingPlan(spanDays, period);
 
-  const kwhStats = _seriesStats(kwh?.values, kwh?.xs);
-  const costStats = _seriesStats(cost?.values, cost?.xs);
-  const tempStats = _seriesStats(_tempField(temp), temp?.xs);
+  // Per-bucket stats rank the chart's buckets: none from a downsampled chart.
+  const chartExact = !chart?.downsampled;
+  const kwhStats = _seriesStats(chartExact ? kwh?.values : [], kwh?.xs);
+  const costStats = _seriesStats(chartExact ? cost?.values : [], cost?.xs);
+  const tempStats = _seriesStats(chartExact ? _tempField(temp) : [], temp?.xs);
+  const chartHasSamples =
+    _finiteNums(kwh?.values).length > 0 || _finiteNums(cost?.values).length > 0;
 
   const hourSource = hourly || (period === "hour" ? chart : null);
   const { fineHourly, dayRows } = _exactUsageSamples({
@@ -1325,33 +1344,29 @@ export function computeUsageAccounting(
     edges,
   });
 
-  // Totals come only from buckets wholly inside the range (fork issue 186).
-  const totalSource =
-    [fineHourly, dayRows].find((view) => view?.kwh?.xs?.length) || fineHourly || dayRows || chart;
-  const exactKwh = _finiteNums(totalSource.kwh?.values);
-  const exactCost = _finiteNums(totalSource.cost?.values);
-  // Preserve legitimate 0 totals from undownsampled series; only fall back when
-  // that source has no finite samples (|| would treat 0 as missing).
-  // No total from a downsampled chart or after a failed exact read (fork issue 186).
-  const totalsUnavailable = !complete || (totalSource === chart && !!chart?.downsampled);
-  const totalKwh = totalsUnavailable ? null : exactKwh.length ? _sum(exactKwh) : kwhStats.total || 0;
-  const totalCost = totalsUnavailable ? null : exactCost.length ? _sum(exactCost) : costStats.total || 0;
-  const avgRate = totalsUnavailable
-    ? null
-    : _avgImportRate(totalCost, totalKwh, totalSource.returned?.values, flowMode, amountMode);
+  // Totals come only from buckets wholly inside the range, from an exact source
+  // (fork issue 186): one with samples first, else an empty one (a real 0).
+  const exactSources = [fineHourly, dayRows].filter(Boolean);
+  const totalSource = exactSources.find((view) => view?.kwh?.xs?.length) || exactSources[0] || null;
+  const totalsUnavailable = !totalSource;
+  const totalKwh = totalSource ? _sum(_finiteNums(totalSource.kwh?.values)) : null;
+  const totalCost = totalSource ? _sum(_finiteNums(totalSource.cost?.values)) : null;
+  const avgRate = totalSource
+    ? _avgImportRate(totalCost, totalKwh, totalSource.returned?.values, flowMode, amountMode)
+    : null;
   const per = (total, span) => (total != null && span > 0 ? total / span : null);
 
-  const daySource = dayRows || fineHourly || hourSource;
-  const monthSource = daySource || (period === "month" ? chart : null);
+  const daySource = dayRows || fineHourly;
+  const monthSource = daySource;
 
-  const hours = hourSource
+  const hours = fineHourly
     ? _rollupRows(
-        hourSource.kwh,
-        hourSource.cost,
-        hourSource.temp,
+        fineHourly.kwh,
+        fineHourly.cost,
+        fineHourly.temp,
         _pacificHourKey,
         amountMode,
-        hourSource.returned
+        fineHourly.returned
       )
     : [];
 
@@ -1442,15 +1457,15 @@ export function computeUsageAccounting(
   const yearBW = _bestWorst(years);
   const hourBW = _bestWorst(hours);
 
-  // Hour-level stats from true hourly series when present.
-  const hourStats = hourSource
-    ? _seriesStats(hourSource.kwh?.values, hourSource.kwh?.xs)
+  // Hour-level stats from exact hourly rows only.
+  const hourStats = fineHourly
+    ? _seriesStats(fineHourly.kwh?.values, fineHourly.kwh?.xs)
     : null;
-  const hourCostStats = hourSource
-    ? _seriesStats(hourSource.cost?.values, hourSource.cost?.xs)
+  const hourCostStats = fineHourly
+    ? _seriesStats(fineHourly.cost?.values, fineHourly.cost?.xs)
     : null;
-  const hourTempStats = hourSource
-    ? _seriesStats(_tempField(hourSource.temp), hourSource.temp?.xs)
+  const hourTempStats = fineHourly
+    ? _seriesStats(_tempField(fineHourly.temp), fineHourly.temp?.xs)
     : null;
 
   return {
@@ -1468,6 +1483,11 @@ export function computeUsageAccounting(
     totalKwh,
     totalCost,
     totalsUnavailable,
+    // A table the plan shows that has no exact source (it stays empty).
+    tablesUnavailable:
+      (plan.showHours && !fineHourly) ||
+      ((plan.showDays || plan.showMonths || plan.showYears) && !daySource),
+    chartHasSamples,
     avgRate,
     avgKwhPerHour: per(totalKwh, spanHours),
     avgKwhPerDay: per(totalKwh, spanDays),

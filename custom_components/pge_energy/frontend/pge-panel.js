@@ -3093,8 +3093,22 @@ class PgeEnergyPanel extends HTMLElement {
    * (fork issue 186). The end input names the last included minute; the window's
    * end is exclusive, one minute later, and never past the published end. Null when
    * either value is not a date and time or the window is empty.
+   *
+   * ``shown`` is the window the inputs were written from. When both texts are
+   * exactly what the panel writes for it, that window is kept as it is: a
+   * `datetime-local` value cannot name the second 01:00 hour of the fall-back day,
+   * so reading the text back would move such an end an hour earlier.
    */
-  _rangeFromInputs(startRaw, endRaw, now = new Date()) {
+  _rangeFromInputs(startRaw, endRaw, now = new Date(), shown = null) {
+    if (shown?.start && shown?.end) {
+      const shownStart = new Date(shown.start);
+      const shownEnd = new Date(shown.end);
+      const lastShown = new Date(Math.max(shownStart.getTime(), shownEnd.getTime() - 1));
+      if (startRaw === this._toLocalInputValue(shownStart) && endRaw === this._toLocalInputValue(lastShown)) {
+        const end = clampToPublishedEnd(shownEnd, now);
+        return end > shownStart ? { start: shownStart, end } : null;
+      }
+    }
     const start = parsePacificInputValue(startRaw);
     const endInclusive = parsePacificInputValue(endRaw);
     if (!start || !endInclusive) return null;
@@ -3211,7 +3225,9 @@ class PgeEnergyPanel extends HTMLElement {
     el.querySelector("#range-apply").addEventListener("click", async () => {
       const typed = this._rangeFromInputs(
         el.querySelector("#range-start").value,
-        el.querySelector("#range-end").value
+        el.querySelector("#range-end").value,
+        new Date(),
+        this._resolveChartRange()
       );
       if (!typed) return;
       this._customRange = typed;
@@ -4911,56 +4927,54 @@ class PgeEnergyPanel extends HTMLElement {
     let hourly = period === "hour" ? chart : null;
     let daily = period === "day" ? chart : period === "month" ? dayProjection : null;
     let edges = null;
-    let complete = true;
-
-    try {
-      const jobs = [];
-      if (plan.needHour && !hourly) {
-        jobs.push(
-          this._fetchUsageSeries(ids, range.start, range.end, "hour", maxPoints).then((t) => {
-            hourly = projectUsageSeries(t);
-          })
-        );
-      }
-      if (plan.needDay && !daily) {
-        jobs.push(
-          this._fetchUsageSeries(ids, range.start, range.end, "day", maxPoints).then((t) => {
-            daily = projectUsageSeries(t);
-          })
-        );
-      }
-      // Without whole hourly rows, a partial first or last day is read by the hour.
-      const hourlyWhole = plan.needHour || (hourly && !hourly.downsampled);
-      const windows = hourlyWhole ? [] : partialDayEdges(range.start, range.end);
-      if (windows.length) {
-        jobs.push(
-          Promise.all(
-            windows.map((w) =>
-              this._fetchUsageSeries(ids, w.start, w.end, "hour", maxPoints).then((t) =>
-                projectUsageSeries(t)
-              )
-            )
-          ).then((views) => {
-            edges = views;
-          })
-        );
-      }
-      await Promise.all(jobs);
-    } catch (_err) {
-      // A failed read leaves the exact rows incomplete: no totals rather than a
-      // sum from a downsampled or partial series (fork issue 186).
-      complete = false;
+    let readFailed = false;
+    // Each read fails on its own: a failed read leaves only its own source null,
+    // and computeUsageAccounting decides what that leaves (fork issue 186).
+    const read = (start, end, grain) =>
+      this._fetchUsageSeries(ids, start, end, grain, maxPoints).then(
+        (raw) => projectUsageSeries(raw),
+        () => {
+          readFailed = true;
+          return null;
+        }
+      );
+    const jobs = [];
+    if (plan.needHour && !hourly) {
+      jobs.push(read(range.start, range.end, "hour").then((view) => (hourly = view)));
     }
+    if (plan.needDay && !daily) {
+      jobs.push(read(range.start, range.end, "day").then((view) => (daily = view)));
+    }
+    // Without whole hourly rows, a partial first or last day is read by the hour.
+    const hourlyWhole = plan.needHour || (hourly && !hourly.downsampled);
+    const windows = hourlyWhole ? [] : partialDayEdges(range.start, range.end);
+    if (windows.length) {
+      jobs.push(
+        Promise.all(windows.map((w) => read(w.start, w.end, "hour"))).then((views) => {
+          edges = views.every(Boolean) ? views : null;
+        })
+      );
+    }
+    await Promise.all(jobs);
 
-    return computeUsageAccounting(chart, {
+    const acct = computeUsageAccounting(chart, {
       start: range.start,
       end: range.end,
       period,
       hourly,
       daily,
       edges,
-      complete,
     });
+    return { ...acct, readFailed };
+  }
+
+  /** Caption note for Range accounting when a read failed or totals have no exact source. */
+  _accountingGapNote(acct) {
+    if (acct.totalsUnavailable) {
+      return acct.readFailed ? " · totals unavailable: a recorder read failed" : " · totals unavailable";
+    }
+    if (!acct.tablesUnavailable) return "";
+    return acct.readFailed ? " · some tables unavailable: a recorder read failed" : " · some tables unavailable";
   }
 
   async _renderUsageStats() {
@@ -5001,7 +5015,7 @@ class PgeEnergyPanel extends HTMLElement {
       chart,
       dayProjection: this._lastSeries.dayProjection || null,
     });
-    if (!acct.kwh.count && !acct.cost.count && !acct.days.length && !acct.months.length) {
+    if (!acct.chartHasSamples && !acct.days.length && !acct.months.length) {
       host.innerHTML = `
         <details class="usage-accounting" data-persist="range_accounting"${this._detailsOpenAttr(
           "range_accounting"
@@ -5044,9 +5058,7 @@ class PgeEnergyPanel extends HTMLElement {
       : " · import series";
     const meta = `${spanLabel} · chart ${periodLabel} · ${scaleNote}${
       coverBits.length ? ` · ${coverBits.join(" · ")}` : ""
-    } · span ${acct.spanDays.toFixed(1)} days${modeNote}${
-      acct.totalsUnavailable ? " · totals unavailable: a recorder read failed" : ""
-    }`;
+    } · span ${acct.spanDays.toFixed(1)} days${modeNote}${this._accountingGapNote(acct)}`;
 
     const bucketLabel = periodLabel;
     /** @type {{section?: string, label?: string, value?: string, note?: string}[]} */
@@ -6044,7 +6056,9 @@ class PgeEnergyPanel extends HTMLElement {
       apply.addEventListener("click", async () => {
         const typed = this._rangeFromInputs(
           host.querySelector("#tod-range-start")?.value,
-          host.querySelector("#tod-range-end")?.value
+          host.querySelector("#tod-range-end")?.value,
+          new Date(),
+          this._resolveTodRange()
         );
         if (!typed) return;
         const clamped = this._clampTodExactWindow(typed.start, typed.end);
