@@ -1499,10 +1499,39 @@ export function basicRateAt(ymd, rows) {
 }
 
 /**
+ * True when the hour starting at `t` is the second occurrence of a repeated
+ * Pacific wall-clock hour: the standard-time 01:00 of the fall-back day
+ * (2026-11-01T09:00Z). PGE sends that hour once and the integration stores it
+ * at the first (daylight) 01:00, so the recorder has no row for this one
+ * (fork issue 19; `time_util.is_second_repeated_hour` on the Python side).
+ *
+ * The one rule every hourly completeness check shares (fork issues 172 and
+ * 187): this hour, and only this hour, is optional when it has no sample.
+ * Used by `pacificDayHasAllHours`, `overnightFloorDays`, and
+ * `estimatePlanCostSeries`. Call it only for a slot with no sample: it formats
+ * two instants with the module-scoped hour formatter. An hour start whose
+ * Pacific hour equals the hour one hour earlier can only be the repeat.
+ *
+ * @param {Date|number|string} t hour start (epoch seconds, epoch ms, ISO, or Date)
+ */
+export function isSecondRepeatedPacificHour(t) {
+  const ms = _asDate(t).getTime();
+  if (!Number.isFinite(ms)) return false;
+  return pacificHour(new Date(ms)) === pacificHour(new Date(ms - HOUR_MS));
+}
+
+/**
  * Exact hourly-only local TOD and Basic comparison estimates, Pacific
  * aggregation, coverage validation, and official rate-compare reconciliation.
  *
  * Requires `period === "hour"`. Returns null coverage when incomplete.
+ *
+ * Every UTC hour in [start, end) is an expected slot, except the second
+ * repeated 01:00 of a fall-back day when it has no sample
+ * (`isSecondRepeatedPacificHour`): PGE sends that hour once, so a window
+ * holding every other hour is complete. A sample there is priced like any
+ * other hour. `optionalSlotsSkipped` counts the skipped hours, which are in
+ * neither `expectedSlots` nor `missingSamples`.
  *
  * @param {{
  *   hourlyKwh: {xs: number[], values: (number|null)[]},
@@ -1524,6 +1553,7 @@ export function basicRateAt(ymd, rows) {
  *     basicPriced: number,
  *     missingSamples: number,
  *     missingRates: number,
+ *     optionalSlotsSkipped: number,
  *     firstPriced: number|null,
  *     lastPriced: number|null,
  *     complete: boolean,
@@ -1544,12 +1574,11 @@ export function estimatePlanCostSeries({
   const startMs = startDate.getTime();
   const endMs = endDate.getTime();
 
-  // Enumerate expected UTC hour starts in [start, end).
-  const expectedSlots = [];
+  // Enumerate UTC hour starts in [start, end).
+  const hourSlots = [];
   for (let t = startMs; t < endMs; t += HOUR_MS) {
-    expectedSlots.push(Math.floor(t / 1000));
+    hourSlots.push(Math.floor(t / 1000));
   }
-  const expectedSet = new Set(expectedSlots);
 
   // Build import kWh map from hourly series.
   const kwhMap = _seriesMap(hourlyKwh);
@@ -1589,6 +1618,7 @@ export function estimatePlanCostSeries({
   let basicPriced = 0;
   let missingSamples = 0;
   let missingRates = 0;
+  let optionalSlotsSkipped = 0;
   let firstPriced = null;
   let lastPriced = null;
 
@@ -1596,13 +1626,18 @@ export function estimatePlanCostSeries({
   let activeTodRow = null;
   let activeBasicRow = null;
 
-  for (const slotSec of expectedSlots) {
+  for (const slotSec of hourSlots) {
     const slotDate = new Date(slotSec * 1000);
     const { ymd, hour } = pacificParts(slotSec);
     const period = todPeriodForPacific(ymd, hour);
 
     // Get import kWh for this slot.
     const kwhVal = kwhMap.get(slotSec);
+    if (kwhVal == null && isSecondRepeatedPacificHour(slotSec)) {
+      // PGE sends the repeated fall-back 01:00 once (fork issue 187).
+      optionalSlotsSkipped++;
+      continue;
+    }
     if (kwhVal == null || !Number.isFinite(kwhVal) || kwhVal < 0) {
       missingSamples++;
       continue;
@@ -1667,7 +1702,8 @@ export function estimatePlanCostSeries({
     }
   }
 
-  const complete = observedSlots === expectedSlots.length
+  const expectedSlots = hourSlots.length - optionalSlotsSkipped;
+  const complete = observedSlots === expectedSlots
     && todPriced === observedSlots
     && basicPriced === observedSlots;
 
@@ -1677,12 +1713,13 @@ export function estimatePlanCostSeries({
     basicValues,
     savingsValues,
     coverage: {
-      expectedSlots: expectedSlots.length,
+      expectedSlots,
       observedSlots,
       todPriced,
       basicPriced,
       missingSamples,
       missingRates,
+      optionalSlotsSkipped,
       firstPriced,
       lastPriced,
       complete,
