@@ -9,7 +9,10 @@ historical ``eventDate``.
 The coordinator mirrors :class:`TodPricingCoordinator`: ``update_interval=None``
 with ``async_track_point_in_utc_time`` at the window's UTC instants so sensors
 flip between 4-hour polls. Wall-clock delays are wrong across a Pacific
-daylight-saving change.
+daylight-saving change. Home Assistant arms those timers on the event loop's
+monotonic clock, so a wall-clock step forward or a host suspend makes them
+late; a 5-minute recheck (fork issue 157) delivers what a late timer has not
+and arms the timers again from the wall clock.
 """
 
 from __future__ import annotations
@@ -20,8 +23,8 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.event import async_track_point_in_utc_time
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_track_point_in_utc_time, async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .alerts import async_fire_pge_alert
@@ -42,6 +45,13 @@ if TYPE_CHECKING:
     from .coordinator import PGECoordinator
 
 _LOGGER = logging.getLogger(__name__)
+
+PTR_RECHECK_INTERVAL = timedelta(minutes=5)
+# A window alert delivered more than this long after its instant logs a WARNING.
+PTR_LATE_ALERT_TOLERANCE = timedelta(seconds=10)
+
+# The three window alerts in the order their instants fall.
+_WINDOW_ALERTS = (ALERT_PTR_EVENT_STARTING, ALERT_PTR_EVENT_ACTIVE, ALERT_PTR_EVENT_ENDED)
 
 
 def _parse_iso(value: str) -> datetime | None:
@@ -91,27 +101,28 @@ def validate_ptr_event_window(
     return (start, end)
 
 
-def ptr_wake_instants(
-    now: datetime,
+def ptr_alert_instants(
     start: datetime,
     end: datetime,
     *,
     warn_minutes: int,
-) -> tuple[datetime | None, datetime | None, datetime | None]:
-    """UTC instants for event start, the starting-soon warning, and event end.
+) -> dict[str, datetime]:
+    """UTC instant of each window alert: the starting warning, the start, the end.
 
-    Each value is ``None`` when that instant is already in the past. The
-    instants are absolute UTC so a daylight-saving fold does not shorten the
+    The instants are absolute UTC so a daylight-saving fold does not shorten a
     delay by an hour.
     """
-    now_utc = now.astimezone(UTC)
     start_utc = start.astimezone(UTC)
-    end_utc = end.astimezone(UTC)
-    start_at = start_utc if now_utc < start_utc else None
-    warn_at = start_utc - timedelta(minutes=warn_minutes)
-    warn = warn_at if now_utc < warn_at else None
-    end_at = end_utc if now_utc < end_utc else None
-    return start_at, warn, end_at
+    return {
+        ALERT_PTR_EVENT_STARTING: start_utc - timedelta(minutes=warn_minutes),
+        ALERT_PTR_EVENT_ACTIVE: start_utc,
+        ALERT_PTR_EVENT_ENDED: end.astimezone(UTC),
+    }
+
+
+def _copy(value: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A shallow copy, so a later in-place change still compares as a change."""
+    return dict(value) if value else None
 
 
 def diff_new_ptr_event_dates(seen: list[str], events: list[dict]) -> list[str]:
@@ -130,6 +141,19 @@ class PtrEventCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     pushes window-boundary wake-ups to it so ``ptr_event_active`` flips
     without waiting for the next usage poll. Soft-fail: any refresh error
     keeps last-known state.
+
+    Window alerts (fork issue 157). Each of the starting warning, the start,
+    and the end is sent at most once per window, and only when this
+    coordinator armed a timer for it: after a restart inside a window nothing
+    is sent for an instant already past. The timers and the 5-minute recheck
+    only schedule a refresh; ``_async_update_data`` sends every armed alert
+    whose instant has passed. A warning due after the start, or a start due
+    after the end, is skipped instead, because it no longer describes the
+    window. A window with another start or end starts the bookkeeping again.
+
+    The timer callbacks must stay ``@callback``: Home Assistant runs any other
+    plain function in a worker thread, where firing the alert raised and no
+    window alert was ever sent (found with fork issue 157).
     """
 
     def __init__(
@@ -147,9 +171,15 @@ class PtrEventCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self._entry = entry
         self._parent = parent
-        self._start_timer: Callable[[], None] | None = None
-        self._end_timer: Callable[[], None] | None = None
-        self._starting_warn_timer: Callable[[], None] | None = None
+        self._timers: dict[str, Callable[[], None]] = {}
+        self._recheck_unsub: Callable[[], None] | None = None
+        self._stopped = False
+        # The window the alert bookkeeping belongs to, as UTC (start, end).
+        self._window_key: tuple[datetime, datetime] | None = None
+        self._armed: set[str] = set()
+        # Alerts sent or skipped for ``_window_key``.
+        self._done: set[str] = set()
+        self._published: tuple[Any, ...] | None = None
 
     @property
     def scheduled_event(self) -> dict[str, Any] | None:
@@ -162,114 +192,149 @@ class PtrEventCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @property
     def event_active(self) -> bool:
         """True when now is inside the scheduled window."""
-        event = self.scheduled_event
-        if not event:
+        window = self._window()
+        if window is None:
             return False
-        now = datetime.now(PGE_TZ)
-        start = _parse_iso(str(event.get("start", "")))
-        end = _parse_iso(str(event.get("end", "")))
-        if start is None or end is None:
-            return False
-        now_utc = now.astimezone(UTC)
-        return start.astimezone(UTC) <= now_utc < end.astimezone(UTC)
+        now_utc = datetime.now(PGE_TZ).astimezone(UTC)
+        return window[0] <= now_utc < window[1]
 
     @property
     def event_detected(self) -> bool:
         """True when a new event date has been detected but not acknowledged."""
         return self.detected_event is not None
 
-    async def async_start(self) -> None:
-        """Initial refresh; rehydrate timers on restart."""
-        await self.async_refresh()
-
-    async def async_stop(self) -> None:
-        self._cancel_wake_timers()
-
-    async def _async_update_data(self) -> dict[str, Any]:
-        self._reschedule_timers()
-        self._parent.async_update_listeners()
-        return {
-            "event_active": self.event_active,
-            "event_detected": self.event_detected,
-        }
-
-    def _reschedule_timers(self) -> None:
-        self._cancel_wake_timers()
+    def _window(self) -> tuple[datetime, datetime] | None:
+        """The scheduled window as UTC (start, end), or None."""
         event = self.scheduled_event
         if not event:
-            return
-        now = datetime.now(PGE_TZ)
+            return None
         start = _parse_iso(str(event.get("start", "")))
         end = _parse_iso(str(event.get("end", "")))
         if start is None or end is None:
-            return
-        start_at, warn_at, end_at = ptr_wake_instants(
-            now,
-            start,
-            end,
-            warn_minutes=PTR_EVENT_STARTING_WARN_MINUTES,
+            return None
+        return start.astimezone(UTC), end.astimezone(UTC)
+
+    async def async_start(self) -> None:
+        """Arm the recheck, then the initial refresh (which arms the timers).
+
+        The recheck is armed first, so it runs even when the first refresh
+        fails, and ``async_stop`` always finds it to cancel.
+        """
+        self._stopped = False
+        self._published = None
+        self._cancel_recheck()
+        self._recheck_unsub = async_track_time_interval(
+            self.hass,
+            self._on_wake,
+            PTR_RECHECK_INTERVAL,
+            name=f"{DOMAIN} PTR recheck",
+            cancel_on_shutdown=True,
         )
-        if start_at is not None:
-            self._start_timer = async_track_point_in_utc_time(self.hass, self._on_start, start_at)
-        if warn_at is not None:
-            self._starting_warn_timer = async_track_point_in_utc_time(self.hass, self._on_starting_warn, warn_at)
-        if end_at is not None:
-            self._end_timer = async_track_point_in_utc_time(self.hass, self._on_end, end_at)
+        await self.async_refresh()
+
+    async def async_stop(self) -> None:
+        self._stopped = True
+        self._cancel_recheck()
+        self._cancel_wake_timers()
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        self._sync_window(datetime.now(UTC))
+        active = self.event_active
+        detected = self.event_detected
+        published = (active, detected, _copy(self.scheduled_event), _copy(self.detected_event))
+        if published != self._published:
+            # Tell the account entities only on a change: the recheck runs every
+            # 5 minutes, and most of them find nothing new.
+            self._published = published
+            self._parent.async_update_listeners()
+        return {"event_active": active, "event_detected": detected}
+
+    def _sync_window(self, now: datetime) -> None:
+        """Send the window alerts that are due, then arm timers for the rest."""
+        self._cancel_wake_timers()
+        window = self._window()
+        if window != self._window_key:
+            self._window_key = window
+            self._armed.clear()
+            self._done.clear()
+        if window is None or self._stopped:
+            return
+        instants = ptr_alert_instants(*window, warn_minutes=PTR_EVENT_STARTING_WARN_MINUTES)
+        self._send_due(now, window, instants)
+        for alert_type in _WINDOW_ALERTS:
+            due = instants[alert_type]
+            if alert_type in self._done or due <= now:
+                continue
+            self._armed.add(alert_type)
+            self._timers[alert_type] = async_track_point_in_utc_time(self.hass, self._on_wake, due)
+
+    def _send_due(self, now: datetime, window: tuple[datetime, datetime], instants: dict[str, datetime]) -> None:
+        start, end = window
+        for alert_type in _WINDOW_ALERTS:
+            due = instants[alert_type]
+            if alert_type not in self._armed or alert_type in self._done or due > now:
+                continue
+            self._done.add(alert_type)
+            outdated = None
+            if alert_type == ALERT_PTR_EVENT_STARTING and now >= start:
+                outdated = "started"
+            elif alert_type == ALERT_PTR_EVENT_ACTIVE and now >= end:
+                outdated = "ended"
+            if outdated is None:
+                self._fire(alert_type)
+            late = now - due
+            if late <= PTR_LATE_ALERT_TOLERANCE:
+                continue
+            if outdated is None:
+                _LOGGER.warning(
+                    "Peak Time Rebate alert %s for %s was due at %s and was sent %d s late "
+                    "(the wall clock moved forward or the host was suspended)",
+                    alert_type,
+                    self._parent.account_key[:8],
+                    due.astimezone(PGE_TZ).isoformat(),
+                    int(late.total_seconds()),
+                )
+            else:
+                _LOGGER.warning(
+                    "Peak Time Rebate alert %s for %s was due at %s and was skipped %d s late, "
+                    "because the window had already %s "
+                    "(the wall clock moved forward or the host was suspended)",
+                    alert_type,
+                    self._parent.account_key[:8],
+                    due.astimezone(PGE_TZ).isoformat(),
+                    int(late.total_seconds()),
+                    outdated,
+                )
+
+    def _fire(self, alert_type: str) -> None:
+        event = self.scheduled_event or {}
+        async_fire_pge_alert(
+            self.hass,
+            alert_type,
+            entry_id=self._entry.entry_id,
+            account_key=self._parent.account_key,
+            source="manual",
+            label=event.get("label", ""),
+            start=event.get("start", ""),
+            end=event.get("end", ""),
+        )
 
     def _cancel_wake_timers(self) -> None:
-        for timer_attr in ("_start_timer", "_end_timer", "_starting_warn_timer"):
-            timer = getattr(self, timer_attr)
-            if timer is None:
-                continue
-            timer()
-            setattr(self, timer_attr, None)
+        for unsub in self._timers.values():
+            unsub()
+        self._timers.clear()
 
-    def _on_start(self, _now: datetime) -> None:
-        self._start_timer = None
-        event = self.scheduled_event
-        if event:
-            async_fire_pge_alert(
-                self.hass,
-                ALERT_PTR_EVENT_ACTIVE,
-                entry_id=self._entry.entry_id,
-                account_key=self._parent.account_key,
-                source="manual",
-                label=event.get("label", ""),
-                start=event.get("start", ""),
-                end=event.get("end", ""),
-            )
-        self.hass.async_create_task(self.async_refresh())
+    def _cancel_recheck(self) -> None:
+        if self._recheck_unsub is not None:
+            self._recheck_unsub()
+            self._recheck_unsub = None
 
-    def _on_starting_warn(self, _now: datetime) -> None:
-        self._starting_warn_timer = None
-        event = self.scheduled_event
-        if event:
-            async_fire_pge_alert(
-                self.hass,
-                ALERT_PTR_EVENT_STARTING,
-                entry_id=self._entry.entry_id,
-                account_key=self._parent.account_key,
-                source="manual",
-                label=event.get("label", ""),
-                start=event.get("start", ""),
-                end=event.get("end", ""),
-            )
-
-    def _on_end(self, _now: datetime) -> None:
-        self._end_timer = None
-        event = self.scheduled_event
-        if event:
-            async_fire_pge_alert(
-                self.hass,
-                ALERT_PTR_EVENT_ENDED,
-                entry_id=self._entry.entry_id,
-                account_key=self._parent.account_key,
-                source="manual",
-                label=event.get("label", ""),
-                start=event.get("start", ""),
-                end=event.get("end", ""),
-            )
-        self.hass.async_create_task(self.async_refresh())
+    @callback
+    def _on_wake(self, _now: datetime) -> None:
+        """A window timer or the recheck: recompute on the event loop."""
+        if self._stopped:
+            return
+        self.hass.async_create_task(self.async_refresh(), f"{DOMAIN} PTR wake")
 
     # -- detection (called by billing_sync after programs persist) -----------
 
