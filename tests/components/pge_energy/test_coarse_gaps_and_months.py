@@ -9,7 +9,7 @@ already holds energy, and the stored rows of the 1st are kept as they are.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -22,6 +22,7 @@ from custom_components.pge_energy.statistics import (
     _dedupe_intervals,
     _directional_overlays,
     _reconcile_coarse_fine_rows,
+    record_hourly_null_hours,
     stage_coarse_totals,
 )
 from custom_components.pge_energy.store import ImportStoreData
@@ -376,3 +377,155 @@ def test_stage_restore_puts_back_prior_entries_per_series():
     stage.restore(store, cost_days=(other.isoformat(),))
     assert store.coarse_cost_dates == {first.isoformat(): COARSE_TIER_MONTHLY}
     assert store.coarse_kwh_dates == {first.isoformat(): COARSE_TIER_DAILY, untouched: COARSE_TIER_DAILY}
+
+
+# --- A DAILY total over a complete fall-back day stored hourly (fork issue 19) --------
+
+FALL_BACK = date(2026, 11, 1)
+ORDINARY = date(2026, 11, 2)
+
+
+def test_daily_total_is_rejected_over_a_complete_ordinary_hourly_day():
+    slots = _slots(ORDINARY)
+    stored = _stored(dict.fromkeys(slots, 1.25))
+    overlay = {slots[0]: 30.0}
+    result = _reconcile_coarse_fine_rows(stored, overlay, coarse_starts={slots[0]: COARSE_TIER_DAILY}, record={})
+    assert result.rejected == (ORDINARY.isoformat(),)
+    assert overlay == {}
+
+
+def test_daily_total_is_rejected_over_a_complete_fall_back_hourly_day():
+    """24 stored rows on the 25-hour day: the second 01:00 (09:00 UTC) is an explicit gap, no row."""
+    slots = _slots(FALL_BACK)
+    assert len(slots) == 25
+    gap = slots[2]
+    assert gap == datetime(2026, 11, 1, 9, tzinfo=UTC)
+    stored = _stored({s: 1.25 for s in slots if s != gap})
+    overlay = {slots[0]: 27.0}
+    result = _reconcile_coarse_fine_rows(stored, overlay, coarse_starts={slots[0]: COARSE_TIER_DAILY}, record={})
+    assert result.rejected == (FALL_BACK.isoformat(),)
+    assert overlay == {}
+
+
+@pytest.mark.parametrize("missing_hour", [1, 3])
+def test_fall_back_day_missing_another_hour_is_not_complete(missing_hour):
+    """Only the second 01:00 may be missing; the first 01:00 (08:00 UTC) or any other hour may not."""
+    slots = _slots(FALL_BACK)
+    stored = _stored({s: 1.25 for i, s in enumerate(slots) if i not in (2, missing_hour)})
+    overlay = {slots[0]: 27.0}
+    result = _reconcile_coarse_fine_rows(stored, overlay, coarse_starts={slots[0]: COARSE_TIER_DAILY}, record={})
+    assert result.rejected == ()
+    assert result.recorded == ((FALL_BACK.isoformat(), COARSE_TIER_DAILY),)
+
+
+# --- A DAILY total over a stored day with recorded PGE null hours (fork issue 170) ----
+
+NULL_DAY = date(2025, 12, 17)  # the owner's day with 6 null hours
+NULL_ISO = NULL_DAY.isoformat()
+
+
+def _stored_with_nulls(null_hours: tuple[int, ...]) -> tuple[list[datetime], dict[datetime, float]]:
+    """The stored rows of a day imported hourly: every hour but the null ones; 12.5 kWh at midnight."""
+    slots = _slots(NULL_DAY)
+    values = {slot: (12.5 if hour == 0 else 1.25) for hour, slot in enumerate(slots) if hour not in null_hours}
+    return slots, values
+
+
+@pytest.mark.parametrize("null_hours", [(2, 3, 4, 13, 14, 15), (0, 1, 2, 3, 4, 5), (0,)])
+def test_daily_total_is_rejected_over_a_day_whose_missing_hours_are_recorded_nulls(null_hours):
+    slots, stored = _stored_with_nulls(null_hours)
+    overlay = {slots[0]: 40.0}
+    result = _reconcile_coarse_fine_rows(
+        _stored(stored),
+        overlay,
+        coarse_starts={slots[0]: COARSE_TIER_DAILY},
+        record={},
+        null_hours={slots[hour] for hour in null_hours},
+    )
+    assert result.rejected == (NULL_ISO,)
+    assert result.recorded == ()
+    assert overlay == {}
+
+
+@pytest.mark.parametrize("unrecorded", [7, 0])
+def test_daily_total_is_still_written_when_a_missing_hour_was_not_recorded_as_null(unrecorded):
+    """Hours 2-4 are recorded nulls; one more hour is missing with no record (it never arrived)."""
+    recorded = (2, 3, 4)
+    slots, stored = _stored_with_nulls((*recorded, unrecorded))
+    overlay = {slots[0]: 40.0}
+    result = _reconcile_coarse_fine_rows(
+        _stored(stored),
+        overlay,
+        coarse_starts={slots[0]: COARSE_TIER_DAILY},
+        record={},
+        null_hours={slots[hour] for hour in recorded},
+    )
+    assert result.rejected == ()
+    assert result.recorded == ((NULL_ISO, COARSE_TIER_DAILY),)
+    assert overlay[slots[0]] == 40.0
+    # The total holds the day's energy: every other stored row is set to 0.
+    assert sum(_day_after(stored, overlay, NULL_DAY).values()) == pytest.approx(40.0)
+
+
+def test_recorded_nulls_do_not_turn_a_total_shape_into_hourly_detail():
+    """One non-zero row among zeros is still a total's shape, null hours or not."""
+    slots = _slots(NULL_DAY)
+    nulls = {slots[hour] for hour in (2, 3, 4)}
+    stored = {slot: (30.0 if hour == 0 else 0.0) for hour, slot in enumerate(slots) if slot not in nulls}
+    overlay = {slots[0]: 40.0}
+    result = _reconcile_coarse_fine_rows(
+        _stored(stored), overlay, coarse_starts={slots[0]: COARSE_TIER_DAILY}, record={}, null_hours=nulls
+    )
+    assert result.recorded == ((NULL_ISO, COARSE_TIER_DAILY),)
+    assert overlay == {slots[0]: 40.0}
+
+
+def _hourly_day(day: date, null_hours: tuple[int, ...]) -> list[UsageInterval]:
+    return [_iv(slot, None if hour in null_hours else 1.0) for hour, slot in enumerate(_slots(day))]
+
+
+def _null_isos(day: date, hours: tuple[int, ...]) -> list[str]:
+    slots = _slots(day)
+    return sorted(slots[hour].astimezone(UTC).isoformat() for hour in hours)
+
+
+def test_null_hours_of_a_complete_hourly_day_are_recorded_replaced_and_removed():
+    store = ImportStoreData()
+    other = NULL_DAY + timedelta(days=1)
+
+    record_hourly_null_hours(store, _hourly_day(NULL_DAY, (15, 2, 3)), [NULL_ISO])
+    assert store.hourly_null_hours == {NULL_ISO: _null_isos(NULL_DAY, (2, 3, 15))}
+    assert store.hourly_null_hours[NULL_ISO][0] == "2025-12-17T10:00:00+00:00"
+
+    # PGE filled hours 2 and 15 later: the entry is replaced, not merged.
+    record_hourly_null_hours(store, _hourly_day(NULL_DAY, (3,)), [NULL_ISO])
+    assert store.hourly_null_hours == {NULL_ISO: _null_isos(NULL_DAY, (3,))}
+
+    # A day not listed as complete is left alone, so are days with no HOURLY rows.
+    record_hourly_null_hours(store, _hourly_day(other, (5,)), [])
+    daily = _iv(_slots(other)[0], 30.0, UsageResolution.DAILY)
+    record_hourly_null_hours(store, [daily], [NULL_ISO, other.isoformat()])
+    assert store.hourly_null_hours == {NULL_ISO: _null_isos(NULL_DAY, (3,))}
+
+    # Every hour arrived: the entry goes, and nothing is added for the other day.
+    record_hourly_null_hours(store, _hourly_day(NULL_DAY, ()) + _hourly_day(other, ()), [NULL_ISO, other.isoformat()])
+    assert store.hourly_null_hours == {}
+
+
+def test_null_hours_of_only_the_listed_days_are_recorded():
+    store = ImportStoreData()
+    other = NULL_DAY + timedelta(days=1)
+    record_hourly_null_hours(store, _hourly_day(NULL_DAY, (1,)) + _hourly_day(other, (4,)), [other.isoformat()])
+    assert store.hourly_null_hours == {other.isoformat(): _null_isos(other, (4,))}
+
+
+def test_null_hour_record_survives_a_round_trip_and_an_old_store_loads_without_it():
+    store = ImportStoreData(hourly_null_hours={NULL_ISO: _null_isos(NULL_DAY, (2, 3))})
+    assert ImportStoreData.from_dict(store.to_dict()).hourly_null_hours == store.hourly_null_hours
+
+    old = store.to_dict()
+    del old["hourly_null_hours"]
+    assert ImportStoreData.from_dict(old).hourly_null_hours == {}
+
+    for bad in (None, [], "x", {NULL_ISO: "2025-12-17T10:00:00+00:00"}, {NULL_ISO: []}, {NULL_ISO: [3]}):
+        assert ImportStoreData.from_dict({**old, "hourly_null_hours": bad}).hourly_null_hours == {}

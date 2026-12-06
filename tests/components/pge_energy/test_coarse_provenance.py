@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.pge_energy import _async_post_setup_body, backfill
 from custom_components.pge_energy import statistics as stats_mod
@@ -490,6 +491,77 @@ async def test_checkpoint_reset_keeps_the_record():
     assert store.coarse_provenance_migration_done is True
 
 
+def _store_before_the_migration(day: date, **extra) -> ImportStoreData:
+    """A Store as an older version left it: the coarse migration has not run yet."""
+    return ImportStoreData.from_dict(
+        {
+            "account_key": ACCOUNT_KEY,
+            "completed_local_dates": [day.isoformat()],
+            "coarse_provenance_migration_done": False,
+            "null_hours_migration_done": True,
+            **extra,
+        }
+    )
+
+
+async def test_checkpoint_reset_builds_the_record_before_it_clears_the_completed_days(migration_env):
+    """Review finding on fork issue 170: a reset cleared the evidence the coarse migration needs.
+
+    The migration takes a lone midnight value for a DAILY total only on a
+    completed day. A reset made before the migration had run (its start read
+    failed) cleared those days first, so the total went unrecorded, and
+    partial hours imported later would land on top of it.
+    """
+    day = date(2025, 6, 10)
+    migration_env.maps[migration_env.kwh_id] = _rows({_midnight(day): 30.0})  # a lone DAILY total
+    coord = _make_coordinator()
+    coord._import_store = _store_before_the_migration(day)
+
+    with patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock()):
+        await coord.async_reset_checkpoint()
+
+    store = coord.import_store
+    assert store.coarse_kwh_dates == {day.isoformat(): COARSE_TIER_DAILY}
+    assert store.coarse_provenance_migration_done is True
+    assert store.completed_local_dates == []
+
+
+async def test_checkpoint_reset_is_refused_while_the_record_cannot_be_built(migration_env, monkeypatch):
+    day = date(2025, 6, 10)
+    migration_env.maps[migration_env.kwh_id] = _rows({_midnight(day): 30.0})
+    healthy_read = stats_mod._async_get_stats_map
+    failures = {"left": 1}
+
+    async def _flaky_read(*args, **kwargs):
+        if failures["left"]:
+            failures["left"] -= 1
+            raise RuntimeError("recorder down")
+        return await healthy_read(*args, **kwargs)
+
+    monkeypatch.setattr(stats_mod, "_async_get_stats_map", _flaky_read)
+    coord = _make_coordinator()
+    coord._import_store = _store_before_the_migration(day, target_start="2025-01-01")
+    store = coord.import_store
+
+    with patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock()):
+        with pytest.raises(
+            UpdateFailed, match="Import checkpoint not reset.*DAILY and MONTHLY totals.*Try again later"
+        ):
+            await coord.async_reset_checkpoint()
+
+        # Nothing was cleared, so the migration still has its input.
+        assert store.completed_local_dates == [day.isoformat()]
+        assert store.target_start == "2025-01-01"
+        assert store.coarse_provenance_migration_done is False
+        assert not coord._backfill_reserved
+
+        await coord.async_reset_checkpoint()  # the recorder answers again
+
+    assert store.coarse_kwh_dates == {day.isoformat(): COARSE_TIER_DAILY}
+    assert store.completed_local_dates == []
+    assert store.target_start is None
+
+
 async def test_setup_builds_the_record_before_the_first_poll_and_the_auto_backfill():
     order: list[str] = []
     hass = MagicMock()
@@ -501,6 +573,7 @@ async def test_setup_builds_the_record_before_the_first_poll_and_the_auto_backfi
         return AsyncMock(side_effect=lambda *args, **kwargs: order.append(name))
 
     coord.async_migrate_coarse_provenance_if_needed = _step("migrate")
+    coord.async_migrate_null_hours_if_needed = _step("null_hours")
     coord.async_start_tod = AsyncMock()
     coord.async_start_ptr = AsyncMock()
     coord.async_refresh = _step("first_refresh")
@@ -513,12 +586,17 @@ async def test_setup_builds_the_record_before_the_first_poll_and_the_auto_backfi
         patch("custom_components.pge_energy.async_cleanup_orphaned_billing_entity_mirrors", AsyncMock()),
         patch("custom_components.pge_energy.async_clear_bill_avg_temp_entity_statistics", AsyncMock()),
         patch("custom_components.pge_energy.async_remove_bill_pdf_parse_artifacts", AsyncMock()),
+        patch("custom_components.pge_energy.async_reopen_fall_back_days", _step("reopen_fall_back")),
         patch("custom_components.pge_energy.async_migrate_signed_usage_split", AsyncMock()),
         patch("custom_components.pge_energy._async_maybe_start_auto_backfill", _step("auto_backfill")),
     ):
         await _async_post_setup_body(hass, entry, coord)
 
-    assert order == ["migrate", "first_refresh", "auto_backfill"]
+    # The fall-back reopen (fork issue 19) needs the record and must run
+    # before the auto backfill decides whether history is incomplete. The
+    # null-hour migration (fork issue 170) needs the coarse record and must
+    # read completed days before anything imports a DAILY total.
+    assert order == ["migrate", "null_hours", "reopen_fall_back", "first_refresh", "auto_backfill"]
 
 
 # --- No reconciling import before the record is built (review finding on PR 71) -------
@@ -687,3 +765,161 @@ def test_record_dates_are_pacific_local_days():
     store = ImportStoreData(account_key="k")
     stage_coarse_totals(store, [_interval(late, UsageResolution.DAILY, "5.0", "0.70")], include_cost=False)
     assert store.coarse_kwh_dates == {day.isoformat(): COARSE_TIER_DAILY}
+
+
+# --- Reopen of fall-back days that hold a DAILY total, at each start (fork issue 19) --
+
+
+@pytest.fixture
+def reopen_coordinator(monkeypatch):
+    """A coordinator on default options, today 2026-12-03 (hourly window 2025-12-03 .. 2026-12-02)."""
+    monkeypatch.setattr("custom_components.pge_energy.options.today_local", lambda: TODAY)
+    saves: list[tuple[list[str], bool]] = []
+
+    async def _save(_hass, _entry_id, data, *, critical=True):
+        saves.append((list(data.completed_local_dates), critical))
+
+    monkeypatch.setattr("custom_components.pge_energy.coordinator.async_save_import_state", _save)
+    coord = _make_coordinator()
+    coord.entry.options = {}
+    coord.saves = saves
+    return coord
+
+
+def _reopen_store(**kwargs) -> ImportStoreData:
+    return ImportStoreData(
+        account_key=ACCOUNT_KEY,
+        completed_local_dates=[
+            "2025-11-02",  # fall-back day, daily, outside the 365-day hourly window
+            "2026-10-31",
+            "2026-11-01",  # fall-back day, daily, inside the window
+            "2026-11-02",  # ordinary day, daily
+            "2026-11-03",
+        ],
+        coarse_kwh_dates={
+            "2025-11-02": COARSE_TIER_DAILY,
+            "2026-11-01": COARSE_TIER_DAILY,
+            "2026-11-02": COARSE_TIER_DAILY,
+        },
+        **kwargs,
+    )
+
+
+async def test_reopen_takes_back_a_daily_fall_back_day_inside_the_window(reopen_coordinator, caplog):
+    caplog.set_level(logging.INFO, logger="custom_components.pge_energy.backfill")
+    coord = reopen_coordinator
+    coord._import_store = _reopen_store(coarse_provenance_migration_done=True)
+    seen_lock: list[bool] = []
+    real_save = coord.async_save_store
+
+    async def _save(*, critical=True):
+        seen_lock.append(coord.import_lock.locked())
+        return await real_save(critical=critical)
+
+    coord.async_save_store = _save
+    await backfill.async_reopen_fall_back_days(coord)
+
+    store = coord.import_store
+    assert store.completed_local_dates == ["2025-11-02", "2026-10-31", "2026-11-02", "2026-11-03"]
+    # The record stays: the reconcile needs it to recognize the parked total.
+    assert store.coarse_kwh_dates["2026-11-01"] == COARSE_TIER_DAILY
+    assert seen_lock == [True]
+    assert coord.saves == [(store.completed_local_dates, False)]
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert len(infos) == 1 and "2026-11-01" in infos[0]
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    # Run again with nothing to reopen: no change, no save.
+    await backfill.async_reopen_fall_back_days(coord)
+    assert len(coord.saves) == 1
+
+    # The day was parked again (no hourly import retired the record): the
+    # next start reopens it again. There is no one-time flag.
+    store.completed_local_dates.append("2026-11-01")
+    await backfill.async_reopen_fall_back_days(coord)
+    assert "2026-11-01" not in store.completed_local_dates
+    assert len(coord.saves) == 2
+
+
+async def test_reopen_leaves_monthly_unrecorded_and_ordinary_days(reopen_coordinator):
+    coord = reopen_coordinator
+    coord._import_store = ImportStoreData(
+        account_key=ACCOUNT_KEY,
+        completed_local_dates=["2026-11-01", "2026-11-02"],
+        coarse_kwh_dates={"2026-11-01": COARSE_TIER_MONTHLY, "2026-11-02": COARSE_TIER_DAILY},
+        coarse_provenance_migration_done=True,
+    )
+    await backfill.async_reopen_fall_back_days(coord)
+    assert coord.import_store.completed_local_dates == ["2026-11-01", "2026-11-02"]
+
+    # A complete fall-back day with no kWh record is real hourly detail (or a
+    # zero total, which is not recorded).
+    coord._import_store = ImportStoreData(
+        account_key=ACCOUNT_KEY,
+        completed_local_dates=["2026-11-01"],
+        coarse_cost_dates={"2026-11-01": COARSE_TIER_DAILY},
+        coarse_provenance_migration_done=True,
+    )
+    await backfill.async_reopen_fall_back_days(coord)
+    assert coord.import_store.completed_local_dates == ["2026-11-01"]
+    assert coord.saves == []
+
+
+async def test_reopen_follows_the_hourly_backfill_days_option(reopen_coordinator):
+    coord = reopen_coordinator
+    coord.entry.options = {"hourly_backfill_days": 30}
+    coord._import_store = _reopen_store(coarse_provenance_migration_done=True)
+    await backfill.async_reopen_fall_back_days(coord)
+    # 2026-11-01 is 32 days before yesterday: outside a 30-day hourly window.
+    assert "2026-11-01" in coord.import_store.completed_local_dates
+    assert coord.saves == []
+
+
+async def test_reopen_waits_for_the_coarse_record(reopen_coordinator):
+    coord = reopen_coordinator
+    coord._import_store = _reopen_store()
+    await backfill.async_reopen_fall_back_days(coord)
+    assert "2026-11-01" in coord.import_store.completed_local_dates
+    assert coord.saves == []
+
+    coord.import_store.coarse_provenance_migration_done = True
+    await backfill.async_reopen_fall_back_days(coord)
+    assert "2026-11-01" not in coord.import_store.completed_local_dates
+
+
+async def test_reopen_does_nothing_on_a_retired_coordinator(reopen_coordinator):
+    coord = reopen_coordinator
+    coord._import_store = _reopen_store(coarse_provenance_migration_done=True)
+    coord._retired = True
+    await backfill.async_reopen_fall_back_days(coord)
+    assert "2026-11-01" in coord.import_store.completed_local_dates
+    assert coord.saves == []
+
+
+async def test_reopen_save_timeout_is_not_a_warning(reopen_coordinator, caplog):
+    caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy.backfill")
+    coord = reopen_coordinator
+    coord._import_store = _reopen_store(coarse_provenance_migration_done=True)
+    coord.async_save_store = AsyncMock(side_effect=TimeoutError)
+    await backfill.async_reopen_fall_back_days(coord)
+    assert "2026-11-01" not in coord.import_store.completed_local_dates
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+async def test_reopen_other_error_is_one_warning(reopen_coordinator, caplog):
+    caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy.backfill")
+    coord = reopen_coordinator
+    coord._import_store = _reopen_store(coarse_provenance_migration_done=True)
+    coord.async_save_store = AsyncMock(side_effect=RuntimeError("disk"))
+    await backfill.async_reopen_fall_back_days(coord)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1 and "Fall-back day reopen failed" in warnings[0]
+
+
+def test_fall_back_days_to_reopen_needs_a_window():
+    store = _reopen_store()
+    assert backfill.fall_back_days_to_reopen(store, None) == []
+    assert backfill.fall_back_days_to_reopen(store, (date(2025, 11, 1), date(2026, 11, 30))) == [
+        "2025-11-02",
+        "2026-11-01",
+    ]

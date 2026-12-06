@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from typing import Any
 
@@ -13,6 +15,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 
 from .bill_pdf_view import retained_bill_pdf_url
+from .billing_statements import previous_statement_known, statement_periods_payload
 from .const import (
     BILL_PDF_SIGNED_URL_TTL,
     BINARY_UNIQUE_AUTOPAY,
@@ -264,6 +267,7 @@ def _account_payload(hass: HomeAssistant, entry_id: str, coordinator: PGECoordin
     account_key = entry.data.get(CONF_ACCOUNT_KEY) or coordinator.account_key
     account_id = entry.data.get(CONF_ACCOUNT_ID) or coordinator.account_id
     device = async_device_for_entry(hass, entry_id, account_key)
+    include_billing = bool(get_entry_option(entry, CONF_INCLUDE_BILLING, DEFAULT_INCLUDE_BILLING))
     return {
         "entry_id": entry_id,
         "title": entry.title,
@@ -271,7 +275,7 @@ def _account_payload(hass: HomeAssistant, entry_id: str, coordinator: PGECoordin
         "account_key": account_key,
         "device_id": device.id if device is not None else None,
         "options": {
-            "include_billing": bool(get_entry_option(entry, CONF_INCLUDE_BILLING, DEFAULT_INCLUDE_BILLING)),
+            "include_billing": include_billing,
             "include_cost": bool(get_entry_option(entry, CONF_INCLUDE_COST, DEFAULT_INCLUDE_COST)),
             "include_diagnostics": bool(get_entry_option(entry, CONF_INCLUDE_DIAGNOSTICS, DEFAULT_INCLUDE_DIAGNOSTICS)),
             "auto_backfill": bool(get_entry_option(entry, CONF_AUTO_BACKFILL, DEFAULT_AUTO_BACKFILL)),
@@ -296,6 +300,11 @@ def _account_payload(hass: HomeAssistant, entry_id: str, coordinator: PGECoordin
         },
         "statistic_ids": _statistic_ids(account_key),
         "bill_pdf": dict(coordinator.bill_pdf_summary or {}),
+        # Statement periods for the Last cycle preset, newest first, whether
+        # they hold the statement directly before the current one or PGE lists
+        # none, and their digest, which the sync message repeats (fork issue
+        # 189). Empty and False with billing import off.
+        **_statement_fields_with_revision(coordinator),
         "tod": _tod_payload(coordinator),
         "entity_ids": _entity_ids(hass, account_key),
     }
@@ -369,6 +378,41 @@ def _tod_payload(coordinator: PGECoordinator) -> dict[str, Any]:
     }
 
 
+def _statement_fields(coordinator: PGECoordinator) -> dict[str, Any]:
+    """``billing_statements`` and ``previous_statement_known`` as ``pge_energy/accounts`` sends them."""
+    if not bool(get_entry_option(coordinator.entry, CONF_INCLUDE_BILLING, DEFAULT_INCLUDE_BILLING)):
+        return {"billing_statements": [], "previous_statement_known": False}
+    store = coordinator.import_store
+    return {
+        "billing_statements": statement_periods_payload(store),
+        "previous_statement_known": previous_statement_known(store, coordinator.account_snapshot),
+    }
+
+
+def _revision_of(fields: dict[str, Any]) -> str:
+    blob = json.dumps(fields, sort_keys=True, separators=(",", ":"))
+    return hashlib.blake2s(blob.encode(), digest_size=8).hexdigest()
+
+
+def _statements_revision(coordinator: PGECoordinator) -> str:
+    """Short digest of the statement fields of ``pge_energy/accounts`` (fork issue 189).
+
+    It changes exactly when a new read of the account list would give the
+    panel other statement dates or another ``previous_statement_known``,
+    whichever sync step changed them. The account list carries the same
+    digest as ``statements_revision``, so an open panel compares the one in
+    each sync message with the one it holds and reads the list again only
+    when they differ, without getting the list in every sync message.
+    """
+    return _revision_of(_statement_fields(coordinator))
+
+
+def _statement_fields_with_revision(coordinator: PGECoordinator) -> dict[str, Any]:
+    """The statement fields of ``pge_energy/accounts`` plus their ``statements_revision``."""
+    fields = _statement_fields(coordinator)
+    return {**fields, "statements_revision": _revision_of(fields)}
+
+
 @callback
 def _sync_payload(entry_id: str, coordinator: PGECoordinator) -> dict[str, Any]:
     snap = coordinator.sync_progress
@@ -391,6 +435,7 @@ def _sync_payload(entry_id: str, coordinator: PGECoordinator) -> dict[str, Any]:
         "data_age_seconds": freshness.data_age_seconds,
         "last_api_error": freshness.last_api_error,
         "auth_expiration": (auth.token_expires_at.isoformat() if auth.token_expires_at else None),
+        "statements_revision": _statements_revision(coordinator),
     }
 
 

@@ -5,13 +5,14 @@
  */
 
 import {
+  isSecondRepeatedPacificHour,
   isTodOffPeakDay,
   pacificMidnightUtc,
   pacificParts,
   pacificYmd,
   publishedDataEnd,
   todPeriodForPacific,
-} from "./data.js?v=0.14.3";
+} from "./data.js?v=0.14.4";
 
 function finite(value) {
   if (value == null || value === "") return null;
@@ -117,7 +118,9 @@ export function monthRidges(samples) {
 
 /**
  * Minimum kWh on nights that have every real Pacific 00:00–06:00 hourly slot.
- * Spring-forward nights need 5 slots, ordinary nights 6, fall-back nights 7.
+ * Spring-forward nights have 5 slots, ordinary nights 6, fall-back nights 7.
+ * The fall-back night's second 01:00 is optional because PGE sends it once
+ * (`isSecondRepeatedPacificHour`), so 6 stored slots complete that night.
  * Sparse coarse rows and incomplete nights are left out. Large loads are kept.
  * @returns {{ ymd: string, kwh: number }[]}
  */
@@ -137,8 +140,15 @@ export function overnightFloorDays(samples) {
   return [...byDay.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
     .flatMap(([ymd, { start, end, slots }]) =>
-      slots.size === (end - start) / 3600 ? [{ ymd, kwh: Math.min(...slots.values()) }] : [],
+      nightHasAllSlots(start, end, slots) ? [{ ymd, kwh: Math.min(...slots.values()) }] : [],
     );
+}
+
+function nightHasAllSlots(start, end, slots) {
+  for (let ts = start; ts < end; ts += 3600) {
+    if (!slots.has(ts) && !isSecondRepeatedPacificHour(ts)) return false;
+  }
+  return true;
 }
 
 /**

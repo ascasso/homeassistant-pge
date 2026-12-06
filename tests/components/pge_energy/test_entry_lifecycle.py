@@ -411,6 +411,7 @@ async def test_reload_refresh_post_setup_admits_once(monkeypatch, caplog):
         coord.async_start_ptr = AsyncMock()
         coord.async_repair_dirty_if_needed = AsyncMock()
         coord.async_migrate_coarse_provenance_if_needed = AsyncMock()
+        coord.async_migrate_null_hours_if_needed = AsyncMock()
         coord.async_refresh_lifetime_totals = AsyncMock()
         add_loaded_entry(hass, coord)
         return coord
@@ -421,6 +422,7 @@ async def test_reload_refresh_post_setup_admits_once(monkeypatch, caplog):
         patch("custom_components.pge_energy.async_cleanup_orphaned_billing_entity_mirrors", AsyncMock()),
         patch("custom_components.pge_energy.async_clear_bill_avg_temp_entity_statistics", AsyncMock()),
         patch("custom_components.pge_energy.async_remove_bill_pdf_parse_artifacts", AsyncMock()),
+        patch("custom_components.pge_energy.async_reopen_fall_back_days", AsyncMock()),
         patch("custom_components.pge_energy.async_migrate_signed_usage_split", AsyncMock()),
         patch("custom_components.pge_energy._async_maybe_start_auto_backfill", AsyncMock()),
     ):
@@ -607,6 +609,7 @@ def _record_after_refresh_steps(coord: PGECoordinator, order: list[str]) -> list
         return AsyncMock(side_effect=lambda *args, **kwargs: order.append(name))
 
     coord.async_migrate_coarse_provenance_if_needed = _migrate
+    coord.async_migrate_null_hours_if_needed = AsyncMock()
     coord.async_start_tod = AsyncMock()
     coord.async_start_ptr = AsyncMock()
     coord.async_repair_dirty_if_needed = _step("repair")
@@ -615,6 +618,7 @@ def _record_after_refresh_steps(coord: PGECoordinator, order: list[str]) -> list
         patch("custom_components.pge_energy.async_cleanup_orphaned_billing_entity_mirrors", AsyncMock()),
         patch("custom_components.pge_energy.async_clear_bill_avg_temp_entity_statistics", AsyncMock()),
         patch("custom_components.pge_energy.async_remove_bill_pdf_parse_artifacts", AsyncMock()),
+        patch("custom_components.pge_energy.async_reopen_fall_back_days", AsyncMock()),
         patch("custom_components.pge_energy.async_migrate_signed_usage_split", AsyncMock()),
         patch("custom_components.pge_energy._async_maybe_start_auto_backfill", _step("auto_backfill")),
     ]

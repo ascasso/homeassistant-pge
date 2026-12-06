@@ -22,7 +22,12 @@ from homeassistant.helpers.service import async_register_admin_service
 from .api import PGEApiClient
 from .api_host import apply_configured_host, forget_resolver
 from .auth import PGEAuthManager
-from .backfill import BACKFILL_STOP_ERRORS, async_backfill_range, async_fetch_hourly_day
+from .backfill import (
+    BACKFILL_STOP_ERRORS,
+    async_backfill_range,
+    async_fetch_hourly_day,
+    async_reopen_fall_back_days,
+)
 from .bill_pdf import async_migrate_legacy_bill_pdfs
 from .bill_pdf_cleanup import async_remove_bill_pdf_parse_artifacts
 from .bill_pdf_view import async_setup_bill_pdf_view
@@ -777,6 +782,7 @@ async def _async_run_backfill(
     store = coordinator.import_store
     generation = coordinator.backfill_generation
     token = coordinator.bind_backfill_run_generation(generation)
+    run_unbound = False
     try:
         try:
             coordinator.set_backfill_state(True, start, end, generation=generation)
@@ -806,11 +812,17 @@ async def _async_run_backfill(
         finally:
             coordinator.set_backfill_state(False, generation=generation)
             coordinator.set_backfill_task(None, generation=generation)
+            # Unbind before asking for the refresh: Home Assistant's debouncer
+            # and the next interval poll copy this context, so a poll armed here
+            # would carry this run's generation for good (fork issue 178).
+            coordinator.reset_backfill_run_generation(token)
+            run_unbound = True
             if not hass.is_stopping:
                 # Do not wait for the next 4h grid slot after a long history job.
                 await coordinator.async_request_refresh()
     finally:
-        coordinator.reset_backfill_run_generation(token)
+        if not run_unbound:
+            coordinator.reset_backfill_run_generation(token)
 
 
 async def _async_retry_failed_ranges(
@@ -969,6 +981,16 @@ async def _async_post_setup_body(
     # once, reads the recorder only, and un-completes damaged days before the
     # auto backfill below decides whether history is incomplete.
     await coordinator.async_migrate_coarse_provenance_if_needed()
+    # Then, once, the null-hour record of days an older version completed
+    # hourly (fork issue 170), before anything can import a DAILY total over
+    # them. Reads the recorder only; a failure is retried by the next start,
+    # checkpoint reset, or import with DAILY or MONTHLY rows.
+    await coordinator.async_migrate_null_hours_if_needed()
+    # At each start, after that record exists: fall-back days (25 hours) still
+    # completed with a DAILY total become incomplete again, so the resume or
+    # auto backfill below downloads them hourly (fork issue 19). Store only,
+    # never raises; a day stops matching once its hourly import has landed.
+    await async_reopen_fall_back_days(coordinator)
     if coordinator.retired:
         return
     coordinator._setup_refresh_claimed = True

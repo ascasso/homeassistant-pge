@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from custom_components.pge_energy import backfill
+from custom_components.pge_energy import coordinator as coordinator_mod
+from custom_components.pge_energy import statistics as stats_mod
 from custom_components.pge_energy.backfill import (
     _async_backfill_monthly,
     _calendar_month_has_completed,
     _merge_by_month_start,
 )
+from custom_components.pge_energy.const import CONF_ACCOUNT_ID, CONF_ACCOUNT_KEY, CONF_HOURLY_BACKFILL_DAYS
+from custom_components.pge_energy.coordinator import PGECoordinator
 from custom_components.pge_energy.models import UsageInterval, UsageResolution, UsageResponse
 from custom_components.pge_energy.store import ImportStoreData
+from custom_components.pge_energy.time_util import PGE_TZ, local_day_bounds
 
 
 def _period(start: datetime, end: datetime, kwh: str = "100") -> UsageInterval:
@@ -282,3 +289,116 @@ async def test_backfill_range_keeps_failures_outside_job_range():
 
     assert store.failed_local_dates == ["2019-03-04"]
     coord.complete_sync_job.assert_called_once()
+
+
+# --- A deferred DAILY batch keeps the monthly tier off its days (fork issue 170) --------
+
+_KEY = "keykeykeykeykeyk"
+_JAN = [date(2025, 1, 1) + timedelta(days=i) for i in range(31)]
+_DONE = date(2025, 1, 10)  # completed hourly by an older version, with a null hour
+
+
+def _real_coordinator(store: ImportStoreData) -> PGECoordinator:
+    hass = MagicMock()
+    hass.data = {}
+    entry = MagicMock()
+    entry.entry_id = "entry1"
+    entry.data = {CONF_ACCOUNT_ID: "acct", CONF_ACCOUNT_KEY: _KEY}
+    entry.options = {CONF_HOURLY_BACKFILL_DAYS: 0}
+    auth = MagicMock()
+    auth.account_key = _KEY
+    auth.auth_mode = "token"
+    auth.ensure_valid_token = AsyncMock()
+    coord = PGECoordinator(hass, entry, auth, MagicMock())
+    coord._import_store = store
+    coord.async_update_listeners = MagicMock()
+    return coord
+
+
+def _daily_iv(day: date) -> UsageInterval:
+    start, end = local_day_bounds(day)
+    return replace(_period(start, end, "30"), account_key=_KEY, resolution=UsageResolution.DAILY)
+
+
+def _january_responses(coord: PGECoordinator) -> None:
+    coord.async_get_usage_with_auth_retry = AsyncMock(
+        return_value=UsageResponse(
+            UsageResolution.DAILY, [_daily_iv(d) for d in _JAN if d != _DONE], None, None, None, None
+        )
+    )
+    period_start, _ = local_day_bounds(date(2025, 1, 1))
+    period_end, _ = local_day_bounds(date(2025, 2, 1))
+    coord.async_get_monthly_usage_with_auth_retry = AsyncMock(
+        return_value=UsageResponse(
+            UsageResolution.MONTHLY,
+            [replace(_period(period_start, period_end, "900"), account_key=_KEY)],
+            None,
+            None,
+            None,
+            None,
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_daily_batch_deferred_for_the_null_hour_record_is_not_closed_by_the_monthly_tier(monkeypatch):
+    """Review finding: the null-hour read fails, the DAILY batch is deferred (``RECORD_PENDING``).
+
+    The days stay incomplete with no marker. Without the skip the monthly tier
+    ran, skipped its period because January already has a completed day, and
+    closed every covered day with no statistics.
+    """
+    monkeypatch.setattr(backfill, "BACKFILL_DELAY_BETWEEN_CHUNKS", 0)
+    monkeypatch.setattr(coordinator_mod, "async_save_import_state", AsyncMock())
+
+    async def _read(hass, statistic_id, start, end=None):  # noqa: ARG001
+        raise RuntimeError("recorder down")  # every read of this job fails
+
+    monkeypatch.setattr(stats_mod, "_async_get_stats_map", _read)
+    store = ImportStoreData.from_dict(
+        {
+            "account_key": _KEY,
+            "completed_local_dates": [_DONE.isoformat()],
+            "coarse_provenance_migration_done": True,
+        }
+    )
+    assert store.null_hours_migration_done is False
+    coord = _real_coordinator(store)
+    _january_responses(coord)
+
+    start = datetime(2025, 1, 1, tzinfo=PGE_TZ)
+    end = datetime(2025, 1, 31, 23, 59, tzinfo=PGE_TZ)
+    await backfill.async_backfill_range(MagicMock(), "entry1", coord, start, end)
+
+    assert store.null_hours_migration_done is False
+    assert store.completed_local_dates == [_DONE.isoformat()]
+    coord.async_get_monthly_usage_with_auth_retry.assert_not_awaited()
+    assert coord.sync_progress.status == "failed"
+    assert coord.sync_progress.error == "Incomplete days=30 failed=0; daily import deferred"
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.asyncio
+async def test_the_monthly_tier_runs_unless_a_daily_batch_was_deferred(monkeypatch, deferred):
+    store = ImportStoreData(account_key=_KEY, target_start="2025-01-01", target_end="2025-01-31")
+    coord = _real_coordinator(store)
+    monkeypatch.setattr(coordinator_mod, "async_save_import_state", AsyncMock())
+
+    async def _daily(*args, report, **kwargs):  # noqa: ARG001
+        report.deferred = deferred
+        return False
+
+    monthly = AsyncMock(return_value=None)
+    monkeypatch.setattr(backfill, "_async_backfill_daily", _daily)
+    monkeypatch.setattr(backfill, "_async_backfill_monthly", monthly)
+
+    start = datetime(2025, 1, 1, tzinfo=PGE_TZ)
+    end = datetime(2025, 1, 31, 23, 59, tzinfo=PGE_TZ)
+    await backfill.async_backfill_range(MagicMock(), "entry1", coord, start, end)
+
+    assert monthly.await_count == (0 if deferred else 1)
+    assert coord.sync_progress.error == (
+        "Incomplete days=31 failed=0" + ("; daily import deferred" if deferred else "")
+    )
+    # The days stay incomplete, so the targets stay set for the next run.
+    assert (store.target_start, store.target_end) == ("2025-01-01", "2025-01-31")

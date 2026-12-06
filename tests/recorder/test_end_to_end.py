@@ -78,7 +78,7 @@ from custom_components.pge_energy.const import DOMAIN, VERSION
 from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
 from custom_components.pge_energy.diagnostics import async_get_config_entry_diagnostics
 from custom_components.pge_energy.panel_settings import PanelSettings, async_save_panel_settings
-from custom_components.pge_energy.websocket import websocket_sync_subscribe
+from custom_components.pge_energy.websocket import websocket_accounts, websocket_sync_subscribe
 from tests.recorder.pge_fake_backend import (
     API_HOST,
     BIG_MIDNIGHT,
@@ -496,6 +496,34 @@ async def test_first_sync_requests_the_expected_ranges(e2e: EndToEnd) -> None:
     assert e2e.backend.usage_requests("MONTHLY") == []
 
 
+# From tests/fixtures/billing/payment_history_page.json: the current statement and the one before.
+FIXTURE_LAST_TWO_STATEMENTS = [
+    {"start": "2026-06-04T07:00:00+00:00", "end": "2026-07-06T07:00:00+00:00"},
+    {"start": "2026-05-05T07:00:00+00:00", "end": "2026-06-04T07:00:00+00:00"},
+]
+
+
+def _panel_statements(hass: HomeAssistant) -> list[dict[str, str]]:
+    """``billing_statements`` of the one account in the panel's ``pge_energy/accounts`` answer.
+
+    The billing sync walked the history from its top, so the answer also says
+    the list holds the previous statement (``previous_statement_known``), and
+    its ``statements_revision`` is the one the sync messages carry, so an open
+    panel holding this list reads nothing more.
+    """
+    connection = MagicMock()
+    websocket_accounts(hass, connection, {"id": 1, "type": f"{DOMAIN}/accounts"})
+    (account,) = connection.send_result.call_args.args[1]["accounts"]
+    assert account["previous_statement_known"] is True
+    subscription = MagicMock()
+    subscription.subscriptions = {}
+    websocket_sync_subscribe(hass, subscription, {"id": 2, "type": f"{DOMAIN}/sync/subscribe"})
+    (snapshot,) = subscription.send_message.call_args.args[0]["event"]["entries"]
+    subscription.subscriptions[2]()
+    assert snapshot["statements_revision"] == account["statements_revision"]
+    return account["billing_statements"]
+
+
 async def test_entities_show_the_synced_values(e2e: EndToEnd) -> None:
     lifetime_kwh = sum(kwh for _start, kwh in _expected_consumption_rows())
     lifetime_cost = sum(cost for _start, cost in _expected_cost_rows())
@@ -521,6 +549,9 @@ async def test_entities_show_the_synced_values(e2e: EndToEnd) -> None:
     assert float(e2e.state("sensor", "current_bill_kwh").state) == 1358
     assert e2e.coordinator.billing_freshness.last_error is None
     assert NOW <= e2e.coordinator.billing_freshness.last_success <= dt_util.utcnow()
+    # The statement dates for the panel's Last cycle (fork issue 189): the
+    # current statement, then the one before it, from the payment history.
+    assert _panel_statements(e2e.hass)[:2] == FIXTURE_LAST_TWO_STATEMENTS
 
     store = e2e.coordinator.import_store
     assert sorted(store.completed_local_dates) == [d.isoformat() for d in DAILY_DAYS + HOURLY_DAYS]
@@ -804,9 +835,76 @@ async def test_unload_and_reload_from_stored_state(e2e: EndToEnd, caplog: pytest
     assert "deferred after a reload" in caplog.text
     after = {(p, s): e2e.state(p, s).state for p, suffixes in watched.items() for s in suffixes}
     assert after == before
+    # The panel's statement dates come back from the Store too (fork issue 189).
+    assert _panel_statements(hass)[:2] == FIXTURE_LAST_TWO_STATEMENTS
     # Pytest stops capturing output for a moment between the test and its
     # teardown; a busy recorder thread would log straight to the terminal.
     await async_wait_recording_done(hass)
+
+
+async def test_poll_after_a_history_sync_imports_while_the_next_sync_runs(
+    e2e: EndToEnd, freezer: FrozenDateTimeFactory, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fork issue 178: polls armed by a finished history sync must not be taken for that run.
+
+    The set-up sync's last act is a refresh request that arms the interval
+    polls. Home Assistant copies the caller's context into those timers, so
+    unless the run unbinds its generation first, every later poll carries it. A
+    second run (held open here) moves the generation on, and each poll would
+    then defer its correction import until that run ends.
+    """
+    hass, backend, coordinator = e2e.hass, e2e.backend, e2e.coordinator
+    # The refresh the set-up sync asked for fell inside the reload breaker and
+    # waits for it to open; it arms the poll chain once it ran.
+    freezer.tick(timedelta(seconds=62))
+    await _settle(hass)
+    assert coordinator.update_interval is not None
+    interval = coordinator.update_interval
+
+    # Hold the second history sync open: it ends only when the test says so.
+    release = asyncio.Event()
+
+    async def _held_backfill(*_args: Any, **_kwargs: Any) -> None:
+        await release.wait()
+
+    monkeypatch.setattr(pge_init, "async_backfill_range", _held_backfill)
+    generation = coordinator.backfill_generation
+    await e2e.call(
+        "backfill",
+        {
+            "entry_id": e2e.entry.entry_id,
+            "start_date": "2026-07-14T07:00:00+00:00",
+            "end_date": "2026-07-16T06:59:59+00:00",
+        },
+    )
+    assert coordinator.backfill_generation == generation + 1
+    assert coordinator.backfill_in_progress
+    try:
+        hourly_before = len(backend.usage_requests("HOURLY"))
+        updated_before = coordinator.freshness.last_successful_update
+        freezer.tick(interval + timedelta(minutes=1))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done()
+        # Wait for the poll to end, in success or in a soft failure.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 15
+        while loop.time() < deadline:
+            await asyncio.sleep(0.05)
+            await hass.async_block_till_done()
+            freshness = coordinator.freshness
+            if freshness.last_successful_update != updated_before or freshness.last_api_error is not None:
+                break
+        # The poll fetched the correction window 07-20..07-22 and imported it.
+        assert len(backend.usage_requests("HOURLY")) == hourly_before + 3
+        await async_wait_recording_done(hass)
+        assert "correction import deferred" not in caplog.text
+        freshness = coordinator.freshness
+        assert freshness.last_api_error is None
+        assert freshness.last_successful_update != updated_before
+        assert coordinator.backfill_in_progress  # the run was still going
+    finally:
+        release.set()
+    await _settle(hass)
 
 
 async def test_open_panel_subscription_follows_an_entry_reload(e2e: EndToEnd) -> None:

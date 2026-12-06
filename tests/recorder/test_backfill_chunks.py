@@ -228,3 +228,142 @@ async def test_a_day_a_poll_completes_while_the_chunk_holds_it_keeps_the_poll_va
     for start in sorted(by_start):
         running += float(by_start[start]["state"])
         assert float(by_start[start]["sum"]) == pytest.approx(running, abs=1e-6)
+
+
+# --- Fall-back day: a failed hourly re-download is retried at the next start ---------
+
+FALL_BACK = date(2026, 11, 1)
+FALL_BACK_TODAY = date(2026, 12, 3)
+FALL_BACK_KEY = "recorderfallback19b"
+_MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+
+
+def _fall_back_daily_total() -> UsageInterval:
+    start, end = local_day_bounds(FALL_BACK)
+    return UsageInterval(
+        account_key=FALL_BACK_KEY,
+        resolution=UsageResolution.DAILY,
+        start=start,
+        end=end,
+        kwh=Decimal("27.0"),
+        amount=Decimal("0"),
+        temperature=None,
+        usage_status=None,
+        interval_size=None,
+        source_timestamp=None,
+    )
+
+
+def _fall_back_hourly_response():
+    """The live 2026-11-01 shape: 01:00 sent once, plus the next-midnight boundary row."""
+    from custom_components.pge_energy.api import _parse_usage_response
+
+    def row(day: date, hour: int, kwh: str, amount: float) -> dict:
+        return {
+            "intervalTime": f"{day.day:02d}-{_MONTHS[day.month - 1]}-{day.year} {hour:02d}:00:00",
+            "kwh": kwh,
+            "intervalSize": 60,
+            "usageStatus": "kWh-Delivered",
+            "amount": amount,
+            "temperature": "48",
+        }
+
+    rows = [row(FALL_BACK, h, "12.5" if h == 0 else "1.25", 3.5 if h == 0 else 0.25) for h in range(24)]
+    rows.append(row(FALL_BACK + timedelta(days=1), 0, "2.0", 0.5))
+    return _parse_usage_response(
+        {"data": {"getUsageCompare": {"hourlyUsageList": rows}}}, UsageResolution.HOURLY, FALL_BACK_KEY
+    )
+
+
+@pytest.mark.asyncio
+async def test_fall_back_day_parked_again_after_a_failed_download_is_reopened_next_start(
+    recorder_mock, hass, monkeypatch
+):
+    """Fork issue 19: the reopen has no one-time flag, so one transient failure is not final.
+
+    Start 1 reopens the day, its hourly fetch fails once, and the same job's
+    daily tier parks the DAILY total again. Start 2 reopens it again and the
+    hourly download replaces the total. Start 3 reopens nothing.
+    """
+    from custom_components.pge_energy.exceptions import PGEConnectionError
+    from custom_components.pge_energy.models import UsageResponse
+    from custom_components.pge_energy.statistics import stage_coarse_totals
+
+    assert await async_setup_component(hass, "homeassistant", {})
+    await hass.async_block_till_done()
+    monkeypatch.setattr("custom_components.pge_energy.options.today_local", lambda: FALL_BACK_TODAY)
+    monkeypatch.setattr(backfill, "today_local", lambda: FALL_BACK_TODAY)
+    saves = AsyncMock(return_value=True)
+    monkeypatch.setattr("custom_components.pge_energy.coordinator.async_save_import_state", saves)
+    monkeypatch.setattr(backfill, "BACKFILL_DELAY_BETWEEN_CHUNKS", 0)
+
+    entry = MagicMock()
+    entry.entry_id = "entry-fallback"
+    entry.data = {"account_id": "acct", "account_key": FALL_BACK_KEY}
+    entry.options = {}
+    auth = MagicMock(account_key=FALL_BACK_KEY, auth_mode="credential")
+    auth.ensure_valid_token = AsyncMock(return_value="tok")
+    coord = PGECoordinator(hass, entry, auth, MagicMock())
+    coord.async_refresh_lifetime_totals = AsyncMock()
+    coord.async_persist_sync_progress = AsyncMock()
+    coord.persist_auth_to_entry = MagicMock()
+    store = coord.import_store
+    store.coarse_provenance_migration_done = True
+
+    # The owner's store: the day was completed through the DAILY tier.
+    parked = [_fall_back_daily_total()]
+    stage_coarse_totals(store, parked, include_cost=True)
+    await async_import_with_baseline(hass, FALL_BACK_KEY, parked, coarse_record=store)
+    await async_wait_recorder_queue(hass)
+    store.completed_local_dates = [FALL_BACK.isoformat()]
+    assert store.coarse_kwh_dates == {"2026-11-01": "daily"}
+
+    hourly_calls: list[int] = []
+
+    async def usage(start, end, resolution=UsageResolution.HOURLY):
+        if resolution == UsageResolution.HOURLY:
+            hourly_calls.append(1)
+            if len(hourly_calls) == 1:
+                raise PGEConnectionError("timeout")  # one transient failure
+            return _fall_back_hourly_response()
+        assert resolution == UsageResolution.DAILY
+        return UsageResponse(UsageResolution.DAILY, [_fall_back_daily_total()], None, None, None, None)
+
+    coord.async_get_usage_with_auth_retry = usage
+    day_start, day_end = local_day_bounds(FALL_BACK)
+
+    async def start_and_sync() -> None:
+        await backfill.async_reopen_fall_back_days(coord)
+        await backfill.async_backfill_range(hass, entry.entry_id, coord, day_start, day_end - timedelta(milliseconds=1))
+        await async_wait_recorder_queue(hass)
+
+    kwh_sid = _get_statistic_id(FALL_BACK_KEY, STATISTIC_ID_SUFFIX_CONSUMPTION)
+
+    async def kwh_rows() -> list[dict]:
+        result = await hass.async_add_executor_job(
+            statistics_during_period, hass, day_start, day_end, {kwh_sid}, "hour", None, {"state", "sum"}
+        )
+        return result.get(kwh_sid) or []
+
+    # Start 1: reopened, hourly fails, the daily tier parks the total again.
+    await start_and_sync()
+    assert store.completed_local_dates == ["2026-11-01"]
+    assert store.coarse_kwh_dates == {"2026-11-01": "daily"}
+    assert [float(r["state"]) for r in await kwh_rows()] == [27.0]
+
+    # Start 2: reopened again; the hourly download replaces the total.
+    await start_and_sync()
+    assert len(hourly_calls) == 2
+    assert store.completed_local_dates == ["2026-11-01"]
+    assert store.coarse_kwh_dates == {}
+    rows = await kwh_rows()
+    gap = datetime(2026, 11, 1, 9, tzinfo=UTC)
+    assert gap.timestamp() not in [r["start"] for r in rows]
+    assert [float(r["state"]) for r in rows] == pytest.approx([12.5, *[1.25] * 23])
+    assert float(rows[-1]["sum"]) == pytest.approx(12.5 + 23 * 1.25)
+
+    # Start 3: nothing left to reopen, nothing saved by the reopen.
+    saves.reset_mock()
+    await backfill.async_reopen_fall_back_days(coord)
+    assert store.completed_local_dates == ["2026-11-01"]
+    saves.assert_not_called()

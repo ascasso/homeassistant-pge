@@ -957,6 +957,8 @@ _KEPT_FIELDS = {
     "coarse_kwh_dates",
     "coarse_cost_dates",
     "coarse_provenance_migration_done",
+    "hourly_null_hours",
+    "null_hours_migration_done",
     "bill_pdf_index",
     "bill_pdf_last_success",
     "bill_pdf_last_error",
@@ -966,6 +968,8 @@ _KEPT_FIELDS = {
     "account_snapshot",
     "programs_snapshot",
     "tracker_estimates",
+    "billing_statements",
+    "billing_statements_known_for",
     "tip_intervals",
     "last_successful_update",
     "newest_interval",
@@ -1013,6 +1017,9 @@ async def test_reset_checkpoint_clears_import_progress_and_keeps_every_other_fie
         assert filled[f.name] != _field_default(f), f.name
         setattr(store, f.name, filled[f.name])
     coord._sync_progress = SyncProgressSnapshot(status="complete", phase="idle", done=3, total=3, percent=100)
+    # The filled flag is False, so the reset would run the null-hour migration
+    # first (fork issue 170); that path has its own tests.
+    coord.async_null_hours_ready_locked = AsyncMock(return_value=True)
     saved: list[tuple[ImportStoreData, bool]] = []
 
     async def _rec_save(hass, entry_id, data, *, critical=True):  # noqa: ARG001

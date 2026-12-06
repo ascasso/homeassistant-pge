@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant
 
 from .const import (
     BACKFILL_TIER_TIMEOUT,
+    COARSE_TIER_DAILY,
     CONF_BACKFILL_CONCURRENCY,
     CONF_HOURLY_BACKFILL_DAYS,
     CONF_INCLUDE_COST,
@@ -37,10 +38,11 @@ from .options import (
     days_covered_by_interval,
     get_entry_option,
     iter_month_windows,
+    resolve_history_bounds,
 )
 from .statistics import async_import_with_baseline
 from .store import ImportStoreData
-from .time_util import PGE_TZ, iter_local_days, local_day_bounds, today_local
+from .time_util import PGE_TZ, is_fall_back_day, iter_local_days, local_day_bounds, today_local
 from .usage_direction import explicit_gap_intervals, importable_energy_intervals
 
 _LOGGER = logging.getLogger(__name__)
@@ -98,6 +100,76 @@ def _hourly_days(coordinator: PGECoordinator) -> int:
             DEFAULT_HOURLY_BACKFILL_DAYS,
         )
     )
+
+
+def fall_back_days_to_reopen(store: ImportStoreData, hourly_range: tuple[date, date] | None) -> list[str]:
+    """Completed fall-back days inside the hourly window that hold a DAILY total.
+
+    Before fork issue 19 the hourly parser put both 01:00 rows of the 25-hour
+    fall-back day on one instant (or PGE sent only one), the day failed hourly
+    validation and the DAILY tier parked one total on its midnight row. Only
+    ``"daily"`` days are listed: a MONTHLY total is a billing period and is not
+    replaced by one hourly day. ``coarse_kwh_dates`` is left as it is, because
+    the reconcile needs it to recognize the parked total.
+    """
+    if hourly_range is None:
+        return []
+    first, last = hourly_range
+    out: list[str] = []
+    for iso in store.completed_local_dates:
+        if store.coarse_kwh_dates.get(iso) != COARSE_TIER_DAILY:
+            continue
+        try:
+            day = date.fromisoformat(iso)
+        except ValueError:
+            continue
+        if first <= day <= last and is_fall_back_day(day):
+            out.append(iso)
+    return sorted(out)
+
+
+async def async_reopen_fall_back_days(coordinator: PGECoordinator) -> None:
+    """At each start, mark fall-back days that still hold a DAILY total incomplete.
+
+    The next history sync then downloads them hourly, and the reconcile
+    replaces the parked total and retires its record entry
+    (``statistics._reconcile_coarse_fine_rows``), so a day stops matching once
+    its hourly import has landed. There is no flag: when a download fails and
+    the DAILY tier parks the total again, the next start reopens the day again.
+    The window is the one the automatic history sync uses: the history bounds
+    of the entry's options and the newest ``hourly_backfill_days`` of them.
+
+    Runs only after the coarse-total record exists. Saves only when it
+    reopened a day. Never raises.
+    """
+    if coordinator.retired or not coordinator.import_store.coarse_provenance_migration_done:
+        return
+    try:
+        start_day, end_day = resolve_history_bounds(coordinator.entry)
+        hourly_range = compute_hourly_date_range(start_day, end_day, _hourly_days(coordinator))
+        async with coordinator.import_lock:
+            store = coordinator.import_store
+            if coordinator.retired:
+                return
+            reopen = fall_back_days_to_reopen(store, hourly_range)
+            if not reopen:
+                return
+            drop = set(reopen)
+            store.completed_local_dates = [iso for iso in store.completed_local_dates if iso not in drop]
+            _LOGGER.info(
+                "PGE history for %s: fall-back day(s) %s hold a daily total; "
+                "marked incomplete so the next history sync downloads them hourly",
+                coordinator.account_key[:8],
+                ", ".join(reopen),
+            )
+            try:
+                await coordinator.async_save_store(critical=False)
+            except TimeoutError:
+                # The change is in memory and the queued write lands it, as
+                # for the other one-time migrations.
+                _LOGGER.debug("Fall-back day reopen save still pending for %s", coordinator.account_key[:8])
+    except Exception as exc:  # noqa: BLE001 - start-up clean-up; never breaks setup
+        _LOGGER.warning("Fall-back day reopen failed for %s: %s", coordinator.account_key[:8], exc)
 
 
 def _iter_days(start: date, end: date) -> list[date]:
@@ -515,6 +587,18 @@ def _daily_request_window(
     return start_dt, end_excl - timedelta(milliseconds=1)
 
 
+@dataclass
+class _DailyTierReport:
+    """What the daily tier tells the job besides a fatal stop.
+
+    ``deferred``: a batch imported nothing (``BATCH_DEFERRED``, for example
+    while the null-hour record of older days cannot be built), so its days
+    stay incomplete for the next run.
+    """
+
+    deferred: bool = False
+
+
 async def _async_backfill_daily(
     hass: HomeAssistant,
     entry_id: str,
@@ -523,11 +607,23 @@ async def _async_backfill_daily(
     end: date,
     *,
     blocked_days: frozenset[date] = frozenset(),
+    report: _DailyTierReport | None = None,
 ) -> bool:
-    """Run the daily tier; True when a fatal batch must stop all tiers."""
+    """Run the daily tier; True when a fatal batch must stop all tiers.
+
+    A deferred batch is noted in ``report``, so the job can keep the
+    monthly tier off those days.
+    """
     store = coordinator.import_store
     coordinator.update_sync_progress(phase=SYNC_PHASE_DAILY)
     chunk = _Chunk(UsageResolution.DAILY)
+
+    async def _flush() -> str:
+        result = await _async_flush_chunk(hass, entry_id, coordinator, chunk)
+        if result == BATCH_DEFERRED and report is not None:
+            report.deferred = True
+        return result
+
     try:
         for month_start, month_end in iter_month_windows(start, end):
             completed = set(store.completed_local_dates)
@@ -576,15 +672,12 @@ async def _async_backfill_daily(
                 for day in month_incomplete:
                     await _async_note_failed(coordinator, day.isoformat(), "Daily response empty")
                 await _async_save_checkpoint(coordinator)
-            if (
-                chunk.windows >= DAILY_CHUNK_MONTHS
-                and await _async_flush_chunk(hass, entry_id, coordinator, chunk) == BATCH_FATAL
-            ):
+            if chunk.windows >= DAILY_CHUNK_MONTHS and await _flush() == BATCH_FATAL:
                 # Marker retained for boot repair; stop further daily imports.
                 _LOGGER.error("Daily statistics stopping after fatal batch failure")
                 return True
             await asyncio.sleep(BACKFILL_DELAY_BETWEEN_CHUNKS)
-        if await _async_flush_chunk(hass, entry_id, coordinator, chunk) == BATCH_FATAL:
+        if await _flush() == BATCH_FATAL:
             _LOGGER.error("Daily statistics stopping after fatal batch failure")
             return True
     except BaseException:
@@ -728,6 +821,23 @@ async def _async_backfill_monthly(
     return False
 
 
+def _backfill_error_reason(exc: Exception) -> str:
+    """Name the kind of error that ended a backfill, then its own text.
+
+    Used for the sync status at job start and when the job stops mid-run, so
+    both name a failed login the same way (fork issue 141). A login that could
+    not reach the service is not an authentication failure, and neither is an
+    error of none of these classes.
+    """
+    if isinstance(exc, PGERateLimitError):
+        return f"rate limited ({exc})"
+    if isinstance(exc, PGELoginConnectionError):
+        return f"login failed ({exc})"
+    if isinstance(exc, PGEAuthenticationError):
+        return f"authentication failed ({exc})"
+    return f"unexpected error ({type(exc).__name__}: {exc})"
+
+
 async def _async_stop_backfill(
     coordinator: PGECoordinator,
     days: list[date],
@@ -742,14 +852,7 @@ async def _async_stop_backfill(
     """
     store = coordinator.import_store
     remaining = sum(1 for d in days if d.isoformat() not in store.completed_local_dates)
-    if isinstance(exc, PGERateLimitError):
-        kind = "rate limited"
-    elif isinstance(exc, PGELoginConnectionError):
-        kind = "login failed"
-    else:
-        kind = "authentication failed"
-    reason = f"{kind} ({exc})"
-    message = f"Backfill stopped: {reason}; {remaining} day(s) left for the next sync"
+    message = f"Backfill stopped: {_backfill_error_reason(exc)}; {remaining} day(s) left for the next sync"
     _LOGGER.error("PGE %s", message)
     coordinator.fail_sync_job(message)
     await coordinator.async_persist_sync_progress()
@@ -788,8 +891,9 @@ async def async_backfill_range(
         await coordinator.auth_manager.ensure_valid_token(force=coordinator.auth_manager.auth_mode == "credential")
         coordinator.persist_auth_to_entry()
     except Exception as exc:
-        _LOGGER.warning("Backfill auth failed before fetch: %s", exc)
-        coordinator.fail_sync_job(f"Authentication failed: {exc}")
+        message = f"Backfill could not start: {_backfill_error_reason(exc)}"
+        _LOGGER.warning("PGE %s", message)
+        coordinator.fail_sync_job(message)
         await coordinator.async_persist_sync_progress()
         return
 
@@ -849,6 +953,7 @@ async def async_backfill_range(
 
     marker_retained = fatal_stop or coordinator.import_store.dirty_from is not None
     remaining = [] if marker_retained else [d for d in days if d.isoformat() not in store.completed_local_dates]
+    daily_report = _DailyTierReport()
     if remaining:
         _LOGGER.info("Backfill daily tier for %s incomplete day(s)", len(remaining))
         try:
@@ -865,6 +970,7 @@ async def async_backfill_range(
                         remaining[0],
                         remaining[-1],
                         blocked_days=blocked_days,
+                        report=daily_report,
                     ),
                     timeout=BACKFILL_TIER_TIMEOUT.total_seconds(),
                 )
@@ -877,6 +983,16 @@ async def async_backfill_range(
 
     marker_retained = fatal_stop or coordinator.import_store.dirty_from is not None
     remaining = [] if marker_retained else [d for d in days if d.isoformat() not in store.completed_local_dates]
+    if remaining and daily_report.deferred:
+        # A deferred DAILY batch imported nothing and left its days
+        # incomplete. The monthly tier would close them without statistics
+        # when it skips a period for finer days in the same month. Skip it
+        # this run; the targets stay set and the next run retries the days.
+        _LOGGER.warning(
+            "Backfill monthly tier skipped: a daily import was deferred; %s day(s) stay incomplete for the next run",
+            len(remaining),
+        )
+        remaining = []
     if remaining:
         _LOGGER.info("Backfill monthly tier for %s incomplete day(s)", len(remaining))
         try:
@@ -914,5 +1030,8 @@ async def async_backfill_range(
         await coordinator.async_persist_sync_progress()
     else:
         failed_in_job = [iso for iso in store.failed_local_dates if iso in in_job]
-        coordinator.fail_sync_job(f"Incomplete days={len(remaining)} failed={len(failed_in_job)}")
+        message = f"Incomplete days={len(remaining)} failed={len(failed_in_job)}"
+        if daily_report.deferred:
+            message += "; daily import deferred"
+        coordinator.fail_sync_job(message)
         await coordinator.async_persist_sync_progress()

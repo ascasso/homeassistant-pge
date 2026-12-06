@@ -73,6 +73,7 @@ from .ptr_events import PtrEventCoordinator
 from .statistics import (
     async_import_with_baseline,
     async_migrate_coarse_provenance,
+    async_migrate_null_hours,
     async_refresh_lifetime_totals,
     async_repair_suffix_sums,
 )
@@ -111,9 +112,14 @@ def _format_statistics_import_error(hass: HomeAssistant, exc: BaseException) -> 
     return f"Statistics import failed: {exc}"
 
 
-# Poll soft-fail messages for a transaction that did not import.
+# Poll soft-fail messages for a transaction that did not import. The poll
+# imports HOURLY rows only, and an hourly import makes no durable checkpoint
+# save (fork issues 126 and 134). It also runs with no backfill run generation
+# bound (fork issue 178), so DEFERRED here is neither "checkpoint not saved"
+# nor a replaced backfill run (fork issue 140): it is a retired coordinator,
+# an unload that began after this poll started.
 _IMPORT_NOT_RUN_MESSAGES = {
-    ImportOutcome.DEFERRED: "correction import deferred: checkpoint not saved, or the entry is unloading",
+    ImportOutcome.DEFERRED: "correction import deferred: the entry is unloading",
     ImportOutcome.RECOVERY_PENDING: "correction import skipped: retained recovery marker awaiting repair",
     ImportOutcome.RECORD_PENDING: (
         "Statistics import deferred: coarse-total record not built yet (recorder read failed); will retry"
@@ -972,6 +978,40 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.error("Coarse-total record migration failed: %s", exc)
             return False
 
+    async def async_migrate_null_hours_if_needed(self) -> None:
+        """Build the null-hour record of days completed before it existed, once (fork issue 170).
+
+        Reads the recorder only. Setup runs it after the coarse-total
+        migration, but it does not depend on that record.
+        """
+        if self._import_store.null_hours_migration_done:
+            return
+        async with self.import_lock:
+            await self.async_null_hours_ready_locked()
+
+    async def async_null_hours_ready_locked(self) -> bool:
+        """True when the null-hour record of older days is built; caller holds import_lock.
+
+        An import with DAILY or MONTHLY rows must not run before it: a day
+        completed hourly before the record existed would take a DAILY total
+        and lose its real hours. A checkpoint reset must not run before it
+        either: the reset clears ``completed_local_dates``, the migration's
+        only input. A failed migration (recorder read) is retried here.
+        All-HOURLY imports do not call this. Never raises.
+        """
+        if self._import_store.null_hours_migration_done:
+            return True
+        try:
+            return await async_migrate_null_hours(
+                self.hass,
+                self.account_key,
+                self._import_store,
+                save_store=self.async_save_store,
+            )
+        except Exception as exc:
+            _LOGGER.error("Null-hour record migration failed: %s", exc)
+            return False
+
     async def async_reset_checkpoint(self) -> None:
         async with self.job_lock:
             if self.backfill_in_progress:
@@ -987,6 +1027,25 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # nothing acquires job_lock while holding import_lock) guarantees
                 # this reset cannot erase a durable dirty_from mid-import.
                 async with self.import_lock:
+                    # Both one-time records read ``completed_local_dates``,
+                    # which the reset clears: build them first, and refuse the
+                    # reset while either cannot be built, because cleared days
+                    # are never read again. The coarse-total migration takes a
+                    # lone midnight value for a DAILY total only on a completed
+                    # day; unrecorded, partial hours imported later land on top
+                    # of it. The null-hour migration reads completed days only
+                    # (fork issue 170); without it, the backfill after the
+                    # reset would zero their hours with DAILY totals.
+                    if not await self.async_coarse_record_ready_locked():
+                        raise UpdateFailed(
+                            "Import checkpoint not reset: the record of stored DAILY and MONTHLY totals could not "
+                            "be built (recorder read failed). Try again later."
+                        )
+                    if not await self.async_null_hours_ready_locked():
+                        raise UpdateFailed(
+                            "Import checkpoint not reset: the null-hour record of days stored before this "
+                            "version could not be built (recorder read failed). Try again later."
+                        )
                     # In place, on the one live object (fork issue 87): only
                     # usage import progress is forgotten. The coarse record,
                     # bill PDF index, PTR state, snapshots and the rest stay,
@@ -1286,9 +1345,15 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.update_interval = timedelta(seconds=extra)
 
     async def _async_update_data(self) -> dict[str, Any]:
+        # A poll is never part of a backfill run, however it was scheduled: the
+        # debouncer and the interval timer copy the context of whoever armed
+        # them (fork issue 178). Unbinding also keeps a refresh awaited from
+        # inside a run from taking the run's own stale-generation guards.
+        run_token = _backfill_run_generation.set(None)
         try:
             return await self._async_poll_usage()
         finally:
+            _backfill_run_generation.reset(run_token)
             if self._refresh_suppressed:
                 # This poll was the deferred retry. Come back at the deadline
                 # instead of waiting out the full schedule. A successful poll

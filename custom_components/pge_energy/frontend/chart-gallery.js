@@ -13,19 +13,22 @@ import {
   createSankey,
   createThemeRiver,
   createWaterfall,
-} from "./charts.js?v=0.14.3";
-import { todColors } from "./theme.js?v=0.14.3";
+} from "./charts.js?v=0.14.4";
+import { todColors } from "./theme.js?v=0.14.4";
 import {
+  billingDataEnd,
   estimatePlanCostSeries,
   fetchStatisticSeries,
+  isSecondRepeatedPacificHour,
   pacificParts,
   pacificMidnightUtc,
   pacificYmd,
   publishedDataEnd,
+  shiftPacificYmd,
   TOD_PERIOD_LABELS,
   todPeriodForPacific,
   isTodOffPeakDay,
-} from "./data.js?v=0.14.3";
+} from "./data.js?v=0.14.4";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const HOURS = Array.from({ length: 24 }, (_, hour) => String(hour).padStart(2, "0"));
@@ -72,17 +75,17 @@ function hoursOfDay(samples, ymd) {
   return hours;
 }
 
-function shiftPacificYmd(ymd, { days = 0, months = 0, years = 0 } = {}) {
-  const [year, month, day] = ymd.split("-").map(Number);
-  const date = new Date(Date.UTC(year + years, month - 1 + months, day + days));
-  const yy = date.getUTCFullYear();
-  const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
-  const dd = String(date.getUTCDate()).padStart(2, "0");
-  return `${yy}-${mm}-${dd}`;
-}
-
 function pacificRangeStart(end, offset) {
   return pacificMidnightUtc(shiftPacificYmd(pacificYmd(end), offset));
+}
+
+/**
+ * The five years of day rows the weather gallery reads (`renderWeatherMoney`),
+ * ending at ``end``. The panel's heatmap year chips find that read in the
+ * statistics cache with these exact bounds (fork issue 188), so both use this.
+ */
+export function galleryDayWindow(end = publishedDataEnd()) {
+  return { start: pacificRangeStart(end, { years: -5 }), end };
 }
 
 function nextPacificYmd(ymd) {
@@ -95,16 +98,32 @@ function expectedHourlySamples(ymd) {
   return Math.round((end - start) / 3600000);
 }
 
-function publishedWeekComplete(samples, keys) {
-  if (!keys || keys.length !== 7) return false;
-  for (const ymd of keys) {
-    let count = 0;
-    for (const sample of samples) {
-      if (pacificYmd(sample.ts) === ymd && sample.kwh != null) count += 1;
-    }
-    if (count < expectedHourlySamples(ymd)) return false;
+/**
+ * True when every hour of the Pacific day has a sample. PGE sends the repeated
+ * 01:00 hour of the fall-back day once, so its second occurrence is optional
+ * (`isSecondRepeatedPacificHour`, the rule `estimatePlanCostSeries` and
+ * `overnightFloorDays` share). Counts distinct hour starts, so a duplicated
+ * sample fills no other hour.
+ */
+export function pacificDayHasAllHours(samples, ymd) {
+  const start = pacificMidnightUtc(ymd).getTime();
+  const slots = expectedHourlySamples(ymd);
+  const seen = new Set();
+  for (const sample of samples) {
+    if (sample.kwh == null || pacificYmd(sample.ts) !== ymd) continue;
+    const ms = sample.ts < 1e12 ? sample.ts * 1000 : sample.ts;
+    seen.add(Math.floor((ms - start) / 3600000));
+  }
+  for (let slot = 0; slot < slots; slot++) {
+    if (seen.has(slot)) continue;
+    if (!isSecondRepeatedPacificHour(new Date(start + slot * 3600000))) return false;
   }
   return true;
+}
+
+export function publishedWeekComplete(samples, keys) {
+  if (!keys || keys.length !== 7) return false;
+  return keys.every((ymd) => pacificDayHasAllHours(samples, ymd));
 }
 
 async function mountCycleRace(panel, fns, stamp, end) {
@@ -762,8 +781,7 @@ export async function renderWeatherMoney(panel, fns) {
   panel._galleryDays = null;
   panel._galleryBillAmount = null;
   if (!panel._account) return;
-  const end = publishedDataEnd();
-  const start5 = pacificRangeStart(end, { years: -5 });
+  const { start: start5, end } = galleryDayWindow();
   const [kwhDay, costDay, tempDay] = await Promise.all([
     fetchRole(panel, "consumption", { start: start5, end, period: "day" }),
     fetchRole(panel, "cost", { start: start5, end, period: "day" }),
@@ -795,9 +813,11 @@ export async function renderWeatherMoney(panel, fns) {
       series: [{ name: "Mean kWh", values: bins.map((row) => row.meanKwh), type: "bar" }],
     }),
   );
+  // A billing-type value is valid today: read through the end of today, not the
+  // published usage end (fork issue 186).
   const savings = await fetchRole(panel, "ytd_program_savings", {
     start: start5,
-    end,
+    end: billingDataEnd(),
     period: "day",
     field: "means",
   });
@@ -818,6 +838,7 @@ export async function renderBillingCharts(panel, fns) {
   const end = publishedDataEnd();
   const start5 = pacificRangeStart(end, { years: -5 });
   const startBills = new Date("2019-01-01T00:00:00.000Z");
+  const billingEnd = billingDataEnd();
   let days = panel._galleryDays;
   const daily = days ? Promise.resolve(null) : Promise.all([
     fetchRole(panel, "consumption", { start: start5, end, period: "day" }),
@@ -829,8 +850,9 @@ export async function renderBillingCharts(panel, fns) {
     fetchRole(panel, "bill_kwh", { start: startBills, end, period: "hour" }),
     fetchRole(panel, "cost", { start: startBills, end, period: "hour" }),
     fetchRole(panel, "consumption", { start: startBills, end, period: "hour" }),
-    fetchRole(panel, "account_balance", { start: start5, end, period: "day", field: "means" }),
-    fetchRole(panel, "amount_due", { start: start5, end, period: "day", field: "means" }),
+    // Balance and amount due are valid today: read through the end of today (fork issue 186).
+    fetchRole(panel, "account_balance", { start: start5, end: billingEnd, period: "day", field: "means" }),
+    fetchRole(panel, "amount_due", { start: start5, end: billingEnd, period: "day", field: "means" }),
   ]);
   if (galleryStale(panel, stamp)) return;
   if (!days) {

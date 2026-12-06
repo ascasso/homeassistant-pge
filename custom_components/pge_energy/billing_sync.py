@@ -15,13 +15,19 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import aiohttp_client
 
 from .bill_pdf_sync import async_sync_bill_pdfs, index_bill_from_ledger_event, index_bill_from_snapshot
-from .billing_api import PGEBillingApiClient
+from .billing_api import PGEBillingApiClient, ends_billing_sync
 from .billing_models import (
     BillingFreshness,
     EnergyTrackerEstimates,
     LedgerEvent,
     NetMeteringSnapshot,
     RateCompareSnapshot,
+)
+from .billing_statements import (
+    PreviousStatementScan,
+    mark_previous_statement_known,
+    record_statement_from_snapshot,
+    record_statements_from_ledger,
 )
 from .billing_statistics import (
     _floor_hour,
@@ -95,6 +101,8 @@ async def async_run_billing_sync(
         coordinator.persist_auth_to_entry()
         coordinator.account_snapshot = snapshot
         index_bill_from_snapshot(store, snapshot)
+        # Statement dates for the panel's Last cycle preset (fork issue 189).
+        record_statement_from_snapshot(store, snapshot)
 
         now = datetime.now(UTC)
         await async_import_billing_snapshot(hass, account_key, account_id, snapshot, now)
@@ -112,6 +120,7 @@ async def async_run_billing_sync(
                 encrypted_person_id=encrypted_person_id,
                 page_limit=page_limit,
                 max_pages=max_pages,
+                current_bill_start=snapshot.bill.period_start if snapshot.bill is not None else None,
             )
         else:
             _LOGGER.debug("Skipping ledger paging — encrypted account/person id missing")
@@ -238,7 +247,8 @@ async def _async_fetch_tracker_estimates(
     """Fetch Current Use estimates, keeping the last good value on failure.
 
     These estimates are cosmetic next to usage/ledger data, so a failure here
-    must not abort the rest of the billing sync.
+    must not abort the rest of the billing sync. A failed login does
+    (``ends_billing_sync``).
     """
     try:
         return await client.get_energy_tracker_estimates(
@@ -252,6 +262,8 @@ async def _async_fetch_tracker_estimates(
         PGERateLimitError,
         PGEAuthorizationError,
     ) as exc:
+        if ends_billing_sync(client, exc):
+            raise
         _LOGGER.debug("Open-cycle estimates unavailable: %s", exc)
         return previous
 
@@ -263,7 +275,11 @@ async def _async_fetch_net_metering(
     encrypted_account_number: str,
     encrypted_premise_id: str,
 ) -> NetMeteringSnapshot | None:
-    """Gated net-metering fetch: only runs when solar export evidence exists."""
+    """Gated net-metering fetch: only runs when solar export evidence exists.
+
+    Any failure keeps the last-good snapshot, except one that ends the
+    billing sync (``ends_billing_sync``).
+    """
     has_return = coordinator.lifetime_return_kwh is not None and coordinator.lifetime_return_kwh > 0
     has_nm_program = False
     if coordinator.programs_snapshot is not None:
@@ -284,9 +300,13 @@ async def _async_fetch_net_metering(
         PGERateLimitError,
         PGEAuthorizationError,
     ) as exc:
+        if ends_billing_sync(client, exc):
+            raise
         _LOGGER.debug("Net metering details unavailable: %s", exc)
         return coordinator.net_metering_snapshot
     except Exception as exc:  # noqa: BLE001
+        if ends_billing_sync(client, exc):
+            raise
         _LOGGER.debug("Net metering fetch failed: %s", exc)
         return coordinator.net_metering_snapshot
     if not snapshot.attributes or not _snapshot_has_values(snapshot):
@@ -302,7 +322,11 @@ async def _async_fetch_rate_compare(
     account_number: str,
     previous: RateCompareSnapshot | None,
 ) -> RateCompareSnapshot | None:
-    """Best-effort rate comparison; diagnostic only."""
+    """Best-effort rate comparison; diagnostic only.
+
+    Any failure keeps the last-good snapshot, except one that ends the
+    billing sync (``ends_billing_sync``).
+    """
     try:
         snapshot = await client.get_rate_compare(account_number)
     except (
@@ -312,9 +336,13 @@ async def _async_fetch_rate_compare(
         PGERateLimitError,
         PGEAuthorizationError,
     ) as exc:
+        if ends_billing_sync(client, exc):
+            raise
         _LOGGER.debug("Rate compare unavailable: %s", exc)
         return previous
     except Exception as exc:  # noqa: BLE001
+        if ends_billing_sync(client, exc):
+            raise
         _LOGGER.debug("Rate compare fetch failed: %s", exc)
         return previous
     if not snapshot.attributes or not _snapshot_has_values(snapshot):
@@ -338,6 +366,7 @@ async def _async_page_ledger(
     encrypted_person_id: str,
     page_limit: int,
     max_pages: int,
+    current_bill_start: datetime | None = None,
 ) -> None:
     """Import ledger rows a whole UTC hour at a time, checkpointing after each import.
 
@@ -373,6 +402,17 @@ async def _async_page_ledger(
     cannot keep the history open forever. A run that imports rows or reaches
     the end resets the count. An empty response to a completed history's
     refresh changes nothing.
+
+    Statement dates (fork issue 189): the ``BILL`` rows of every response are
+    recorded top row first, with one set of settled starts for the whole walk
+    that begins with ``current_bill_start`` (the snapshot's current bill, which
+    the caller recorded first), so the snapshot and the row nearest the top of
+    the history win their start. A walk that began at offset 0 feeds every
+    response to a ``PreviousStatementScan`` and marks the predecessor of
+    ``current_bill_start`` known when the scan decides True: the first
+    ``BILL``-typed row below the current statement's own rows has valid dates,
+    or the feed ends (not by the empty-page rule) on a response that reported
+    its total.
     """
     store = coordinator.import_store
     account_key = coordinator.account_key
@@ -382,6 +422,10 @@ async def _async_page_ledger(
     offset = 0 if already_complete else max(0, store.billing_history_offset)
     requests = 0
     pending: list[LedgerEvent] = []
+    # Statement starts settled in this walk: the snapshot's bill wins its start.
+    settled_starts: set[datetime] = {current_bill_start} if current_bill_start is not None else set()
+    # Only a walk from the top can tell whether the list holds the predecessor.
+    scan = PreviousStatementScan(current_bill_start) if offset == 0 and current_bill_start is not None else None
 
     while requests < max_pages:
         page = await client.fetch_payment_history_page(
@@ -394,6 +438,11 @@ async def _async_page_ledger(
         requests += 1
         events, total, row_count = page.events, page.total, page.row_count
         store.billing_history_total = total
+        # Only the dates are recorded, so a row's hour batching does not matter
+        # here (fork issue 189). The sync's save writes them.
+        record_statements_from_ledger(store, events, settled_starts)
+        if scan is not None and scan.result is None and scan.feed(events, unparsed_rows=row_count - len(events)):
+            mark_previous_statement_known(store, scan.current_start)
         _set_phase(
             coordinator,
             SYNC_PHASE_BILLING_HISTORY,
@@ -425,6 +474,16 @@ async def _async_page_ledger(
             )
             gave_up = True
         reached_end = gave_up or offset + row_count >= total
+        # The whole feed from the top was read: PGE lists no earlier statement,
+        # if PGE said how long the feed is (fork issue 189).
+        if (
+            scan is not None
+            and scan.result is None
+            and reached_end
+            and not gave_up
+            and scan.end_reached(total_reported=page.total_reported)
+        ):
+            mark_previous_statement_known(store, scan.current_start)
         if reached_end:
             cut = len(batch)
             next_offset = offset + row_count

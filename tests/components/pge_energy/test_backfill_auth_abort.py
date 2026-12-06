@@ -26,8 +26,10 @@ from custom_components.pge_energy.const import (
 )
 from custom_components.pge_energy.coordinator import PGECoordinator
 from custom_components.pge_energy.exceptions import (
+    RATE_LIMIT_COGNITO,
     PGEAuthenticationError,
     PGEConnectionError,
+    PGELoginConnectionError,
     PGEMfaUnsupportedError,
     PGERateLimitError,
 )
@@ -335,3 +337,62 @@ async def test_retry_failed_ranges_stops_at_rate_limit(monkeypatch):
     await pge_root._async_retry_failed_ranges(MagicMock(), coord)
 
     assert fetch.await_count == 1
+
+
+# -- Job start (fork issue 141) ---------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            PGELoginConnectionError("PGE Cognito login failed (HTTP 503)"),
+            "Backfill could not start: login failed (PGE Cognito login failed (HTTP 503))",
+        ),
+        (
+            PGERateLimitError("PGE Cognito rate-limited the login", retry_after=60, service=RATE_LIMIT_COGNITO),
+            "Backfill could not start: rate limited (PGE Cognito rate-limited the login)",
+        ),
+        (
+            PGEAuthenticationError("PGE login not authorized"),
+            "Backfill could not start: authentication failed (PGE login not authorized)",
+        ),
+        (
+            RuntimeError("boom"),
+            "Backfill could not start: unexpected error (RuntimeError: boom)",
+        ),
+    ],
+    ids=["login-connection", "rate-limit", "authentication", "unexpected"],
+)
+async def test_job_start_login_failure_names_its_kind(caplog, error, expected):
+    coord = _make_coordinator()
+    coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=error)
+    coord.client.get_usage = AsyncMock()
+    coord.client.get_monthly_usage_paged = AsyncMock()
+    login = _login_mock()
+    batch = AsyncMock(return_value=backfill.BATCH_OK)
+    start, end = _year_range()
+
+    with (
+        patch(LOGIN, login),
+        patch.object(backfill, "_async_import_batch", batch),
+        patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock()),
+    ):
+        await async_backfill_range(coord.hass, coord.entry.entry_id, coord, start, end)
+
+    progress = coord.sync_progress
+    assert progress.status == SYNC_STATUS_FAILED
+    assert progress.error == expected
+    if not isinstance(error, PGEAuthenticationError):
+        assert "Authentication failed" not in progress.error
+        assert "authentication failed" not in progress.error
+    assert f"PGE {expected}" in caplog.text
+    # The job ended before any fetch or import.
+    coord.auth_manager.ensure_valid_token.assert_awaited_once()
+    coord.client.get_usage.assert_not_awaited()
+    coord.client.get_monthly_usage_paged.assert_not_awaited()
+    batch.assert_not_awaited()
+    login.assert_not_awaited()
+    assert coord.import_store.completed_local_dates == []
+    assert coord.import_store.failed_local_dates == []
