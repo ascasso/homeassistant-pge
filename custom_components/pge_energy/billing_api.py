@@ -38,6 +38,7 @@ from .exceptions import (
     PGEAuthorizationError,
     PGEConnectionError,
     PGEGraphQLError,
+    PGELoginConnectionError,
     PGERateLimitError,
     PGESchemaError,
 )
@@ -467,6 +468,23 @@ class PGEBillingApiClient:
         self._session = session
         self._auth_manager = auth_manager
         self._rate_limit_until: datetime | None = None
+        # The error of the last login this client asked for. It tells a failed
+        # login apart from a failure of the request itself (fork issue 142).
+        self.login_error: Exception | None = None
+
+    async def _token(self, rejected_token: str | None = None) -> str:
+        """Get a bearer from the auth manager, renewing a rejected one.
+
+        Any error it raises is a failed login (or a running login cooldown),
+        and is kept in ``login_error`` for ``ends_billing_sync``.
+        """
+        try:
+            if rejected_token is None:
+                return await self._auth_manager.ensure_valid_token()
+            return await self._auth_manager.force_renew(rejected_token=rejected_token)
+        except Exception as exc:
+            self.login_error = exc
+            raise
 
     async def _post_graphql(
         self,
@@ -503,7 +521,7 @@ class PGEBillingApiClient:
                 await asyncio.sleep(min(2**_attempt, 8))
                 continue
             url = graphql_url(origin)
-            token = await self._auth_manager.ensure_valid_token()
+            token = await self._token()
             headers = {
                 "accept": "*/*",
                 "authorization": f"Bearer {token}",
@@ -528,7 +546,7 @@ class PGEBillingApiClient:
                     if resp.status == 401:
                         if not renewed:
                             renewed = True
-                            await self._auth_manager.force_renew(rejected_token=token)
+                            await self._token(rejected_token=token)
                             continue
                         raise PGEAuthenticationError("Token expired or invalid")
                     if resp.status == 403:
@@ -1028,7 +1046,11 @@ class PGEBillingApiClient:
         operation_name: str,
         params: dict[str, Any],
     ) -> dict[str, Any] | None:
-        """Run a per-program detail op, swallowing failures into ``None``."""
+        """Run a per-program detail op, swallowing failures into ``None``.
+
+        A failed login is not swallowed (``ends_billing_sync``): it ends the
+        billing sync, so the next op does not try another login.
+        """
         try:
             data = await self._post_graphql(query, {"params": params}, operation_name)
         except (
@@ -1038,12 +1060,44 @@ class PGEBillingApiClient:
             PGERateLimitError,
             PGEAuthorizationError,
         ) as exc:
+            if ends_billing_sync(self, exc):
+                raise
             _LOGGER.debug("Program detail op %s unavailable: %s", operation_name, exc)
             return None
         result = data.get(operation_name)
         if isinstance(result, dict):
             return result
         return None
+
+
+def ends_billing_sync(client: PGEBillingApiClient, exc: BaseException) -> bool:
+    """True when ``exc`` is a failed login that must end the billing sync.
+
+    The billing sync runs many operations, and each one asks the auth manager
+    for a token. After a failed login every later op would try its own login,
+    so a failed login ends the sync, like a backfill (fork issue 142). That is:
+
+    - any error the auth manager raised for this client (``login_error``).
+      This covers a rejected password, MFA, CAPTCHA, a token rejected again
+      (``PGETokenRejectedError``), and a running login cooldown, whose
+      ``PGERateLimitError`` has no ``service``;
+    - ``PGELoginConnectionError``, raised only by the auth manager;
+    - ``PGERateLimitError`` with a ``service``, which only a login sets.
+
+    An authentication error raised from a response is not a failed login:
+    the "Token expired or invalid" after a renewal, or a GraphQL error whose
+    message reads as auth (a substring match, so "Unexpected token" counts).
+    Net metering and rate compare keep soft-failing on those. The program
+    detail ops and the open-cycle estimates never caught
+    ``PGEAuthenticationError``, so any of them still ends the sync there.
+    Everything else (GraphQL and schema errors, HTTP 403, a GraphQL HTTP 429,
+    an API host that cannot be reached) stays a failure of that one op.
+    """
+    if isinstance(exc, PGELoginConnectionError):
+        return True
+    if isinstance(exc, PGERateLimitError) and exc.service is not None:
+        return True
+    return exc is client.login_error
 
 
 def _program_list_enrolled(
