@@ -390,14 +390,14 @@ Ledger dollars in Billing is the billed-versus-paid chart. Cost intelligence kee
 - Where: `#heatmap-kwh` in Analytics.
 - Represents: One cell per day of imported kWh. A gray cell is a day with no imported sample.
 - Data: Daily `consumption`. Every retained year is a row inside this one chart.
-- Window: All retained daily samples through published end. Independent of the Usage range chip. No downsampling.
+- Window: The chip above the calendars: the last 12 months (default), one year, or All years, always through published end. There is a chip for every year with stored consumption history. Independent of the Usage range chip. No downsampling.
 
 #### Temperature calendar
 
 - Where: `#heatmap-temp` in Analytics.
 - Represents: One cell per day of mean outdoor °F. A gray cell is a day with no temperature sample.
 - Data: Daily `temperature` means. Every retained year is a row inside this one chart.
-- Window: All retained daily samples through published end. Independent of the Usage range chip. No downsampling.
+- Window: The chip above the calendars: the last 12 months (default), one year, or All years, always through published end. There is a chip for every year with stored consumption history. Independent of the Usage range chip. No downsampling.
 
 #### Ledger dollars
 

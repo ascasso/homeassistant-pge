@@ -79,6 +79,15 @@ function pacificRangeStart(end, offset) {
   return pacificMidnightUtc(shiftPacificYmd(pacificYmd(end), offset));
 }
 
+/**
+ * The five years of day rows the weather gallery reads (`renderWeatherMoney`),
+ * ending at ``end``. The panel's heatmap year chips find that read in the
+ * statistics cache with these exact bounds (fork issue 188), so both use this.
+ */
+export function galleryDayWindow(end = publishedDataEnd()) {
+  return { start: pacificRangeStart(end, { years: -5 }), end };
+}
+
 function nextPacificYmd(ymd) {
   return shiftPacificYmd(ymd, { days: 1 });
 }
@@ -772,8 +781,7 @@ export async function renderWeatherMoney(panel, fns) {
   panel._galleryDays = null;
   panel._galleryBillAmount = null;
   if (!panel._account) return;
-  const end = publishedDataEnd();
-  const start5 = pacificRangeStart(end, { years: -5 });
+  const { start: start5, end } = galleryDayWindow();
   const [kwhDay, costDay, tempDay] = await Promise.all([
     fetchRole(panel, "consumption", { start: start5, end, period: "day" }),
     fetchRole(panel, "cost", { start: start5, end, period: "day" }),
