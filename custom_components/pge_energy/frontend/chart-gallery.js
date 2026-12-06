@@ -16,6 +16,7 @@ import {
 } from "./charts.js?v=0.14.4";
 import { todColors } from "./theme.js?v=0.14.4";
 import {
+  billingDataEnd,
   estimatePlanCostSeries,
   fetchStatisticSeries,
   isSecondRepeatedPacificHour,
@@ -23,6 +24,7 @@ import {
   pacificMidnightUtc,
   pacificYmd,
   publishedDataEnd,
+  shiftPacificYmd,
   TOD_PERIOD_LABELS,
   todPeriodForPacific,
   isTodOffPeakDay,
@@ -71,15 +73,6 @@ function hoursOfDay(samples, ymd) {
     hours[hour] = prior == null ? sample.kwh : prior + sample.kwh;
   }
   return hours;
-}
-
-function shiftPacificYmd(ymd, { days = 0, months = 0, years = 0 } = {}) {
-  const [year, month, day] = ymd.split("-").map(Number);
-  const date = new Date(Date.UTC(year + years, month - 1 + months, day + days));
-  const yy = date.getUTCFullYear();
-  const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
-  const dd = String(date.getUTCDate()).padStart(2, "0");
-  return `${yy}-${mm}-${dd}`;
 }
 
 function pacificRangeStart(end, offset) {
@@ -812,9 +805,11 @@ export async function renderWeatherMoney(panel, fns) {
       series: [{ name: "Mean kWh", values: bins.map((row) => row.meanKwh), type: "bar" }],
     }),
   );
+  // A billing-type value is valid today: read through the end of today, not the
+  // published usage end (fork issue 186).
   const savings = await fetchRole(panel, "ytd_program_savings", {
     start: start5,
-    end,
+    end: billingDataEnd(),
     period: "day",
     field: "means",
   });
@@ -835,6 +830,7 @@ export async function renderBillingCharts(panel, fns) {
   const end = publishedDataEnd();
   const start5 = pacificRangeStart(end, { years: -5 });
   const startBills = new Date("2019-01-01T00:00:00.000Z");
+  const billingEnd = billingDataEnd();
   let days = panel._galleryDays;
   const daily = days ? Promise.resolve(null) : Promise.all([
     fetchRole(panel, "consumption", { start: start5, end, period: "day" }),
@@ -846,8 +842,9 @@ export async function renderBillingCharts(panel, fns) {
     fetchRole(panel, "bill_kwh", { start: startBills, end, period: "hour" }),
     fetchRole(panel, "cost", { start: startBills, end, period: "hour" }),
     fetchRole(panel, "consumption", { start: startBills, end, period: "hour" }),
-    fetchRole(panel, "account_balance", { start: start5, end, period: "day", field: "means" }),
-    fetchRole(panel, "amount_due", { start: start5, end, period: "day", field: "means" }),
+    // Balance and amount due are valid today: read through the end of today (fork issue 186).
+    fetchRole(panel, "account_balance", { start: start5, end: billingEnd, period: "day", field: "means" }),
+    fetchRole(panel, "amount_due", { start: start5, end: billingEnd, period: "day", field: "means" }),
   ]);
   if (galleryStale(panel, stamp)) return;
   if (!days) {

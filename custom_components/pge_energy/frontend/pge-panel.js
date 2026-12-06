@@ -34,7 +34,13 @@ import {
   formatSignedUsd,
   invalidateStatsCache,
   minPointsForPreset,
+  addPacificDays,
+  nearestPacificMidnight,
+  pacificInputValue,
+  parsePacificInputValue,
   pacificMidnightUtc,
+  pacificMonthWindow,
+  partialDayEdges,
   pacificParts,
   pacificWeekStartUtc,
   pacificYmd,
@@ -52,8 +58,10 @@ import {
   projectUsageSeries,
   publishedDataEnd,
   rangePresets,
+  rollUpUsageByPacificMonth,
   seriesCostCoverageComplete,
   shiftChartRange,
+  snapRangeToPacificDays,
   stateAttr,
   stateDisplay,
   stateNumber,
@@ -136,6 +144,19 @@ export function resolveLandingSelector(section) {
 }
 
 const KPI_RECORDER_RETRY_MS = 60 * 1000;
+/**
+ * A statement date sensor value as the Pacific midnight nearest to it, or null
+ * (fork issue 186). The integration reads a date-only or zone-less portal value as
+ * UTC midnight (16:00 or 17:00 Pacific the day before); a Pacific midnight is kept.
+ */
+function statementBound(raw) {
+  if (raw == null || raw === "" || raw === "unknown" || raw === "unavailable") return null;
+  const at = raw instanceof Date ? raw : new Date(raw);
+  return Number.isFinite(at.getTime()) ? nearestPacificMidnight(at) : null;
+}
+
+/** At a glance sparklines cover this many closed Pacific days. */
+const KPI_SPARK_DAYS = 30;
 
 function kpiRecorderDefaults() {
   return {
@@ -2763,6 +2784,13 @@ class PgeEnergyPanel extends HTMLElement {
     return key || "24h";
   }
 
+  /**
+   * Current statement bounds, each at its nearer Pacific midnight (fork issue 186).
+   * The integration reads a date-only or zone-less portal value as UTC midnight,
+   * which is 16:00 or 17:00 Pacific the day before; the statement date is the
+   * Pacific midnight after it. A bound already on a Pacific midnight is unchanged,
+   * so every period and every caller sees the same whole-day window.
+   */
   _billBounds() {
     if (!this._account || !this._hass) return null;
     const startRaw = stateDisplay(this._hass, this._account.entity_ids.current_bill_start, "");
@@ -2770,21 +2798,19 @@ class PgeEnergyPanel extends HTMLElement {
     if (!startRaw || !endRaw || startRaw === "unknown" || endRaw === "unknown") {
       return null;
     }
-    const start = new Date(startRaw);
-    const end = new Date(endRaw);
-    if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || end <= start) {
-      return null;
-    }
+    const start = statementBound(startRaw);
+    const end = statementBound(endRaw);
+    if (!start || !end || end <= start) return null;
     return { start, end };
   }
 
-  _basePresetRange(key = this._rangeKey) {
-    const presets = rangePresets();
+  _basePresetRange(key = this._rangeKey, now = new Date()) {
+    const presets = rangePresets(now);
     const normalized = this._normalizeRangeKey(key);
     let range = presets[normalized] || presets["24h"];
     const bill = this._billBounds();
     if (normalized === "cycle" && bill) {
-      const end = clampToPublishedEnd(bill.end);
+      const end = clampToPublishedEnd(bill.end, now);
       if (end > bill.start) {
         range = { start: bill.start, end, period: "day", label: "cycle" };
       }
@@ -2793,7 +2819,7 @@ class PgeEnergyPanel extends HTMLElement {
       const duration = bill.end.getTime() - bill.start.getTime();
       const lastEnd = bill.start;
       const lastStart = new Date(lastEnd.getTime() - duration);
-      const end = clampToPublishedEnd(lastEnd);
+      const end = clampToPublishedEnd(lastEnd, now);
       if (Number.isFinite(lastStart.getTime()) && end > lastStart) {
         range = { start: lastStart, end, period: "day", label: "last_cycle" };
       }
@@ -2801,23 +2827,34 @@ class PgeEnergyPanel extends HTMLElement {
     return { ...range, key: normalized };
   }
 
-  _resolveChartRange() {
+  /**
+   * The Usage window for the selected preset or custom range and chart period.
+   * Day and Month mean whole Pacific days (fork issue 186): the range is resolved
+   * to Pacific midnights here, once, so the caption, the chart and Range
+   * accounting all use the same window, and the stepper moves by whole days.
+   */
+  _resolveChartRange(now = new Date()) {
+    const period = this._period || "hour";
+    const wholeDays = period === "day" || period === "month";
     if (this._customRange?.start && this._customRange?.end) {
       const start = new Date(this._customRange.start);
-      const end = clampToPublishedEnd(this._customRange.end);
+      const end = clampToPublishedEnd(this._customRange.end, now);
       if (Number.isFinite(start.getTime()) && end > start) {
-        return {
-          start,
-          end,
-          period: this._period || "hour",
-          key: "custom",
-          label: "custom",
-        };
+        const range = { start, end, period, key: "custom", label: "custom" };
+        return wholeDays ? snapRangeToPacificDays(range, now) : range;
       }
     }
-    const base = this._basePresetRange();
-    const shifted = shiftChartRange(base, -Math.max(0, this._rangeShift || 0));
+    let base = this._basePresetRange(this._rangeKey, now);
+    if (wholeDays) base = snapRangeToPacificDays(base, now, { nearest: true });
+    const shifted = shiftChartRange(base, -Math.max(0, this._rangeShift || 0), now);
     return { ...shifted, key: base.key, label: base.label || base.key };
+  }
+
+  /** Move the custom Usage window one window older (-1) or newer (+1). */
+  _stepCustomRange(steps, now = new Date()) {
+    const current = this._resolveChartRange(now);
+    const moved = shiftChartRange(current, steps, now);
+    this._customRange = { start: moved.start, end: moved.end };
   }
 
   _ensureTodRangeKey() {
@@ -3042,13 +3079,37 @@ class PgeEnergyPanel extends HTMLElement {
     if (preset?.period) this._period = preset.period;
   }
 
+  /** A custom range input value: Pacific wall time, whatever the browser's zone (fork issue 186). */
   _toLocalInputValue(date) {
-    const d = date instanceof Date ? date : new Date(date);
-    if (!Number.isFinite(d.getTime())) return "";
-    const pad = (n) => String(n).padStart(2, "0");
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(
-      d.getMinutes()
-    )}`;
+    return pacificInputValue(date instanceof Date ? date : new Date(date));
+  }
+
+  /**
+   * The window typed in a pair of custom range inputs, read as Pacific wall time
+   * (fork issue 186). The end input names the last included minute; the window's
+   * end is exclusive, one minute later, and never past the published end. Null when
+   * either value is not a date and time or the window is empty.
+   *
+   * ``shown`` is the window the inputs were written from. When both texts are
+   * exactly what the panel writes for it, that window is kept as it is: a
+   * `datetime-local` value cannot name the second 01:00 hour of the fall-back day,
+   * so reading the text back would move such an end an hour earlier.
+   */
+  _rangeFromInputs(startRaw, endRaw, now = new Date(), shown = null) {
+    if (shown?.start && shown?.end) {
+      const shownStart = new Date(shown.start);
+      const shownEnd = new Date(shown.end);
+      const lastShown = new Date(Math.max(shownStart.getTime(), shownEnd.getTime() - 1));
+      if (startRaw === this._toLocalInputValue(shownStart) && endRaw === this._toLocalInputValue(lastShown)) {
+        const end = clampToPublishedEnd(shownEnd, now);
+        return end > shownStart ? { start: shownStart, end } : null;
+      }
+    }
+    const start = parsePacificInputValue(startRaw);
+    const endInclusive = parsePacificInputValue(endRaw);
+    if (!start || !endInclusive) return null;
+    const end = clampToPublishedEnd(new Date(endInclusive.getTime() + 60 * 1000), now);
+    return end > start ? { start, end } : null;
   }
 
   _renderFilters() {
@@ -3115,11 +3176,11 @@ class PgeEnergyPanel extends HTMLElement {
         </div>
       </div>
       <div class="range-custom" id="range-custom" ${customOpen ? "" : "hidden"}>
-        <span class="range-custom-label">Custom range</span>
-        <input type="datetime-local" id="range-start" aria-label="Range start" value="${this._escape(
+        <span class="range-custom-label">Custom range (Pacific time)</span>
+        <input type="datetime-local" id="range-start" aria-label="Range start, Pacific time" value="${this._escape(
           this._toLocalInputValue(range.start)
         )}" />
-        <input type="datetime-local" id="range-end" aria-label="Range end" value="${this._escape(
+        <input type="datetime-local" id="range-end" aria-label="Range end, Pacific time" value="${this._escape(
           this._toLocalInputValue(new Date(Math.max(range.start.getTime(), range.end.getTime() - 1)))
         )}" />
         <button type="button" id="range-apply">Apply</button>
@@ -3141,11 +3202,7 @@ class PgeEnergyPanel extends HTMLElement {
     });
     el.querySelector("#range-older").addEventListener("click", async () => {
       if (this._customRange) {
-        const duration = this._customRange.end - this._customRange.start;
-        this._customRange = {
-          start: new Date(this._customRange.start.getTime() - duration),
-          end: new Date(this._customRange.end.getTime() - duration),
-        };
+        this._stepCustomRange(-1);
       } else {
         this._rangeShift = (this._rangeShift || 0) + 1;
       }
@@ -3154,15 +3211,7 @@ class PgeEnergyPanel extends HTMLElement {
     });
     el.querySelector("#range-newer").addEventListener("click", async () => {
       if (this._customRange) {
-        const duration = this._customRange.end - this._customRange.start;
-        const published = publishedDataEnd();
-        let end = new Date(this._customRange.end.getTime() + duration);
-        let start = new Date(this._customRange.start.getTime() + duration);
-        if (end > published) {
-          end = published;
-          start = new Date(end.getTime() - duration);
-        }
-        this._customRange = { start, end };
+        this._stepCustomRange(1);
       } else {
         this._rangeShift = Math.max(0, (this._rangeShift || 0) - 1);
       }
@@ -3170,18 +3219,14 @@ class PgeEnergyPanel extends HTMLElement {
       await this._renderRangeScope();
     });
     el.querySelector("#range-apply").addEventListener("click", async () => {
-      const startRaw = el.querySelector("#range-start").value;
-      const endRaw = el.querySelector("#range-end").value;
-      const start = startRaw ? new Date(startRaw) : null;
-      let end = endRaw ? new Date(endRaw) : null;
-      if (!start || !end || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) {
-        return;
-      }
-      // datetime-local is inclusive; chart ranges use exclusive end.
-      end = new Date(end.getTime() + 60 * 1000);
-      end = clampToPublishedEnd(end);
-      if (end <= start) return;
-      this._customRange = { start, end };
+      const typed = this._rangeFromInputs(
+        el.querySelector("#range-start").value,
+        el.querySelector("#range-end").value,
+        new Date(),
+        this._resolveChartRange()
+      );
+      if (!typed) return;
+      this._customRange = typed;
       this._rangeShift = 0;
       this._rangeCustomOpen = true;
       this._renderFilters();
@@ -3201,9 +3246,32 @@ class PgeEnergyPanel extends HTMLElement {
           peer.classList.toggle("active", on);
           peer.setAttribute("aria-pressed", String(on));
         });
+        // Day and Month resolve the window to whole Pacific days: show that window.
+        this._syncRangeWindowText(el);
         await this._renderRangeScope();
       });
     });
+  }
+
+  /** Refresh the window caption, custom inputs and Newer state without rebuilding the bar. */
+  _syncRangeWindowText(el) {
+    const range = this._resolveChartRange();
+    const label = el.querySelector(".range-label");
+    if (label) label.textContent = formatRangeLabel(range.start, range.end);
+    const startInput = el.querySelector("#range-start");
+    if (startInput) startInput.value = this._toLocalInputValue(range.start);
+    const endInput = el.querySelector("#range-end");
+    if (endInput) {
+      endInput.value = this._toLocalInputValue(
+        new Date(Math.max(range.start.getTime(), range.end.getTime() - 1))
+      );
+    }
+    const newer = el.querySelector("#range-newer");
+    if (newer) {
+      newer.disabled = this._customRange
+        ? range.end.getTime() >= publishedDataEnd().getTime()
+        : !((this._rangeShift || 0) > 0);
+    }
   }
 
   async _renderRangeScope() {
@@ -3782,21 +3850,14 @@ class PgeEnergyPanel extends HTMLElement {
     let failed = false;
     try {
       const weekStart = pacificWeekStartUtc(publishedEnd);
-      const sparkStart = new Date(publishedEnd.getTime() - 31 * 24 * 60 * 60 * 1000);
+      // The last KPI_SPARK_DAYS closed Pacific days, the same days for every
+      // sparkline, never downsampled (fork issue 186).
+      const sparkStart = pacificMidnightUtc(addPacificDays(pacificYmd(publishedEnd), -KPI_SPARK_DAYS));
       const yesterdayStart = pacificMidnightUtc(priorPacificYmd(pacificYmd(publishedEnd)));
+      const sparkRead = { start: sparkStart, end: publishedEnd, period: "day", maxPoints: Infinity };
       const [kwhSeries, costSeries, weekKwhSum, weekCostSum, compensationDaySum, compensationSparkSeries] = await Promise.all([
-        fetchStatisticSeries(this._hass, account.statistic_ids.consumption, {
-          start: sparkStart,
-          end: publishedEnd,
-          period: "day",
-          maxPoints: 40,
-        }),
-        fetchStatisticSeries(this._hass, account.statistic_ids.cost, {
-          start: sparkStart,
-          end: publishedEnd,
-          period: "day",
-          maxPoints: 40,
-        }),
+        fetchStatisticSeries(this._hass, account.statistic_ids.consumption, sparkRead),
+        fetchStatisticSeries(this._hass, account.statistic_ids.cost, sparkRead),
         sumStatisticChange(this._hass, account.statistic_ids.consumption, {
           start: weekStart,
           end: publishedEnd,
@@ -3812,14 +3873,9 @@ class PgeEnergyPanel extends HTMLElement {
           end: publishedEnd,
           period: "hour",
         }),
-        fetchStatisticSeries(this._hass, account.statistic_ids.compensation, {
-          start: sparkStart,
-          end: publishedEnd,
-          period: "day",
-          maxPoints: 32,
-        }),
+        fetchStatisticSeries(this._hass, account.statistic_ids.compensation, sparkRead),
       ]);
-      sparkKwh = (kwhSeries.values || []).slice(-30);
+      sparkKwh = kwhSeries.values || [];
       sparkCost = costSeries.values || [];
       weekKwh = weekKwhSum.count > 0 ? weekKwhSum.total : null;
       weekCost = weekCostSum.count > 0 ? weekCostSum.total : null;
@@ -3877,8 +3933,9 @@ class PgeEnergyPanel extends HTMLElement {
       // Sum imported hourly intervals over the bill period [start, end).
       // Exclusive end matches PGE billingPeriodEndDate (midnight Pacific).
       if (cycleStart && cycleEnd) {
-        const cycleStartDate = new Date(cycleStart);
-        const cycleEndDate = new Date(cycleEnd);
+        // The same whole Pacific days as _billBounds (fork issue 186).
+        const cycleStartDate = statementBound(cycleStart) || new Date(NaN);
+        const cycleEndDate = statementBound(cycleEnd) || new Date(NaN);
         const statementEnd = Number.isFinite(cycleEndDate.getTime())
           ? clampToPublishedEnd(cycleEndDate)
           : null;
@@ -4204,19 +4261,14 @@ class PgeEnergyPanel extends HTMLElement {
     const colors = seriesColors(this);
     // Download ECharts alongside the recorder reads instead of after them.
     ensureEcharts().catch(() => {});
-    const raw = await this._fetchUsageSeries(
-      ids,
-      range.start,
-      range.end,
-      period,
-      20000,
-    );
+    const { raw, dayRaw } = await this._loadUsageChartSeries(ids, range, period);
     if (stale()) return;
     const projection = projectDirectionalUsage(raw);
     if (!overview) {
       this._lastSeries = {
         ...raw,
         projection: projectUsageSeries(raw),
+        dayProjection: dayRaw ? projectUsageSeries(dayRaw) : null,
         range,
         period,
       };
@@ -4619,6 +4671,21 @@ class PgeEnergyPanel extends HTMLElement {
     return s;
   }
 
+  /**
+   * Usage chart series for a resolved window. Month buckets are rolled up from the
+   * in-range day rows (fork issue 186): a Home Assistant month row covers the whole
+   * calendar month, also the days outside the range. ``dayRaw`` is those day rows
+   * (Month only; in Day the chart series is the day rows).
+   */
+  async _loadUsageChartSeries(ids, range, period) {
+    if (period === "month") {
+      const dayRaw = await this._fetchUsageSeries(ids, range.start, range.end, "day", 20000);
+      return { raw: rollUpUsageByPacificMonth(dayRaw), dayRaw };
+    }
+    const raw = await this._fetchUsageSeries(ids, range.start, range.end, period, 20000);
+    return { raw, dayRaw: null };
+  }
+
   async _fetchUsageSeries(ids, start, end, period, maxPoints) {
     const [kwh, returned, cost, compensation, temp] = await Promise.all([
       this._fetchCached(ids.consumption, { start, end, period, maxPoints }),
@@ -4842,6 +4909,70 @@ class PgeEnergyPanel extends HTMLElement {
     });
   }
 
+  /**
+   * Range accounting for a resolved Usage window (fork issue 186). Totals come
+   * from rows wholly inside the window: hourly rows when the plan reads them,
+   * otherwise day rows plus the hours of a partial first or last day. Home
+   * Assistant month rows are never read for it.
+   */
+  async _loadUsageAccounting(ids, { range, period, chart, dayProjection = null }) {
+    const spanDays =
+      Math.max(0, range.end.getTime() - range.start.getTime()) / (24 * 60 * 60 * 1000);
+    const plan = accountingPlan(spanDays, period);
+    const maxPoints = 25000;
+    let hourly = period === "hour" ? chart : null;
+    let daily = period === "day" ? chart : period === "month" ? dayProjection : null;
+    let edges = null;
+    let readFailed = false;
+    // Each read fails on its own: a failed read leaves only its own source null,
+    // and computeUsageAccounting decides what that leaves (fork issue 186).
+    const read = (start, end, grain) =>
+      this._fetchUsageSeries(ids, start, end, grain, maxPoints).then(
+        (raw) => projectUsageSeries(raw),
+        () => {
+          readFailed = true;
+          return null;
+        }
+      );
+    const jobs = [];
+    if (plan.needHour && !hourly) {
+      jobs.push(read(range.start, range.end, "hour").then((view) => (hourly = view)));
+    }
+    if (plan.needDay && !daily) {
+      jobs.push(read(range.start, range.end, "day").then((view) => (daily = view)));
+    }
+    // Without whole hourly rows, a partial first or last day is read by the hour.
+    const hourlyWhole = plan.needHour || (hourly && !hourly.downsampled);
+    const windows = hourlyWhole ? [] : partialDayEdges(range.start, range.end);
+    if (windows.length) {
+      jobs.push(
+        Promise.all(windows.map((w) => read(w.start, w.end, "hour"))).then((views) => {
+          edges = views.every(Boolean) ? views : null;
+        })
+      );
+    }
+    await Promise.all(jobs);
+
+    const acct = computeUsageAccounting(chart, {
+      start: range.start,
+      end: range.end,
+      period,
+      hourly,
+      daily,
+      edges,
+    });
+    return { ...acct, readFailed };
+  }
+
+  /** Caption note for Range accounting when a read failed or totals have no exact source. */
+  _accountingGapNote(acct) {
+    if (acct.totalsUnavailable) {
+      return acct.readFailed ? " · totals unavailable: a recorder read failed" : " · totals unavailable";
+    }
+    if (!acct.tablesUnavailable) return "";
+    return acct.readFailed ? " · some tables unavailable: a recorder read failed" : " · some tables unavailable";
+  }
+
   async _renderUsageStats() {
     const host = this.shadowRoot.getElementById("usage-stats");
     const account = this._account;
@@ -4854,7 +4985,6 @@ class PgeEnergyPanel extends HTMLElement {
 
     const spanDays =
       Math.max(0, range.end.getTime() - range.start.getTime()) / (24 * 60 * 60 * 1000);
-    const plan = accountingPlan(spanDays, period);
     host.innerHTML = `
       <details class="usage-accounting" data-persist="range_accounting"${this._detailsOpenAttr(
         "range_accounting"
@@ -4866,8 +4996,6 @@ class PgeEnergyPanel extends HTMLElement {
       </details>`;
     this._bindPersistentDetails(host);
 
-    const ids = account.statistic_ids;
-    const maxPoints = 25000;
     const chart =
       chartProjection ||
       projectUsageSeries({
@@ -4877,47 +5005,13 @@ class PgeEnergyPanel extends HTMLElement {
         compensation: this._lastSeries.compensation,
         temp: this._lastSeries.temp,
       });
-    let hourly = period === "hour" ? chart : null;
-    let daily = period === "day" ? chart : null;
-    let monthly = period === "month" ? chart : null;
-
-    try {
-      const jobs = [];
-      if (plan.needHour && !hourly) {
-        jobs.push(
-          this._fetchUsageSeries(ids, range.start, range.end, "hour", maxPoints).then((t) => {
-            hourly = projectUsageSeries(t);
-          })
-        );
-      }
-      if (plan.needDay && !daily) {
-        jobs.push(
-          this._fetchUsageSeries(ids, range.start, range.end, "day", maxPoints).then((t) => {
-            daily = projectUsageSeries(t);
-          })
-        );
-      }
-      if (plan.needMonth && !monthly) {
-        jobs.push(
-          this._fetchUsageSeries(ids, range.start, range.end, "month", maxPoints).then((t) => {
-            monthly = projectUsageSeries(t);
-          })
-        );
-      }
-      await Promise.all(jobs);
-    } catch (_err) {
-      /* fall back to chart series only */
-    }
-
-    const acct = computeUsageAccounting(chart, {
-      start: range.start,
-      end: range.end,
+    const acct = await this._loadUsageAccounting(account.statistic_ids, {
+      range,
       period,
-      hourly,
-      daily,
-      monthly,
+      chart,
+      dayProjection: this._lastSeries.dayProjection || null,
     });
-    if (!acct.kwh.count && !acct.cost.count && !acct.days.length && !acct.months.length) {
+    if (!acct.chartHasSamples && !acct.days.length && !acct.months.length) {
       host.innerHTML = `
         <details class="usage-accounting" data-persist="range_accounting"${this._detailsOpenAttr(
           "range_accounting"
@@ -4960,7 +5054,7 @@ class PgeEnergyPanel extends HTMLElement {
       : " · import series";
     const meta = `${spanLabel} · chart ${periodLabel} · ${scaleNote}${
       coverBits.length ? ` · ${coverBits.join(" · ")}` : ""
-    } · span ${acct.spanDays.toFixed(1)} days${modeNote}`;
+    } · span ${acct.spanDays.toFixed(1)} days${modeNote}${this._accountingGapNote(acct)}`;
 
     const bucketLabel = periodLabel;
     /** @type {{section?: string, label?: string, value?: string, note?: string}[]} */
@@ -5845,10 +5939,10 @@ class PgeEnergyPanel extends HTMLElement {
           </div>
         </div>
         <div class="range-custom" id="tod-range-custom" ${customOpen ? "" : "hidden"}>
-          <input type="datetime-local" id="tod-range-start" aria-label="TOD range start" value="${this._escape(
+          <input type="datetime-local" id="tod-range-start" aria-label="TOD range start, Pacific time" value="${this._escape(
             this._toLocalInputValue(range.start)
           )}" />
-          <input type="datetime-local" id="tod-range-end" aria-label="TOD range end" value="${this._escape(
+          <input type="datetime-local" id="tod-range-end" aria-label="TOD range end, Pacific time" value="${this._escape(
             this._toLocalInputValue(endInclusive)
           )}" />
           <button type="button" class="secondary" id="tod-range-apply">Apply</button>
@@ -5881,17 +5975,14 @@ class PgeEnergyPanel extends HTMLElement {
     const apply = host.querySelector("#tod-range-apply");
     if (apply) {
       apply.addEventListener("click", async () => {
-        const startRaw = host.querySelector("#tod-range-start")?.value;
-        const endRaw = host.querySelector("#tod-range-end")?.value;
-        const start = startRaw ? new Date(startRaw) : null;
-        let end = endRaw ? new Date(endRaw) : null;
-        if (!start || !end || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) {
-          return;
-        }
-        end = new Date(end.getTime() + 60 * 1000);
-        end = clampToPublishedEnd(end);
-        if (end <= start) return;
-        const clamped = this._clampTodExactWindow(start, end);
+        const typed = this._rangeFromInputs(
+          host.querySelector("#tod-range-start")?.value,
+          host.querySelector("#tod-range-end")?.value,
+          new Date(),
+          this._resolveTodRange()
+        );
+        if (!typed) return;
+        const clamped = this._clampTodExactWindow(typed.start, typed.end);
         this._todCustomRange = { start: clamped.start, end: clamped.end };
         this._todRangeCustomOpen = true;
         this._todRangeTouched = true;
@@ -6526,12 +6617,28 @@ class PgeEnergyPanel extends HTMLElement {
     return `<div class="programs ptr-events">${sections.join("")}</div>`;
   }
 
+  /**
+   * Billing ledger months: 12 whole Pacific calendar months ending with the
+   * current month (fork issue 186). A read from a mid-month start came back with a
+   * 13th, partial month (Home Assistant moves the start to the 1st), and an end at
+   * today's midnight lost the current month on the 1st.
+   */
+  async _fetchLedgerMonths(account, now = new Date()) {
+    const { start, end } = pacificMonthWindow(now, 12);
+    const read = (id) => this._fetchCached(id, { start, end, period: "month" });
+    const [bill, pay, kwh] = await Promise.all([
+      read(account.statistic_ids.bill_amount),
+      read(account.statistic_ids.payment_amount),
+      read(account.statistic_ids.bill_kwh),
+    ]);
+    return { bill, pay, kwh };
+  }
+
   async _renderLedgerCharts() {
     const account = this._account;
     if (!account) return;
     const stamp = { entryId: this._activeEntryId, gen: this._galleryRenderGen || 0 };
     const colors = seriesColors(this);
-    const range = rangePresets()["12mo"];
     const billHost = this.shadowRoot.getElementById("ledger-bill");
     const kwhHost = this.shadowRoot.getElementById("ledger-kwh");
     if (!billHost || !kwhHost) return;
@@ -6539,23 +6646,7 @@ class PgeEnergyPanel extends HTMLElement {
     billHost.replaceChildren();
     kwhHost.replaceChildren();
     try {
-      const [bill, pay, kwh] = await Promise.all([
-        this._fetchCached(account.statistic_ids.bill_amount, {
-          start: range.start,
-          end: range.end,
-          period: "month",
-        }),
-        this._fetchCached(account.statistic_ids.payment_amount, {
-          start: range.start,
-          end: range.end,
-          period: "month",
-        }),
-        this._fetchCached(account.statistic_ids.bill_kwh, {
-          start: range.start,
-          end: range.end,
-          period: "month",
-        }),
-      ]);
+      const { bill, pay, kwh } = await this._fetchLedgerMonths(account);
       if (stamp.entryId !== this._activeEntryId || stamp.gen !== (this._galleryRenderGen || 0)) return;
       const money = await createMonthCompareChart(billHost, {
         billedXs: bill.xs,
