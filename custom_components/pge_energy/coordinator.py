@@ -111,9 +111,14 @@ def _format_statistics_import_error(hass: HomeAssistant, exc: BaseException) -> 
     return f"Statistics import failed: {exc}"
 
 
-# Poll soft-fail messages for a transaction that did not import.
+# Poll soft-fail messages for a transaction that did not import. The poll
+# imports HOURLY rows only, and an hourly import makes no durable checkpoint
+# save (fork issues 126 and 134). It also runs with no backfill run generation
+# bound (fork issue 178), so DEFERRED here is neither "checkpoint not saved"
+# nor a replaced backfill run (fork issue 140): it is a retired coordinator,
+# an unload that began after this poll started.
 _IMPORT_NOT_RUN_MESSAGES = {
-    ImportOutcome.DEFERRED: "correction import deferred: checkpoint not saved, or the entry is unloading",
+    ImportOutcome.DEFERRED: "correction import deferred: the entry is unloading",
     ImportOutcome.RECOVERY_PENDING: "correction import skipped: retained recovery marker awaiting repair",
     ImportOutcome.RECORD_PENDING: (
         "Statistics import deferred: coarse-total record not built yet (recorder read failed); will retry"
@@ -1286,9 +1291,15 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.update_interval = timedelta(seconds=extra)
 
     async def _async_update_data(self) -> dict[str, Any]:
+        # A poll is never part of a backfill run, however it was scheduled: the
+        # debouncer and the interval timer copy the context of whoever armed
+        # them (fork issue 178). Unbinding also keeps a refresh awaited from
+        # inside a run from taking the run's own stale-generation guards.
+        run_token = _backfill_run_generation.set(None)
         try:
             return await self._async_poll_usage()
         finally:
+            _backfill_run_generation.reset(run_token)
             if self._refresh_suppressed:
                 # This poll was the deferred retry. Come back at the deadline
                 # instead of waiting out the full schedule. A successful poll

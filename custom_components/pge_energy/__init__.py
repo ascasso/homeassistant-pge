@@ -782,6 +782,7 @@ async def _async_run_backfill(
     store = coordinator.import_store
     generation = coordinator.backfill_generation
     token = coordinator.bind_backfill_run_generation(generation)
+    run_unbound = False
     try:
         try:
             coordinator.set_backfill_state(True, start, end, generation=generation)
@@ -811,11 +812,17 @@ async def _async_run_backfill(
         finally:
             coordinator.set_backfill_state(False, generation=generation)
             coordinator.set_backfill_task(None, generation=generation)
+            # Unbind before asking for the refresh: Home Assistant's debouncer
+            # and the next interval poll copy this context, so a poll armed here
+            # would carry this run's generation for good (fork issue 178).
+            coordinator.reset_backfill_run_generation(token)
+            run_unbound = True
             if not hass.is_stopping:
                 # Do not wait for the next 4h grid slot after a long history job.
                 await coordinator.async_request_refresh()
     finally:
-        coordinator.reset_backfill_run_generation(token)
+        if not run_unbound:
+            coordinator.reset_backfill_run_generation(token)
 
 
 async def _async_retry_failed_ranges(
