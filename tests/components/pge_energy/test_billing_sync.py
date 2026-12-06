@@ -22,7 +22,14 @@ from custom_components.pge_energy.billing_models import (
 from custom_components.pge_energy.billing_statistics import _floor_hour
 from custom_components.pge_energy.billing_sync import _async_page_ledger, async_run_billing_sync
 from custom_components.pge_energy.const import CONF_INCLUDE_BILLING
-from custom_components.pge_energy.exceptions import PGEGraphQLError
+from custom_components.pge_energy.exceptions import (
+    RATE_LIMIT_COGNITO,
+    RATE_LIMIT_PGE_API,
+    PGEAuthenticationError,
+    PGEGraphQLError,
+    PGELoginConnectionError,
+    PGERateLimitError,
+)
 from custom_components.pge_energy.store import ImportStoreData
 from tests.save_store import bind_save
 
@@ -1079,3 +1086,310 @@ def test_import_store_without_the_empty_run_counter_loads():
     data["billing_history_empty_runs"] = 2
     assert ImportStoreData.from_dict(data).billing_history_empty_runs == 2
     assert ImportStoreData.from_dict({**data, "billing_history_empty_runs": None}).billing_history_empty_runs == 0
+
+
+# ---------------------------------------------------------------------------
+# A failed login ends the billing sync (fork issue 142)
+# ---------------------------------------------------------------------------
+
+_ORIGIN = "https://api.portlandgeneral.com"
+# Operations after the account detail and the ledger, in the order the sync sends them.
+_PROGRAMS_STATUS = "GetProgramsEnrollmentStatusDetails"
+_PTR = "getPeakTimeRebateEnrollmentDetails"
+_SMART_BATTERY = "getSmartBatteryDetails"
+_NET_METERING = "getNetMeteringDetails"
+_RATE_COMPARE = "getRateCompare"
+
+
+class _FakeGraphQLResponse:
+    def __init__(self, status: int, body: dict, headers: dict[str, str] | None = None):
+        self.status = status
+        self._body = body
+        self.headers = {"Content-Type": "application/json", **(headers or {})}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    async def json(self):
+        return self._body
+
+    async def text(self):
+        return "{}"
+
+
+class _FakeGraphQLServer:
+    """Answers billing GraphQL by operation name and records every request sent."""
+
+    def __init__(self, answers: dict[str, tuple[int, dict, dict[str, str]]] | None = None):
+        self.sent: list[str] = []
+        self.answers = answers or {}
+
+    def post(self, url, *, json, **_kwargs):
+        op = json["operationName"]
+        self.sent.append(op)
+        if op in self.answers:
+            return _FakeGraphQLResponse(*self.answers[op])
+        if op == _PROGRAMS_STATUS:
+            data = {"getProgramsEnrollmentStatusDetails": {"energyShifting": [], "renewables": []}}
+        elif op == "getEnergyTrackerData":
+            data = {op: {"detailsAvailable": True, "details": {"billingCycleDay": 9}}}
+        else:
+            data = {op: {"isEnrolled": True, "fresh": "value"}}
+        return _FakeGraphQLResponse(200, {"data": data})
+
+
+class _ExpiringAuth:
+    """Hands out a token until the server has seen ``expire_after``.
+
+    After that the token has expired and every token request is a login that
+    fails with ``error``.
+    """
+
+    def __init__(self, server: _FakeGraphQLServer, *, expire_after: str | None, error: Exception):
+        self.server = server
+        self.expire_after = expire_after
+        self.error = error
+        self.logins = 0
+        self.encrypted_account_number = "enc-a"
+        self.encrypted_person_id = "enc-p"
+        self.encrypted_premise_id = "enc-prem"
+        self.encrypted_sa_id = "enc-sa"
+        self.update_identity = MagicMock()
+
+    async def ensure_valid_token(self, *, force: bool = False) -> str:
+        if self.expire_after is None or self.expire_after not in self.server.sent:
+            return "tok"
+        self.logins += 1
+        raise self.error
+
+    async def force_renew(self, rejected_token: str | None = None) -> str:
+        self.logins += 1
+        raise self.error
+
+    def note_token_accepted(self, token: str) -> None:
+        pass
+
+
+async def _run_sync_against(server: _FakeGraphQLServer, auth: _ExpiringAuth, coord: MagicMock):
+    """Run a billing sync with the real client against ``server``.
+
+    The account detail and the ledger are stubbed; every later operation goes
+    through ``_post_graphql``, which asks ``auth`` for its token.
+    """
+    from custom_components.pge_energy.billing_api import PGEBillingApiClient
+
+    coord.auth_manager = auth
+    coord.lifetime_return_kwh = 12.0  # net metering runs
+    coord.ptr.async_check_detection = AsyncMock()
+    snap = AccountSnapshot(
+        account_number="0000000000",
+        encrypted_account_number="enc-a",
+        encrypted_person_id="enc-p",
+        encrypted_premise_id="enc-prem",
+        encrypted_sa_id="enc-sa",
+    )
+
+    def make_client(session, auth_manager):
+        client = PGEBillingApiClient(session, auth_manager)
+        client.get_account_detail = AsyncMock(return_value=snap)
+        return client
+
+    resolver = MagicMock()
+    resolver.acquire = AsyncMock(return_value=_ORIGIN)
+    resolver.endpoint_origin = MagicMock(return_value=_ORIGIN)
+    lifetime = AsyncMock(return_value=(1.0, 2.0))
+    pdfs = AsyncMock()
+    with (
+        patch(
+            "custom_components.pge_energy.billing_sync.aiohttp_client.async_get_clientsession",
+            return_value=server,
+        ),
+        patch("custom_components.pge_energy.billing_sync.PGEBillingApiClient", side_effect=make_client),
+        patch("custom_components.pge_energy.billing_api.resolver_from_client", return_value=resolver),
+        patch("custom_components.pge_energy.billing_sync._async_page_ledger", new=AsyncMock()),
+        patch("custom_components.pge_energy.billing_sync.async_import_billing_snapshot", new=AsyncMock()),
+        patch("custom_components.pge_energy.billing_sync.async_import_programs_metrics", new=AsyncMock()),
+        patch("custom_components.pge_energy.billing_sync.async_refresh_billing_lifetime_totals", new=lifetime),
+        patch("custom_components.pge_energy.billing_sync.async_sync_bill_pdfs", new=pdfs),
+    ):
+        await async_run_billing_sync(MagicMock(), coord)
+    return lifetime, pdfs
+
+
+def _coordinator_with_last_good() -> tuple[MagicMock, dict]:
+    coord = _coordinator()
+    previous = {
+        "programs": ProgramsSnapshot(peak_time_rebates_enrolled=True, ytd_flex_load_earnings=3.7),
+        "net_metering": NetMeteringSnapshot(fetched_at=datetime(2026, 8, 1, tzinfo=UTC), attributes={"credit": "1"}),
+        "rate_compare": RateCompareSnapshot(fetched_at=datetime(2026, 8, 1, tzinfo=UTC), attributes={"savings": 25.0}),
+        "last_success": datetime(2026, 8, 1, tzinfo=UTC),
+    }
+    coord.programs_snapshot = previous["programs"]
+    coord.net_metering_snapshot = previous["net_metering"]
+    coord.rate_compare_snapshot = previous["rate_compare"]
+    coord.billing_freshness = BillingFreshness(last_success=previous["last_success"])
+    return coord, previous
+
+
+_LOGIN_FAILURES = [
+    pytest.param(PGELoginConnectionError("PGE Cognito login failed (HTTP 503)"), id="login-connection"),
+    pytest.param(
+        PGERateLimitError("PGE Cognito rate-limited the login", retry_after=60, service=RATE_LIMIT_COGNITO),
+        id="cognito-rate-limit",
+    ),
+    pytest.param(
+        PGERateLimitError("PGE API rate-limited the login (HTTP 429)", retry_after=60, service=RATE_LIMIT_PGE_API),
+        id="token-exchange-rate-limit",
+    ),
+    # A running login cooldown raises with no service: only its source tells it apart.
+    pytest.param(PGERateLimitError("PGE login cooldown until later", retry_after=60), id="login-cooldown"),
+    pytest.param(PGEAuthenticationError("PGE login not authorized"), id="authentication"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", _LOGIN_FAILURES)
+async def test_failed_login_in_a_program_detail_op_ends_the_sync(error):
+    coord, previous = _coordinator_with_last_good()
+    server = _FakeGraphQLServer()
+    auth = _ExpiringAuth(server, expire_after=_PROGRAMS_STATUS, error=error)
+
+    lifetime, pdfs = await _run_sync_against(server, auth, coord)
+
+    # One login, and no request after it: the Peak Time Rebate op asked for
+    # the token, and nothing later ran.
+    assert auth.logins == 1
+    assert server.sent == ["getEnergyTrackerData", _PROGRAMS_STATUS]
+    lifetime.assert_not_awaited()
+    pdfs.assert_not_awaited()
+    # The last-good snapshots stay, in memory and in the Store.
+    assert coord.programs_snapshot is previous["programs"]
+    assert coord.net_metering_snapshot is previous["net_metering"]
+    assert coord.rate_compare_snapshot is previous["rate_compare"]
+    assert coord.import_store.programs_snapshot == previous["programs"].to_dict()
+    assert coord.import_store.billing_last_error == str(error)
+    assert coord.billing_freshness.last_error == str(error)
+    assert coord.billing_freshness.last_success == previous["last_success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", _LOGIN_FAILURES)
+async def test_failed_login_for_the_tracker_estimates_ends_the_sync(error):
+    coord, previous = _coordinator_with_last_good()
+    estimates = EnergyTrackerEstimates(details_available=True, billing_cycle_day=4)
+    coord.tracker_estimates = estimates
+    server = _FakeGraphQLServer()
+    # Expired from the first operation after the account detail.
+    auth = _ExpiringAuth(server, expire_after=None, error=error)
+    auth.ensure_valid_token = AsyncMock(side_effect=["tok", error, error, error])
+
+    await _run_sync_against(server, auth, coord)
+
+    assert auth.ensure_valid_token.await_count == 2
+    assert server.sent == []
+    assert coord.tracker_estimates is estimates
+    assert coord.programs_snapshot is previous["programs"]
+    assert coord.import_store.billing_last_error == str(error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("expire_after", "sent_last"),
+    [(_SMART_BATTERY, _SMART_BATTERY), (_NET_METERING, _NET_METERING)],
+    ids=["net-metering", "rate-compare"],
+)
+async def test_authentication_error_in_net_metering_or_rate_compare_ends_the_sync(expire_after, sent_last):
+    """These two wrappers also catch ``Exception``; an auth error must still get out."""
+    coord, previous = _coordinator_with_last_good()
+    server = _FakeGraphQLServer()
+    error = PGEAuthenticationError("PGE login not authorized")
+    auth = _ExpiringAuth(server, expire_after=expire_after, error=error)
+
+    lifetime, _pdfs = await _run_sync_against(server, auth, coord)
+
+    assert auth.logins == 1
+    assert server.sent[-1] == sent_last
+    assert _RATE_COMPARE not in server.sent
+    lifetime.assert_not_awaited()
+    assert coord.rate_compare_snapshot is previous["rate_compare"]
+    if expire_after == _SMART_BATTERY:
+        assert coord.net_metering_snapshot is previous["net_metering"]
+    assert coord.import_store.billing_last_error == str(error)
+    assert coord.billing_freshness.last_success == previous["last_success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "sent", "logins"),
+    [
+        pytest.param((401, {}, {}), 2, 1, id="401-after-renewal"),
+        pytest.param(
+            (200, {"errors": [{"message": "Syntax Error: Unexpected token", "path": [_RATE_COMPARE]}]}, {}),
+            1,
+            0,
+            id="graphql-error-reading-as-auth",
+        ),
+    ],
+)
+async def test_authentication_error_from_a_rate_compare_answer_soft_fails_that_op(answer, sent, logins):
+    """An auth error raised from an answer, not by the login, keeps the old soft-fail."""
+    coord, previous = _coordinator_with_last_good()
+    server = _FakeGraphQLServer({_RATE_COMPARE: answer})
+    auth = _ExpiringAuth(server, expire_after=None, error=PGEAuthenticationError("unused"))
+
+    async def renew(rejected_token=None):
+        auth.logins += 1
+        return "tok2"
+
+    auth.force_renew = renew
+
+    lifetime, pdfs = await _run_sync_against(server, auth, coord)
+
+    # One renewal for the 401 at most, and no second login.
+    assert server.sent.count(_RATE_COMPARE) == sent
+    assert auth.logins == logins
+    assert coord.rate_compare_snapshot is previous["rate_compare"]
+    # The sync ran to the end.
+    lifetime.assert_awaited_once()
+    pdfs.assert_awaited_once()
+    assert coord.import_store.billing_last_error is None
+    assert coord.billing_freshness.last_error is None
+    assert coord.billing_freshness.last_success != previous["last_success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param((429, {}, {"Retry-After": "60"}), id="graphql-429"),
+        pytest.param(
+            (200, {"errors": [{"message": "Not found", "path": [_PTR]}]}, {}),
+            id="graphql-error",
+        ),
+        pytest.param((403, {}, {}), id="forbidden"),
+        pytest.param((503, {}, {}), id="api-host-503"),
+    ],
+)
+async def test_failure_of_one_detail_op_still_soft_fails_that_op(answer):
+    coord, previous = _coordinator_with_last_good()
+    server = _FakeGraphQLServer({_PTR: answer})
+    auth = _ExpiringAuth(server, expire_after=None, error=PGEAuthenticationError("unused"))
+
+    lifetime, pdfs = await _run_sync_against(server, auth, coord)
+
+    assert auth.logins == 0
+    if answer[0] == 429:
+        # The client waits out the rate limit: later ops fail without a request.
+        assert server.sent[-1] == _PTR
+    else:
+        assert server.sent[-1] == _RATE_COMPARE
+        assert _SMART_BATTERY in server.sent
+    # The sync ran to the end.
+    lifetime.assert_awaited_once()
+    pdfs.assert_awaited_once()
+    assert coord.import_store.billing_last_error is None
+    assert coord.billing_freshness.last_error is None
+    assert coord.billing_freshness.last_success != previous["last_success"]

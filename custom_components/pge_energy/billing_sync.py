@@ -15,7 +15,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import aiohttp_client
 
 from .bill_pdf_sync import async_sync_bill_pdfs, index_bill_from_ledger_event, index_bill_from_snapshot
-from .billing_api import PGEBillingApiClient
+from .billing_api import PGEBillingApiClient, ends_billing_sync
 from .billing_models import (
     BillingFreshness,
     EnergyTrackerEstimates,
@@ -238,7 +238,8 @@ async def _async_fetch_tracker_estimates(
     """Fetch Current Use estimates, keeping the last good value on failure.
 
     These estimates are cosmetic next to usage/ledger data, so a failure here
-    must not abort the rest of the billing sync.
+    must not abort the rest of the billing sync. A failed login does
+    (``ends_billing_sync``).
     """
     try:
         return await client.get_energy_tracker_estimates(
@@ -252,6 +253,8 @@ async def _async_fetch_tracker_estimates(
         PGERateLimitError,
         PGEAuthorizationError,
     ) as exc:
+        if ends_billing_sync(client, exc):
+            raise
         _LOGGER.debug("Open-cycle estimates unavailable: %s", exc)
         return previous
 
@@ -263,7 +266,11 @@ async def _async_fetch_net_metering(
     encrypted_account_number: str,
     encrypted_premise_id: str,
 ) -> NetMeteringSnapshot | None:
-    """Gated net-metering fetch: only runs when solar export evidence exists."""
+    """Gated net-metering fetch: only runs when solar export evidence exists.
+
+    Any failure keeps the last-good snapshot, except one that ends the
+    billing sync (``ends_billing_sync``).
+    """
     has_return = coordinator.lifetime_return_kwh is not None and coordinator.lifetime_return_kwh > 0
     has_nm_program = False
     if coordinator.programs_snapshot is not None:
@@ -284,9 +291,13 @@ async def _async_fetch_net_metering(
         PGERateLimitError,
         PGEAuthorizationError,
     ) as exc:
+        if ends_billing_sync(client, exc):
+            raise
         _LOGGER.debug("Net metering details unavailable: %s", exc)
         return coordinator.net_metering_snapshot
     except Exception as exc:  # noqa: BLE001
+        if ends_billing_sync(client, exc):
+            raise
         _LOGGER.debug("Net metering fetch failed: %s", exc)
         return coordinator.net_metering_snapshot
     if not snapshot.attributes or not _snapshot_has_values(snapshot):
@@ -302,7 +313,11 @@ async def _async_fetch_rate_compare(
     account_number: str,
     previous: RateCompareSnapshot | None,
 ) -> RateCompareSnapshot | None:
-    """Best-effort rate comparison; diagnostic only."""
+    """Best-effort rate comparison; diagnostic only.
+
+    Any failure keeps the last-good snapshot, except one that ends the
+    billing sync (``ends_billing_sync``).
+    """
     try:
         snapshot = await client.get_rate_compare(account_number)
     except (
@@ -312,9 +327,13 @@ async def _async_fetch_rate_compare(
         PGERateLimitError,
         PGEAuthorizationError,
     ) as exc:
+        if ends_billing_sync(client, exc):
+            raise
         _LOGGER.debug("Rate compare unavailable: %s", exc)
         return previous
     except Exception as exc:  # noqa: BLE001
+        if ends_billing_sync(client, exc):
+            raise
         _LOGGER.debug("Rate compare fetch failed: %s", exc)
         return previous
     if not snapshot.attributes or not _snapshot_has_values(snapshot):

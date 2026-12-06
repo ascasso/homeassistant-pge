@@ -800,6 +800,23 @@ async def _async_backfill_monthly(
     return False
 
 
+def _backfill_error_reason(exc: Exception) -> str:
+    """Name the kind of error that ended a backfill, then its own text.
+
+    Used for the sync status at job start and when the job stops mid-run, so
+    both name a failed login the same way (fork issue 141). A login that could
+    not reach the service is not an authentication failure, and neither is an
+    error of none of these classes.
+    """
+    if isinstance(exc, PGERateLimitError):
+        return f"rate limited ({exc})"
+    if isinstance(exc, PGELoginConnectionError):
+        return f"login failed ({exc})"
+    if isinstance(exc, PGEAuthenticationError):
+        return f"authentication failed ({exc})"
+    return f"unexpected error ({type(exc).__name__}: {exc})"
+
+
 async def _async_stop_backfill(
     coordinator: PGECoordinator,
     days: list[date],
@@ -814,14 +831,7 @@ async def _async_stop_backfill(
     """
     store = coordinator.import_store
     remaining = sum(1 for d in days if d.isoformat() not in store.completed_local_dates)
-    if isinstance(exc, PGERateLimitError):
-        kind = "rate limited"
-    elif isinstance(exc, PGELoginConnectionError):
-        kind = "login failed"
-    else:
-        kind = "authentication failed"
-    reason = f"{kind} ({exc})"
-    message = f"Backfill stopped: {reason}; {remaining} day(s) left for the next sync"
+    message = f"Backfill stopped: {_backfill_error_reason(exc)}; {remaining} day(s) left for the next sync"
     _LOGGER.error("PGE %s", message)
     coordinator.fail_sync_job(message)
     await coordinator.async_persist_sync_progress()
@@ -860,8 +870,9 @@ async def async_backfill_range(
         await coordinator.auth_manager.ensure_valid_token(force=coordinator.auth_manager.auth_mode == "credential")
         coordinator.persist_auth_to_entry()
     except Exception as exc:
-        _LOGGER.warning("Backfill auth failed before fetch: %s", exc)
-        coordinator.fail_sync_job(f"Authentication failed: {exc}")
+        message = f"Backfill could not start: {_backfill_error_reason(exc)}"
+        _LOGGER.warning("PGE %s", message)
+        coordinator.fail_sync_job(message)
         await coordinator.async_persist_sync_progress()
         return
 
