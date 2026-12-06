@@ -188,7 +188,6 @@ describe("lastCycleWindow: previous statement not known (R3)", () => {
 // -- The panel ---------------------------------------------------------------
 
 let Panel;
-let syncStateChanged;
 before(async () => {
   globalThis.HTMLElement ??= class {};
   globalThis.requestAnimationFrame ??= (callback) => {
@@ -201,7 +200,7 @@ before(async () => {
       Panel = cls;
     },
   };
-  ({ syncStateChanged } = await import("../../custom_components/pge_energy/frontend/pge-panel.js"));
+  await import("../../custom_components/pge_energy/frontend/pge-panel.js");
 });
 
 beforeEach(() => invalidateStatsCache());
@@ -523,15 +522,27 @@ describe("Rendered text of an approximate Last cycle", () => {
   });
 });
 
-describe("Refetching the statements while Last cycle is approximate", () => {
-  function refetchPanel({ statements = [], known = false, answer } = {}) {
-    const p = panel({ statements });
-    p._account.previous_statement_known = known;
+describe("An open panel follows new statement data (statements_revision)", () => {
+  const A = ["2026-06-04", "2026-07-06"];
+  const B = ["2026-05-05", "2026-06-04"];
+  const C = ["2026-07-06", "2026-08-05"];
+  const D = ["2026-08-05", "2026-09-04"];
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const FIVE_MIN = 5 * 60 * 1000;
+
+  /** A booted panel: list, flag and revision as `pge_energy/accounts` gave them. */
+  function openPanel({ bill = A, statements = [statement(...A), statement(...B)], known = true, rev = "r1", answers = [] } = {}) {
+    const p = panel({ bill, statements });
+    Object.assign(p._account, { previous_statement_known: known, statements_revision: rev });
+    if (rev === null) delete p._account.statements_revision; // a payload from before the field
     filtersHost(p);
     const calls = [];
     p._hass.callWS = async (msg) => {
       calls.push(msg);
-      return typeof answer === "function" ? answer(p) : answer;
+      const next = answers.shift();
+      if (next instanceof Error) throw next;
+      return typeof next === "function" ? next(p) : next;
     };
     const redraws = { scope: 0, tod: 0 };
     p._renderRangeScope = async () => {
@@ -540,90 +551,175 @@ describe("Refetching the statements while Last cycle is approximate", () => {
     p._renderTod = async () => {
       redraws.tod += 1;
     };
+    p._renderSync = () => {};
+    p._renderDiagnostics = () => {};
+    p._syncByEntry = {};
+    p._syncObserved = {};
+    p._primaryReady = false;
     p._todRangeKey = "last_cycle";
+    p._statementsFetchedAt = Date.now() - FIVE_MIN - 1; // boot's read is old enough
     return { p, calls, redraws };
   }
-  const settle = () => new Promise((resolve) => setImmediate(resolve));
-  const freshAccount = (p, fields) => ({ accounts: [{ ...p._account, ...fields }] });
+  const message = (rev, extra = {}) => ({ entries: [{ entry_id: "e1", status: "idle", ...extra, statements_revision: rev }] });
+  const moveBill = (p, [start, end]) => {
+    p._hass.states = { [BILL_START]: { state: iso(start) }, [BILL_END]: { state: iso(end) } };
+  };
+  const answer = (statements, known, rev) => (p) => ({
+    accounts: [{ ...p._account, billing_statements: statements, previous_statement_known: known, statements_revision: rev }],
+  });
 
-  it("reads the list once the interval since the last read has passed, and redraws when it changed", async () => {
-    const { p, calls, redraws } = refetchPanel({
-      answer: (pp) => freshAccount(pp, { billing_statements: FIXTURE_STATEMENTS, previous_statement_known: true }),
-    });
-    p._statementsFetchedAt = Date.now() - 5 * 60 * 1000 - 1;
-    p._maybeRefreshStatements();
+  it("a wall tablet left open across two new bills shows the statement before the newest one", async () => {
+    const list = [statement(...D), statement(...C), statement(...A), statement(...B)];
+    const { p, calls, redraws } = openPanel({ answers: [answer(list, true, "r2")] });
+    // First new bill C: the list from boot still holds A, the right previous statement.
+    moveBill(p, C);
+    assertWindow(p._lastCycleBounds(), ...A, false);
+    // Second new bill D: the cached list would show A as an exact Last cycle.
+    moveBill(p, D);
+    p._handleSyncMessage(message("r2"));
     await settle();
     assert.deepEqual(calls, [{ type: "pge_energy/accounts" }]);
-    assert.equal(p._lastCycleBounds().approximate, false);
+    assert.equal(p._account.statements_revision, "r2");
+    const usage = p._resolveChartRange(NOW);
+    const tod = p._resolveTodRange();
+    for (const range of [usage, tod]) {
+      assert.equal(range.start.getTime(), laDay(C[0]));
+      assert.equal(range.end.getTime(), laDay(C[1]));
+      assert.equal(range.approximate, false);
+    }
     assert.deepEqual(redraws, { scope: 1, tod: 1 });
   });
 
-  it("no read when Last cycle is exact, or when PGE lists no earlier statement", async () => {
-    for (const setup of [
-      { statements: FIXTURE_STATEMENTS },
-      { statements: [statement("2026-06-04", "2026-07-06")], known: true },
-    ]) {
-      const { p, calls } = refetchPanel(setup);
-      p._statementsFetchedAt = 0;
-      p._maybeRefreshStatements();
-      await settle();
-      assert.deepEqual(calls, []);
-      assert.equal(p._statementsRefreshTimer ?? null, null);
-    }
+  it("a correction to the previous statement reaches a panel showing it as exact", async () => {
+    const corrected = [statement(...A), statement("2026-05-05", "2026-06-03")];
+    const { p, redraws } = openPanel({ answers: [answer(corrected, true, "r2")] });
+    assertWindow(p._lastCycleBounds(), ...B, false);
+    p._handleSyncMessage(message("r2"));
+    await settle();
+    assertWindow(p._lastCycleBounds(), "2026-05-05", "2026-06-03", false);
+    assert.deepEqual(redraws, { scope: 1, tod: 1 });
   });
 
-  it("at most once per interval: an early call waits for its end", async () => {
-    const { p, calls } = refetchPanel({ answer: (pp) => freshAccount(pp, {}) });
-    p._statementsFetchedAt = Date.now();
-    p._maybeRefreshStatements();
-    p._maybeRefreshStatements();
+  it("equal revisions read nothing, the first snapshot included, however old the last read", async () => {
+    const { p, calls } = openPanel({ statements: [] , known: false });
+    p._statementsFetchedAt = 0;
+    p._handleSyncMessage(message("r1")); // the first snapshot after boot
+    p._handleSyncMessage(message("r1", { status: "complete", last_successful_update: "2026-12-06T12:00:00Z" }));
+    p._handleSyncMessage(message("r1", { last_api_error: "failed_days=2026-12-05" }));
     await settle();
     assert.deepEqual(calls, []);
-    assert.ok(p._statementsRefreshTimer, "a read is scheduled at the end of the interval");
-    clearTimeout(p._statementsRefreshTimer);
+    assert.equal(p._statementsRefreshTimer ?? null, null);
   });
 
-  it("an unchanged list redraws nothing", async () => {
-    const { p, calls, redraws } = refetchPanel({ answer: (pp) => freshAccount(pp, {}) });
-    p._statementsFetchedAt = 0;
-    p._maybeRefreshStatements();
+  it("at most one read per 5 minutes: an early message is checked again at the end", async () => {
+    const { p, calls } = openPanel({ answers: [answer([statement(...A), statement(...B)], true, "r2")] });
+    p._statementsFetchedAt = Date.now() - FIVE_MIN + 40; // boot's read was just now
+    p._handleSyncMessage(message("r2"));
+    p._handleSyncMessage(message("r2"));
+    await settle();
+    assert.deepEqual(calls, []);
+    assert.ok(p._statementsRefreshTimer, "one check is scheduled");
+    await wait(80);
+    assert.equal(calls.length, 1);
+    assert.equal(p._statementsRefreshTimer, null);
+  });
+
+  it("a failed read keeps the held revision, and a later message tries again", async () => {
+    const { p, calls } = openPanel({ answers: [new Error("socket closed"), answer([statement(...A), statement(...B)], true, "r2")] });
+    p._handleSyncMessage(message("r2"));
     await settle();
     assert.equal(calls.length, 1);
-    assert.deepEqual(redraws, { scope: 0, tod: 0 });
+    assert.equal(p._account.statements_revision, "r1");
+    // Within the limit: nothing yet.
+    p._handleSyncMessage(message("r2"));
+    await settle();
+    assert.equal(calls.length, 1);
+    clearTimeout(p._statementsRefreshTimer);
+    p._statementsRefreshTimer = null;
+    p._statementsFetchedAt = Date.now() - FIVE_MIN - 1;
+    p._handleSyncMessage(message("r2"));
+    await settle();
+    assert.equal(calls.length, 2);
+    assert.equal(p._account.statements_revision, "r2");
+  });
+
+  it("an answer whose revision moved again does not loop", async () => {
+    const { p, calls } = openPanel({ answers: [answer([statement(...A), statement(...B)], true, "r3")] });
+    p._handleSyncMessage(message("r2"));
+    await settle();
+    assert.equal(calls.length, 1);
+    assert.equal(p._account.statements_revision, "r3");
+    assert.equal(p._statementsRefreshTimer ?? null, null);
   });
 
   it("ignores the answer when the account changed meanwhile", async () => {
-    const { p, redraws } = refetchPanel({
-      answer: (pp) => {
-        const answer = freshAccount(pp, { billing_statements: FIXTURE_STATEMENTS, previous_statement_known: true });
-        pp._accounts.push({ ...pp._account, entry_id: "e2" });
-        pp._activeEntryId = "e2";
-        return answer;
-      },
+    const { p, redraws } = openPanel({
+      answers: [
+        (pp) => {
+          const fresh = answer([statement(...C), statement(...A)], true, "r2")(pp);
+          pp._accounts.push({ ...pp._account, entry_id: "e2" });
+          pp._activeEntryId = "e2";
+          return fresh;
+        },
+      ],
     });
-    p._statementsFetchedAt = 0;
-    const changed = await p._refreshStatements();
-    assert.equal(changed, false);
-    assert.equal(p._accounts[0].billing_statements.length, 0);
+    p._handleSyncMessage(message("r2"));
+    await settle();
+    assert.equal(p._accounts[0].statements_revision, "r1");
+    assert.equal(p._accounts[0].billing_statements.length, 2);
     assert.deepEqual(redraws, { scope: 0, tod: 0 });
   });
-});
 
-describe("The sync message that starts a statement refetch", () => {
-  const base = { entry_id: "e1", status: "idle", last_successful_update: "2026-12-06T08:00:00Z", last_api_error: null, done: 0 };
-  it("a finished poll, a status change or a new error counts; a repeat or progress alone does not", () => {
-    assert.equal(syncStateChanged(undefined, base), false); // the first snapshot
-    assert.equal(syncStateChanged(base, { ...base }), false);
-    assert.equal(syncStateChanged(base, { ...base, done: 5 }), false);
-    assert.equal(syncStateChanged(base, { ...base, last_successful_update: "2026-12-06T12:00:00Z" }), true);
-    assert.equal(syncStateChanged(base, { ...base, status: "complete" }), true);
-    assert.equal(syncStateChanged(base, { ...base, last_api_error: "failed_days=2026-12-05" }), true);
+  it("a payload without the field on either side reads nothing", async () => {
+    const noHeld = openPanel({ rev: null });
+    noHeld.p._handleSyncMessage(message("r2"));
+    const noMessage = openPanel();
+    noMessage.p._handleSyncMessage({ entries: [{ entry_id: "e1", status: "idle" }] });
+    await settle();
+    assert.deepEqual(noHeld.calls, []);
+    assert.deepEqual(noMessage.calls, []);
   });
 
-  it("a poll that keeps failing on one day still counts when its billing sync changed the statements", () => {
-    const failing = { ...base, last_api_error: "failed_days=2026-12-05", statements_revision: "aaaa" };
-    // Same status, same last_successful_update, same failed day: only the revision moves.
-    assert.equal(syncStateChanged(failing, { ...failing }), false);
-    assert.equal(syncStateChanged(failing, { ...failing, statements_revision: "bbbb" }), true);
+  it("another active range: only the presets follow; Time of Day keeps its view and gets the new chip title", async () => {
+    const { p, redraws } = openPanel({ statements: [statement(...A)], known: false, answers: [answer([statement(...A), statement(...B)], true, "r2")] });
+    p._rangeKey = "cycle";
+    p._todRangeKey = "7d";
+    const chip = { title: "", setAttribute(name, value) { this[name] = value; } };
+    const tod = { querySelector: (sel) => (sel === '[data-tod-range="last_cycle"]' ? chip : null) };
+    const filters = p.shadowRoot.getElementById("filters");
+    p.shadowRoot.getElementById = (id) => (id === "filters" ? filters : id === "tod" ? tod : null);
+    p._handleSyncMessage(message("r2"));
+    await settle();
+    assert.deepEqual(redraws, { scope: 0, tod: 0 });
+    assert.equal(chip.title, "Last cycle");
+    assert.match(filters.innerHTML, /data-range="last_cycle" class=""  title="Last cycle"/);
+  });
+
+  it("while the range controls have focus, the Usage view waits for focus to leave", async () => {
+    const { p, redraws } = openPanel({ answers: [answer([statement(...A), statement("2026-05-05", "2026-06-03")], true, "r2")] });
+    const filters = p.shadowRoot.getElementById("filters");
+    filters.innerHTML = "untouched";
+    p._filterControlFocused = () => true;
+    p._hostFocused = () => true;
+    p._handleSyncMessage(message("r2"));
+    await settle();
+    assert.equal(filters.innerHTML, "untouched");
+    assert.deepEqual(redraws, { scope: 0, tod: 0 });
+    assert.equal(p._filtersDirty, true);
+    assert.equal(p._rangeScopeDirty, true);
+    assert.equal(p._todDirty, true);
+    // Focus leaves the range controls: the presets and the Usage view follow once.
+    const handlers = {};
+    filters.dataset = {};
+    filters.addEventListener = (type, fn) => {
+      handlers[type] = fn;
+    };
+    p._bindFilterInteractionGuard();
+    p._filterControlFocused = () => false;
+    handlers.focusout();
+    await wait(5);
+    assert.notEqual(filters.innerHTML, "untouched");
+    assert.equal(redraws.scope, 1);
+    assert.equal(p._rangeScopeDirty, false);
   });
 });

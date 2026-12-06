@@ -144,28 +144,9 @@ export function resolveLandingSelector(section) {
   return PANEL_SECTION_ANCHORS[key] || PANEL_SECTION_ANCHORS.glance;
 }
 
-/**
- * True when a sync message reports a change the account list may follow: the
- * entry's status, `last_successful_update`, `last_api_error` or
- * `statements_revision` (a digest of the statement fields of
- * `pge_energy/accounts`) changed since the previous message. Progress counters
- * alone do not count. A scheduled poll that keeps failing on one day changes
- * none of the first three; the revision changes when its billing sync records
- * other statement dates or a new `previous_statement_known` (fork issue 189).
- */
-export function syncStateChanged(prior, entry) {
-  if (!prior || !entry) return false;
-  return (
-    entry.status !== prior.status ||
-    entry.last_successful_update !== prior.last_successful_update ||
-    entry.last_api_error !== prior.last_api_error ||
-    entry.statements_revision !== prior.statements_revision
-  );
-}
-
 const KPI_RECORDER_RETRY_MS = 60 * 1000;
-// Shortest time between two background reads of the account list while Last
-// cycle is approximate (fork issue 189).
+// Shortest time between two background reads of the account list for new
+// statement dates (fork issue 189).
 const STATEMENTS_REFRESH_MS = 5 * 60 * 1000;
 /**
  * A statement date sensor value as the Pacific midnight nearest to it, or null
@@ -1819,6 +1800,7 @@ class PgeEnergyPanel extends HTMLElement {
     this._presetProbeTimer = null;
     this._presetProbeSkipped = false;
     this._filtersDirty = false;
+    this._rangeScopeDirty = false;
     this._todDirty = false;
     this._kpiSig = "";
     this._kpiRecorder = null;
@@ -1952,39 +1934,7 @@ class PgeEnergyPanel extends HTMLElement {
         this._activeEntryId = this._accounts[0].entry_id;
       }
       this._unsubSync = await this._hass.connection.subscribeMessage(
-        (msg) => {
-          let refreshGalleries = false;
-          let refreshStatements = false;
-          for (const entry of msg.entries || []) {
-            const prior = this._syncByEntry[entry.entry_id];
-            const seen = !!this._syncObserved[entry.entry_id];
-            this._syncByEntry[entry.entry_id] = entry;
-            this._syncObserved[entry.entry_id] = true;
-            const finished =
-              entry.status === "complete" &&
-              (prior?.status !== "complete" ||
-                entry.last_successful_update !== prior?.last_successful_update);
-            if (seen && entry.entry_id === this._activeEntryId && finished) {
-              refreshGalleries = true;
-            }
-            if (seen && entry.entry_id === this._activeEntryId && syncStateChanged(prior, entry)) {
-              refreshStatements = true;
-            }
-          }
-          if (refreshStatements) this._maybeRefreshStatements();
-          invalidateStatsCache();
-          // The panel's own read cache holds data from before this sync too.
-          this._clearFetchCache();
-          this._renderSync();
-          this._renderDiagnostics();
-          if (this._primaryReady) void this._renderDataGaps();
-          if (!refreshGalleries) return;
-          if (this._bootRendering || !this._primaryReady) {
-            this._galleryRefreshAfterBoot = true;
-            return;
-          }
-          void this._refreshGalleriesAfterSync();
-        },
+        (msg) => this._handleSyncMessage(msg),
         { type: "pge_energy/sync/subscribe" }
       );
       this._loading = false;
@@ -2006,6 +1956,38 @@ class PgeEnergyPanel extends HTMLElement {
       this._error = err?.message || String(err);
       this._renderShell();
     }
+  }
+
+  /** Handle one `pge_energy/sync/subscribe` message. */
+  _handleSyncMessage(msg) {
+    let refreshGalleries = false;
+    for (const entry of msg.entries || []) {
+      const prior = this._syncByEntry[entry.entry_id];
+      const seen = !!this._syncObserved[entry.entry_id];
+      this._syncByEntry[entry.entry_id] = entry;
+      this._syncObserved[entry.entry_id] = true;
+      const finished =
+        entry.status === "complete" &&
+        (prior?.status !== "complete" ||
+          entry.last_successful_update !== prior?.last_successful_update);
+      if (seen && entry.entry_id === this._activeEntryId && finished) {
+        refreshGalleries = true;
+      }
+    }
+    // Statement dates the panel does not hold yet (fork issue 189).
+    this._maybeRefreshStatements();
+    invalidateStatsCache();
+    // The panel's own read cache holds data from before this sync too.
+    this._clearFetchCache();
+    this._renderSync();
+    this._renderDiagnostics();
+    if (this._primaryReady) void this._renderDataGaps();
+    if (!refreshGalleries) return;
+    if (this._bootRendering || !this._primaryReady) {
+      this._galleryRefreshAfterBoot = true;
+      return;
+    }
+    void this._refreshGalleriesAfterSync();
   }
 
   _bindPanelNavigation() {
@@ -2869,16 +2851,28 @@ class PgeEnergyPanel extends HTMLElement {
   }
 
   /**
-   * After a sync message for the active entry that {@link syncStateChanged}
-   * accepts (the billing sync runs inside the poll and the history job, before
-   * that message), read the account list again, but only while
-   * Last cycle resolves as approximate because its dates are not known yet,
-   * and at most once per {@link STATEMENTS_REFRESH_MS}: a call inside that
-   * time is moved to its end (fork issue 189). No recorder read.
+   * True when the last sync message for the active entry names other statement
+   * data than the account list the panel holds: both carry a
+   * `statements_revision` (the same digest of `billing_statements` and
+   * `previous_statement_known`) and they differ. A side without the field
+   * never asks for a read.
+   */
+  _statementsStale() {
+    const held = this._account?.statements_revision;
+    const wanted = this._syncByEntry?.[this._activeEntryId]?.statements_revision;
+    return typeof held === "string" && typeof wanted === "string" && held !== wanted;
+  }
+
+  /**
+   * Read the account list again when the sync messages say its statement data
+   * changed (fork issue 189): new bills move the current statement through the
+   * bill sensors, so a panel left open needs the list that goes with them, and
+   * a corrected statement must reach an exact Last cycle too. At most one read
+   * per {@link STATEMENTS_REFRESH_MS}, counted from boot's own read; a call
+   * inside that time schedules one check at its end. No recorder read.
    */
   _maybeRefreshStatements() {
-    const last = this._account ? this._lastCycleBounds() : null;
-    if (!last?.approximate || last.reason !== "unknown") return;
+    if (!this._statementsStale()) return;
     const wait = (this._statementsFetchedAt || 0) + STATEMENTS_REFRESH_MS - Date.now();
     if (wait > 0) {
       if (!this._statementsRefreshTimer) {
@@ -2892,7 +2886,19 @@ class PgeEnergyPanel extends HTMLElement {
     void this._refreshStatements();
   }
 
-  /** Read `pge_energy/accounts` and redraw Last cycle when the active account's statements changed. */
+  /** Key of the Last cycle window, for telling whether new statements move it. */
+  _lastCycleKey() {
+    const w = this._lastCycleBounds();
+    return w ? `${w.start.getTime()}|${w.end.getTime()}|${w.approximate}|${w.reason}` : "";
+  }
+
+  /**
+   * Read `pge_energy/accounts` and take the active account's statement fields
+   * and revision from it. A failed read keeps the held revision, so a later
+   * message tries again within the limit; an answer whose revision still
+   * differs from the messages' waits for the next message. Redraws only what
+   * the new fields change; see {@link _redrawLastCycle}.
+   */
   async _refreshStatements() {
     const entryId = this._activeEntryId;
     const gen = (this._statementsRefreshGen = (this._statementsRefreshGen || 0) + 1);
@@ -2909,17 +2915,45 @@ class PgeEnergyPanel extends HTMLElement {
     const account = this._account;
     if (!fresh || !account) return false;
     const sig = (a) => JSON.stringify([a.billing_statements ?? null, a.previous_statement_known ?? null]);
-    if (sig(fresh) === sig(account)) return false;
+    const changed = sig(fresh) !== sig(account);
+    const before = changed ? this._lastCycleKey() : "";
     account.billing_statements = fresh.billing_statements;
     account.previous_statement_known = fresh.previous_statement_known;
-    if (this._filterControlFocused()) this._filtersDirty = true;
-    else this._renderFilters();
-    if (!this._customRange && this._rangeKey === "last_cycle") void this._renderRangeScope();
-    if (!this._todCustomRange && this._todRangeKey === "last_cycle") {
+    account.statements_revision = fresh.statements_revision;
+    if (!changed) return false;
+    this._redrawLastCycle(this._lastCycleKey() !== before);
+    return true;
+  }
+
+  /**
+   * Follow new statement fields on screen. The Usage presets (chip titles, the
+   * label, the approximate note) are rebuilt; the chart and Range accounting
+   * only when Last cycle is the active Usage range and its window moved; Time
+   * of Day is rebuilt only when it shows Last cycle and the window moved, and
+   * otherwise only its Last cycle chip title follows. While the user is in the
+   * Usage range controls (a stepper press, the custom range, an open menu: focus
+   * inside `#filters`) or in Time of Day, nothing is replaced: the dirty flags
+   * redraw it when focus leaves.
+   */
+  _redrawLastCycle(windowMoved) {
+    const usageLast = !this._customRange && this._normalizeRangeKey(this._rangeKey) === "last_cycle";
+    if (this._filterControlFocused()) {
+      this._filtersDirty = true;
+      if (windowMoved && usageLast) this._rangeScopeDirty = true;
+    } else {
+      this._renderFilters();
+      if (windowMoved && usageLast) void this._renderRangeScope();
+    }
+    const todLast = !this._todCustomRange && this._todRangeKey === "last_cycle";
+    if (windowMoved && todLast) {
       if (this._hostFocused("tod")) this._todDirty = true;
       else void this._renderTod();
+    } else {
+      this.shadowRoot
+        ?.getElementById("tod")
+        ?.querySelector?.('[data-tod-range="last_cycle"]')
+        ?.setAttribute("title", this._presetTitle("last_cycle"));
     }
-    return true;
   }
 
   _basePresetRange(key = this._rangeKey, now = new Date()) {
@@ -3088,9 +3122,15 @@ class PgeEnergyPanel extends HTMLElement {
         if (this._filterControlFocused()) return;
         const dirty = this._filtersDirty;
         const skipped = this._presetProbeSkipped;
+        const scopeDirty = this._rangeScopeDirty;
         this._filtersDirty = false;
         this._presetProbeSkipped = false;
+        this._rangeScopeDirty = false;
         if (dirty) this._renderFilters();
+        // New statement dates moved Last cycle while the controls had focus.
+        if (scopeDirty && !this._customRange && this._normalizeRangeKey(this._rangeKey) === "last_cycle") {
+          void this._renderRangeScope();
+        }
         if (skipped) this._schedulePresetProbe();
       }, 0);
     });

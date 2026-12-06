@@ -851,3 +851,35 @@ def test_the_sync_payload_revision_follows_the_statement_fields():
     assert _sync_payload("entry1", off)["statements_revision"] == blank
     # Dates only: the payload carries a digest, not the dates.
     assert "billing_statements" not in _sync_payload("entry1", coord)
+
+
+def test_the_account_list_carries_the_same_revision_as_the_sync_message():
+    """Round 4: the panel holds the revision of the list it has and compares the sync message's."""
+    hass = _spec_hass()
+    coord = _payload_coordinator(hass)
+    coord.auth_manager.token_expires_at = None
+    coord.account_snapshot = AccountSnapshot(
+        account_number="1234567890",
+        bill=BillDetails(period_start=_midnight("2026-06-04"), period_end=_midnight("2026-07-06")),
+    )
+    states = [
+        lambda: None,
+        lambda: setattr(coord.import_store, "billing_statements", list(FIXTURE_STATEMENTS[:2])),
+        lambda: setattr(coord.import_store, "billing_statements_known_for", _midnight("2026-06-04").isoformat()),
+    ]
+    seen = set()
+    for change in states:
+        change()
+        account = _account_payload(_spec_hass(), coord)
+        revision = account["statements_revision"]
+        assert revision == _sync_payload("entry1", coord)["statements_revision"]
+        seen.add(revision)
+    assert len(seen) == 3
+    # Billing off: constant, and still equal on both sides.
+    off = _payload_coordinator(_spec_hass(), include_billing=False)
+    off.auth_manager.token_expires_at = None
+    blank = _account_payload(_spec_hass(), off)["statements_revision"]
+    off.import_store.billing_statements = list(FIXTURE_STATEMENTS[:2])
+    off.import_store.billing_statements_known_for = _midnight("2026-06-04").isoformat()
+    assert _account_payload(_spec_hass(), off)["statements_revision"] == blank
+    assert _sync_payload("entry1", off)["statements_revision"] == blank

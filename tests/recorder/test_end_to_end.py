@@ -507,12 +507,20 @@ def _panel_statements(hass: HomeAssistant) -> list[dict[str, str]]:
     """``billing_statements`` of the one account in the panel's ``pge_energy/accounts`` answer.
 
     The billing sync walked the history from its top, so the answer also says
-    the list holds the previous statement (``previous_statement_known``).
+    the list holds the previous statement (``previous_statement_known``), and
+    its ``statements_revision`` is the one the sync messages carry, so an open
+    panel holding this list reads nothing more.
     """
     connection = MagicMock()
     websocket_accounts(hass, connection, {"id": 1, "type": f"{DOMAIN}/accounts"})
     (account,) = connection.send_result.call_args.args[1]["accounts"]
     assert account["previous_statement_known"] is True
+    subscription = MagicMock()
+    subscription.subscriptions = {}
+    websocket_sync_subscribe(hass, subscription, {"id": 2, "type": f"{DOMAIN}/sync/subscribe"})
+    (snapshot,) = subscription.send_message.call_args.args[0]["event"]["entries"]
+    subscription.subscriptions[2]()
+    assert snapshot["statements_revision"] == account["statements_revision"]
     return account["billing_statements"]
 
 

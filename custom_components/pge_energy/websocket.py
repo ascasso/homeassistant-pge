@@ -300,10 +300,11 @@ def _account_payload(hass: HomeAssistant, entry_id: str, coordinator: PGECoordin
         },
         "statistic_ids": _statistic_ids(account_key),
         "bill_pdf": dict(coordinator.bill_pdf_summary or {}),
-        # Statement periods for the Last cycle preset, newest first, and whether
+        # Statement periods for the Last cycle preset, newest first, whether
         # they hold the statement directly before the current one or PGE lists
-        # none (fork issue 189). Empty and False with billing import off.
-        **_statement_fields(coordinator),
+        # none, and their digest, which the sync message repeats (fork issue
+        # 189). Empty and False with billing import off.
+        **_statement_fields_with_revision(coordinator),
         "tod": _tod_payload(coordinator),
         "entity_ids": _entity_ids(hass, account_key),
     }
@@ -388,16 +389,28 @@ def _statement_fields(coordinator: PGECoordinator) -> dict[str, Any]:
     }
 
 
+def _revision_of(fields: dict[str, Any]) -> str:
+    blob = json.dumps(fields, sort_keys=True, separators=(",", ":"))
+    return hashlib.blake2s(blob.encode(), digest_size=8).hexdigest()
+
+
 def _statements_revision(coordinator: PGECoordinator) -> str:
     """Short digest of the statement fields of ``pge_energy/accounts`` (fork issue 189).
 
     It changes exactly when a new read of the account list would give the
     panel other statement dates or another ``previous_statement_known``,
-    whichever sync step changed them, so an open panel can read the list again
-    without getting the list in every sync message.
+    whichever sync step changed them. The account list carries the same
+    digest as ``statements_revision``, so an open panel compares the one in
+    each sync message with the one it holds and reads the list again only
+    when they differ, without getting the list in every sync message.
     """
-    blob = json.dumps(_statement_fields(coordinator), sort_keys=True, separators=(",", ":"))
-    return hashlib.blake2s(blob.encode(), digest_size=8).hexdigest()
+    return _revision_of(_statement_fields(coordinator))
+
+
+def _statement_fields_with_revision(coordinator: PGECoordinator) -> dict[str, Any]:
+    """The statement fields of ``pge_energy/accounts`` plus their ``statements_revision``."""
+    fields = _statement_fields(coordinator)
+    return {**fields, "statements_revision": _revision_of(fields)}
 
 
 @callback
