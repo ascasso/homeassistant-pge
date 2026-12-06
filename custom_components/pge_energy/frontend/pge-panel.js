@@ -44,6 +44,7 @@ import {
   pacificParts,
   pacificWeekStartUtc,
   pacificYmd,
+  peekStatisticSeries,
   presetProbeEffect,
   PANEL_TAB_ICONS,
   PANEL_TAB_LABELS,
@@ -108,7 +109,7 @@ import {
   duckMonthBars,
   hasExport,
 } from "./chart-series.js?v=0.14.4";
-import { galleryRecordCurrent, openChartDialog, renderBaseloadHistory, renderBillExplainer, renderBillingCharts, renderInsights, renderLoadShape, renderShiftSimulator, renderSolarCharts, renderTodCharts, renderWeatherMoney, rerenderFactoryHosts, runGalleryFactory, suspendChartDialog } from "./chart-gallery.js?v=0.14.4";
+import { galleryDayWindow, galleryRecordCurrent, openChartDialog, renderBaseloadHistory, renderBillExplainer, renderBillingCharts, renderInsights, renderLoadShape, renderShiftSimulator, renderSolarCharts, renderTodCharts, renderWeatherMoney, rerenderFactoryHosts, runGalleryFactory, suspendChartDialog } from "./chart-gallery.js?v=0.14.4";
 import {
   createBarChart,
   createLineChart,
@@ -1799,10 +1800,14 @@ class PgeEnergyPanel extends HTMLElement {
     this._billingPdfHeaderSig = "";
     this._renderedTabs = new Set();
     this._fetchCache = new Map();
-    // Calendar heatmap year chips: last known years per entry and statistic, and
-    // the pending year-list read (fork issue 188).
+    // Calendar heatmap year chips (fork issue 188): the last full year list per
+    // entry and statistic, the years before the gallery's five-year window per
+    // entry, statistic and that window's first year, what the chips on screen were
+    // drawn for, and a redraw held back while focus is in the chips.
     this._heatmapYears = null;
-    this._heatmapYearsUpdate = null;
+    this._heatmapOlderYears = new Map();
+    this._heatmapChipContext = null;
+    this._heatmapChipsPending = null;
   }
 
   /** Cached fetch for statistic series within a render cycle. */
@@ -2313,7 +2318,7 @@ class PgeEnergyPanel extends HTMLElement {
         ${this._weatherGalleryHtml()}
       </section>
       <section class="card" id="insights-cost">
-        <h3>Cost intelligence ${this._hint("Monthly average rate, and statement billed versus payments, for the last 12 months.")}</h3>
+        <h3>Cost intelligence ${this._hint("Monthly average rate for the last 12 months. Billed versus paid is in Billing.")}</h3>
         <div class="insights-cost-grid">
           <div class="chart-host" id="cost-per-kwh"></div>
         </div>
@@ -3538,6 +3543,7 @@ class PgeEnergyPanel extends HTMLElement {
   }
 
   _renderSync() {
+    this._noteHeatmapHistorySync();
     const el = this.shadowRoot.getElementById("sync");
     if (!this._account) return;
     const sync = this._syncByEntry[this._account.entry_id] || {};
@@ -4576,6 +4582,8 @@ class PgeEnergyPanel extends HTMLElement {
 
   async _renderWeatherMoney() {
     await renderWeatherMoney(this, { degreeDayPoint, tempBins });
+    // Its day rows also tell the heatmap chips which years hold history.
+    void this._refreshHeatmapYearChips();
   }
 
   async _renderBillingCharts() {
@@ -5447,7 +5455,8 @@ class PgeEnergyPanel extends HTMLElement {
     const ids = account.statistic_ids;
     const colors = seriesColors(this);
     // Heatmap read from the stored window (default 12mo); full history only
-    // when the user selects "All years" (fork issue 188).
+    // when the user selects "All years" (fork issue 188). `heatDays.window` is
+    // the window drawn: a stored year with no consumption falls back to 12mo.
     const heatWindow = this._heatmapWindowKey();
 
     const [kwhDay, tempDay, costDay, kwhForRate, heatDays] =
@@ -5529,13 +5538,14 @@ class PgeEnergyPanel extends HTMLElement {
       if (chart) this._charts.push(chart);
     }
 
-    const { kwh: kwhWindow, temp: tempWindow, years: shownYears } = heatDays;
-    const yearsKey = `${stamp.entryId}|${ids.consumption}`;
-    if (heatWindow === "all") {
-      // Every retained day is on screen, so these are all the years.
-      this._heatmapYears = { key: yearsKey, years: shownYears };
-    }
-    this._renderHeatmapChips(this._knownHeatmapYears(yearsKey, shownYears));
+    const { kwh: kwhWindow, temp: tempWindow } = heatDays;
+    this._beginHeatmapChips({
+      entryId: stamp.entryId,
+      statisticId: ids.consumption,
+      generation,
+      historyEnd,
+      heatDays,
+    });
     const hmKwh = await renderHeatmap(this.shadowRoot.getElementById("heatmap-kwh"), {
       xs: kwhWindow.xs,
       ys: kwhWindow.ys,
@@ -5559,42 +5569,110 @@ class PgeEnergyPanel extends HTMLElement {
     }
     if (hmKwh) this._charts.push(hmKwh);
     if (hmTemp) this._charts.push(hmTemp);
-    if (heatWindow !== "all") {
-      // Not awaited: the year list must not hold up the rest of the tab. Leaving
-      // the tab does not drop it (the chips are cheap to update while hidden and
-      // a later visit does not redraw them); a newer render or account does.
-      this._heatmapYearsUpdate = this._updateHeatmapYearChips({
-        statisticId: ids.consumption,
-        historyEnd,
-        yearsKey,
-        shownYears,
-        stale: () =>
-          this._insightsRenderGeneration !== generation ||
-          stamp.entryId !== this._activeEntryId ||
-          stamp.gen !== (this._galleryRenderGen || 0),
-      });
-    }
+    // Not awaited: the year list must not hold up the rest of the tab. The
+    // weather gallery calls it again once its day rows land.
+    void this._refreshHeatmapYearChips();
   }
 
   /**
-   * Chips come from the years the stored history spans, not from the rows on
-   * screen (fork issue 188): one small year-period read, made after the
-   * calendars are drawn and cached until the next sync. The chips are redrawn
-   * only when the list changed, so an open "More years" menu is left alone.
+   * Draw the chips for the calendars about to be drawn: the window on screen
+   * pressed, and the years on screen plus the last full list for this entry and
+   * statistic, so a chip click shows every known year at once (fork issue 188).
+   * Records what they were drawn for, for {@link _refreshHeatmapYearChips}.
    */
-  async _updateHeatmapYearChips({ statisticId, historyEnd, yearsKey, shownYears, stale }) {
-    let years;
+  _beginHeatmapChips({ entryId, statisticId, generation, historyEnd, heatDays }) {
+    const yearsKey = `${entryId}|${statisticId}`;
+    if (heatDays.window === "all") {
+      // Every retained day is on screen, so these are all the years.
+      this._heatmapYears = { key: yearsKey, years: this._capHeatmapYears(heatDays.years, historyEnd) };
+    }
+    this._heatmapChipContext = {
+      entryId,
+      statisticId,
+      generation,
+      historyEnd,
+      shownYears: heatDays.years,
+      window: heatDays.window,
+    };
+    this._renderHeatmapChips(this._knownHeatmapYears(yearsKey, heatDays.years, historyEnd), heatDays.window);
+  }
+
+  /**
+   * Bring the year chips up to the years the stored consumption history spans,
+   * not only the years on screen (fork issue 188). The list comes from
+   * {@link _heatmapHistoryYears}, which reads nothing new in the common case.
+   * A newer insights render or another account drops the result. The chips are
+   * redrawn only when the list changed, and never under the user's focus.
+   */
+  async _refreshHeatmapYearChips() {
+    const ctx = this._heatmapChipContext;
+    if (!ctx || ctx.window === "all") return;
+    const current = () => this._heatmapChipContextCurrent(ctx);
+    if (!current()) return;
+    let history;
     try {
-      years = await this._heatmapHistoryYears(statisticId, historyEnd);
+      history = await this._heatmapHistoryYears(ctx.statisticId, ctx.historyEnd, ctx.entryId);
     } catch (err) {
       console.warn("PGE heatmap year list failed", err);
       return;
     }
-    if (stale()) return;
-    this._heatmapYears = { key: yearsKey, years };
-    const merged = this._knownHeatmapYears(yearsKey, shownYears);
-    const host = this.shadowRoot.getElementById("heatmap-chips");
-    if (host && host.dataset.years !== merged.join(",")) this._renderHeatmapChips(merged);
+    if (!current() || !history) return;
+    const yearsKey = `${ctx.entryId}|${ctx.statisticId}`;
+    if (history.complete) {
+      this._heatmapYears = { key: yearsKey, years: history.years };
+    }
+    const years = this._knownHeatmapYears(yearsKey, [...ctx.shownYears, ...history.years], ctx.historyEnd);
+    this._showHeatmapChips(years, ctx.window);
+  }
+
+  /**
+   * Redraw the chips when the list or the window changed. While focus is inside
+   * the chips (a focused chip, an open "More years" menu) the redraw waits until
+   * focus leaves them, like the range bar's More... menu (fork issue 188).
+   */
+  _showHeatmapChips(years, window) {
+    const host = this.shadowRoot?.getElementById("heatmap-chips");
+    if (!host) return;
+    if (host.dataset.chips === this._heatmapChipsSignature(years, window)) {
+      this._heatmapChipsPending = null;
+      return;
+    }
+    if (this._hostFocused("heatmap-chips")) {
+      this._heatmapChipsPending = { years, window, context: this._heatmapChipContext };
+      this._bindHeatmapChipsGuard(host);
+      return;
+    }
+    this._renderHeatmapChips(years, window);
+  }
+
+  /** True while ``ctx`` describes the chips of the newest insights render for the shown account. */
+  _heatmapChipContextCurrent(ctx) {
+    return (
+      !!ctx &&
+      this._heatmapChipContext === ctx &&
+      ctx.entryId === this._activeEntryId &&
+      this._insightsRenderGeneration === ctx.generation
+    );
+  }
+
+  _heatmapChipsSignature(years, window) {
+    return `${window}|${years.join(",")}`;
+  }
+
+  _bindHeatmapChipsGuard(host) {
+    if (host.dataset.focusGuard === "1") return;
+    host.dataset.focusGuard = "1";
+    host.addEventListener("focusout", () => {
+      // Let the click that moved focus finish before replacing the chips.
+      setTimeout(() => {
+        const pending = this._heatmapChipsPending;
+        if (!pending || this._hostFocused("heatmap-chips")) return;
+        this._heatmapChipsPending = null;
+        // A newer render or another account drew (or is about to draw) its own chips.
+        if (!this._heatmapChipContextCurrent(pending.context)) return;
+        this._showHeatmapChips(pending.years, pending.window);
+      }, 0);
+    });
   }
 
   /**
@@ -5632,17 +5710,34 @@ class PgeEnergyPanel extends HTMLElement {
       read ? this._fetchCached(ids.consumption, read) : noDays,
       read ? this._fetchCached(ids.temperature, read) : noDays,
     ]);
-    return {
+    const days = {
+      window: heatWindow,
       kwh: this._sliceHeatmap(kwh.xs, kwh.values, heatWindow),
       temp: this._sliceHeatmap(temp.xs, temp.means, heatWindow),
       years: this._yearsOfDays(kwh.xs),
     };
+    // A year has a chip only when it holds consumption (the stored key is shared
+    // by every account): a year with none, temperature only included, shows the
+    // last 12 months instead, before anything is drawn (fork issue 188).
+    if (/^\d{4}$/.test(heatWindow) && !days.kwh.xs.length) {
+      return this._readHeatmapDays(ids, "12mo", historyEnd);
+    }
+    return days;
   }
 
-  /** Years with history last read for this entry and statistic, plus the years on screen. */
-  _knownHeatmapYears(yearsKey, shownYears) {
+  /**
+   * Years with history last read for this entry and statistic, plus ``extra``,
+   * never after the year of the last published day.
+   */
+  _knownHeatmapYears(yearsKey, extra, historyEnd = publishedDataEnd()) {
     const known = this._heatmapYears?.key === yearsKey ? this._heatmapYears.years : [];
-    return [...new Set([...known, ...shownYears])].sort();
+    return this._capHeatmapYears([...known, ...extra], historyEnd);
+  }
+
+  /** Sorted unique years, without any after the year of the last published day. */
+  _capHeatmapYears(years, historyEnd = publishedDataEnd()) {
+    const last = pacificYmd(new Date(historyEnd.getTime() - 1)).slice(0, 4);
+    return [...new Set(years)].filter((year) => year <= last).sort();
   }
 
   /** Pacific calendar years (YYYY, ascending) of day starts in epoch seconds. */
@@ -5651,20 +5746,69 @@ class PgeEnergyPanel extends HTMLElement {
   }
 
   /**
-   * Years that hold stored history for a statistic, from one year-period read
-   * through the published end. `fetchStatisticSeries` caches it until a sync
-   * invalidates the statistics cache, so chip clicks read nothing new.
+   * Years that hold stored consumption history (fork issue 188), as
+   * `{ years, complete }`, or null when they cannot be known without a new read.
+   *
+   * - The weather gallery's five years of day rows (`galleryDayWindow`, never
+   *   downsampled) are taken from the statistics cache, never read here. Not
+   *   cached or in flight (gallery not run, failed, or a sync dropped the cache
+   *   since): null, and the chips keep the years on screen plus the last list.
+   * - History starting after the first day of those rows: their years are all.
+   * - History reaching that first day: the years before the first year of the
+   *   rows come from one `period: "year"` read of `[2000, January 1 of that year)`,
+   *   kept per entry, statistic and that year in `_heatmapOlderYears` until a
+   *   backfill is seen (`_noteHeatmapHistorySync`). It is made only while the
+   *   Analytics tab is open; elsewhere the list is returned incomplete.
    */
-  async _heatmapHistoryYears(statisticId, historyEnd = publishedDataEnd()) {
-    const series = await fetchStatisticSeries(this._hass, statisticId, {
-      start: HEATMAP_HISTORY_START,
-      end: historyEnd,
-      period: "year",
-      maxPoints: HEATMAP_MAX_DAYS,
-    });
-    // A year row starts on January 1 in Home Assistant's time zone; read the
-    // year a day later so a zone other than Pacific cannot name the year before.
-    return this._yearsOfDays((series?.xs || []).map((ts) => ts + 86400));
+  async _heatmapHistoryYears(statisticId, historyEnd = publishedDataEnd(), entryId = this._activeEntryId) {
+    const { start, end } = galleryDayWindow(historyEnd);
+    const pending = peekStatisticSeries(statisticId, { start, end, period: "day", maxPoints: Infinity });
+    if (!pending) return null;
+    const xs = (await pending)?.xs || [];
+    const recent = this._yearsOfDays(xs);
+    if (!xs.length || xs[0] * 1000 > start.getTime()) return { years: recent, complete: true };
+    const firstYear = Number(pacificYmd(start).slice(0, 4));
+    const olderKey = `${entryId}|${statisticId}|${firstYear}`;
+    let older = this._heatmapOlderYears.get(olderKey);
+    if (!older) {
+      if (this._activeTab !== "analytics") return { years: recent, complete: false };
+      older = fetchStatisticSeries(this._hass, statisticId, {
+        start: HEATMAP_HISTORY_START,
+        end: pacificMidnightUtc(`${firstYear}-01-01`),
+        period: "year",
+        maxPoints: HEATMAP_MAX_DAYS,
+      }).then((series) => this._yearsOfYearRows(series?.xs, firstYear));
+      this._heatmapOlderYears.set(olderKey, older);
+      older.catch(() => {
+        if (this._heatmapOlderYears.get(olderKey) === older) this._heatmapOlderYears.delete(olderKey);
+      });
+    }
+    return { years: [...(await older), ...recent].sort(), complete: true };
+  }
+
+  /**
+   * Years of `period: "year"` rows (epoch-second starts) before ``beforeYear``.
+   * A year row starts on January 1 in Home Assistant's time zone, which in a zone
+   * east of Pacific is the afternoon of December 31 Pacific: name each row by the
+   * day after its start, and drop a year the read was not meant to cover.
+   */
+  _yearsOfYearRows(xs, beforeYear) {
+    const years = this._yearsOfDays((xs || []).map((ts) => ts + 86400));
+    return years.filter((year) => Number(year) < Number(beforeYear));
+  }
+
+  /**
+   * A history backfill can add years before the gallery window: forget the kept
+   * older years of every entry that is backfilling (fork issue 188).
+   */
+  _noteHeatmapHistorySync() {
+    if (!this._heatmapOlderYears?.size) return;
+    for (const [entryId, entry] of Object.entries(this._syncByEntry || {})) {
+      if (entry?.status !== "backfilling") continue;
+      for (const key of [...this._heatmapOlderYears.keys()]) {
+        if (key.startsWith(`${entryId}|`)) this._heatmapOlderYears.delete(key);
+      }
+    }
   }
 
   _openUsageDay(ymd) {
@@ -5682,12 +5826,18 @@ class PgeEnergyPanel extends HTMLElement {
     void this._renderRangeScope();
   }
 
+  /**
+   * The stored calendar window: `12mo`, `all` or a four-digit year. The key is
+   * shared by every account; anything else reads as `12mo` (fork issue 188).
+   */
   _heatmapWindowKey() {
+    let key = null;
     try {
-      return localStorage.getItem("pge_heatmap_window") || "12mo";
+      key = localStorage.getItem("pge_heatmap_window");
     } catch (_err) {
-      return "12mo";
+      /* storage can be unavailable */
     }
+    return key === "12mo" || key === "all" || /^\d{4}$/.test(key || "") ? key : "12mo";
   }
 
   _sliceHeatmap(xs, ys, windowKey) {
@@ -5713,12 +5863,18 @@ class PgeEnergyPanel extends HTMLElement {
     return { xs: kept.map((row) => row.ts), ys: kept.map((row) => row.value) };
   }
 
-  /** Window chips above the calendars; `years` are the YYYY years that hold history. */
-  _renderHeatmapChips(years) {
+  /**
+   * Window chips above the calendars; `years` are the YYYY years that hold
+   * history, `current` the window on screen (its chip or menu entry is pressed).
+   * Focus inside the chips moves to the same control in the new chips.
+   */
+  _renderHeatmapChips(years, current = this._heatmapWindowKey()) {
     const host = this.shadowRoot.getElementById("heatmap-chips");
     if (!host) return;
-    host.dataset.years = years.join(",");
-    const current = this._heatmapWindowKey();
+    this._heatmapChipsPending = null;
+    host.dataset.chips = this._heatmapChipsSignature(years, current);
+    const active = this._hostFocused("heatmap-chips") ? this.shadowRoot.activeElement : null;
+    const refocus = active ? (active.matches?.("[data-heat-more]") ? "[data-heat-more]" : `[data-heat="${active.dataset?.heat}"]`) : null;
     const recent = years.slice(-2);
     const older = years.filter((year) => !recent.includes(year));
     const chips = ["12mo", ...recent];
@@ -5746,6 +5902,7 @@ class PgeEnergyPanel extends HTMLElement {
       btn.addEventListener("click", () => choose(btn.dataset.heat));
     });
     host.querySelector("[data-heat-more]")?.addEventListener("change", (ev) => choose(ev.target.value));
+    if (refocus) host.querySelector(refocus)?.focus?.();
   }
 
   /** "View bill PDF" with the statement date, or nothing when no PDF file is stored. */

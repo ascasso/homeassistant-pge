@@ -136,6 +136,19 @@ export async function sumStatisticChange(hass, statisticId, { start, end, period
 }
 
 /**
+ * The result of a {@link fetchStatisticSeries} call with these exact arguments that
+ * is already cached or in flight, as a promise, or null when there is none. Never
+ * reads the recorder (fork issue 188: the heatmap year chips reuse the gallery's
+ * day rows this way instead of reading history again).
+ */
+export function peekStatisticSeries(statisticId, { start, end, period = "hour", maxPoints = 1200 } = {}) {
+  const startIso = start instanceof Date ? start.toISOString() : start;
+  const endIso = end instanceof Date ? end.toISOString() : end;
+  const cached = _cache.get(_cacheKey(statisticId, period, startIso, endIso, maxPoints));
+  return cached ? Promise.resolve(cached) : null;
+}
+
+/**
  * @returns {Promise<{xs: number[], sums: (number|null)[], means: (number|null)[], states: (number|null)[]}>}
  */
 export async function fetchStatisticSeries(hass, statisticId, { start, end, period = "hour", maxPoints = 1200 } = {}) {
