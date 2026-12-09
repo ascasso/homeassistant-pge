@@ -76,6 +76,7 @@ from .coordinator import (
 from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
 from .device_lookup import async_device_for_entry
 from .import_transaction import ImportOutcome, async_import_locked
+from .issues import async_delete_issues
 from .options import (
     get_entry_option,
     history_incomplete,
@@ -895,6 +896,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool
     if coordinator is not None and not unload_ok:
         coordinator.unretire()
     if unload_ok:
+        # Home Assistant forgets these at restart anyway; the next load re-creates
+        # them from the alert state. A failed unload keeps them (the entry stays).
+        async_delete_issues(hass, entry.entry_id)
         with contextlib.suppress(Exception):
             # Land any coalesced write before the store cache is dropped. The
             # coordinator is already retired, so name its store object as the
@@ -947,6 +951,8 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     _cancel_post_setup_resume(entry.entry_id)
     clear_refresh_admission(entry.entry_id)
     _UPDATE_LISTENER_GENERATION.pop(entry.entry_id, None)
+    # An unloaded entry already dropped them; a failed one may still hold them.
+    async_delete_issues(hass, entry.entry_id)
     account_key = entry.data.get(CONF_ACCOUNT_KEY)
     if account_key:
         await async_clear_entry_statistics(hass, str(account_key))

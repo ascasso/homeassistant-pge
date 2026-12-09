@@ -210,5 +210,15 @@
       "ptr_event_active": { "name": "PTR event active" },
       "ptr_event_detected": { "name": "PTR event detected" }
     }
+  },
+  "issues": {
+    "sync_stalled": {
+      "title": "PGE has not synced for three days",
+      "description": "{entry_title} has had no successful sync for three days or more, so its usage and billing data are out of date. Home Assistant keeps the data it already has.\n\nWhat you can do:\n\n- Check that Home Assistant can reach the internet.\n- If you set an API host under Configure, check that it is right.\n- Open PGE's website in a browser to see whether it is up.\n- Download the diagnostics from the integration page.\n- If it stays like this, open an issue on the integration's GitHub page and attach the diagnostics.\n\nThis repair goes away when a sync succeeds."
+    },
+    "login_challenge": {
+      "title": "PGE is asking for a CAPTCHA",
+      "description": "PGE asked for a CAPTCHA when {entry_title} signed in. The integration cannot answer a CAPTCHA, so syncs are paused until PGE stops asking. The integration tries again at each poll, and this repair goes away when a sync succeeds.\n\nYour password is not the problem, so there is nothing to change in the integration. You can try signing in on PGE's website in a browser. It is not known whether that helps."
+    }
   }
 }
