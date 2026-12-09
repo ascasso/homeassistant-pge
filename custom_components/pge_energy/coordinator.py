@@ -12,7 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .alert_manager import AlertManager
+from .alert_manager import AlertManager, alert_reason
 from .api import PGEApiClient
 from .api_host import resolver_from_client
 from .auth import PGEAuthManager
@@ -28,6 +28,11 @@ from .billing_models import (
 from .billing_statistics import async_refresh_billing_lifetime_totals
 from .billing_sync import async_run_billing_sync
 from .const import (
+    ALERT_REASON_API,
+    ALERT_REASON_AUTH,
+    ALERT_REASON_IMPORT,
+    ALERT_REASON_MFA_UNSUPPORTED,
+    ALERT_REASON_PASSWORD_REJECTED,
     BACKFILL_CANCEL_GRACE,
     CATCHUP_RETRY_HOURS,
     CONF_ACCOUNT_ID,
@@ -1196,8 +1201,15 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "stale": True,
         }
 
-    def _request_reauth(self) -> None:
-        """Ask HA to show Update credentials once; never wipe downloaded history."""
+    def _request_reauth(self, reason: str = ALERT_REASON_AUTH) -> None:
+        """Ask HA to show Update credentials once; never wipe downloaded history.
+
+        Every call counts for the auth alert streak, before the latch: the
+        latch stays set while the password is rejected, and the streak counts
+        each poll that still needs new credentials (once per poll; fork issue
+        202, ``alert_manager``).
+        """
+        self.alerts.note_auth_failed(reason)
         if self._reauth_requested:
             return
         self._reauth_requested = True
@@ -1212,6 +1224,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         tracking: bool,
         auth_failed: bool = False,
         hard_exc: BaseException | None = None,
+        reason: str | None = None,
     ) -> dict[str, Any]:
         """Record a poll error without destroying already-downloaded state.
 
@@ -1222,7 +1235,13 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         CAPTCHA passes auth_failed=False. A device challenge stops this attempt
         but is not evidence the stored password is wrong, so it must not open
         a credential reauth flow or clear one that is already pending.
+
+        Every call counts one failed poll for the usage alert streak (fork
+        issue 202). ``reason`` is the alert category when there is no
+        exception to classify, or when the exception's class would name the
+        wrong one (a statistics error is ``import``); never the message text.
         """
+        self.alerts.note_poll_failed(hard_exc, auth_failed=auth_failed, reason=reason)
         self._last_api_error = message
         if tracking:
             self.fail_sync_job(message)
@@ -1238,7 +1257,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     message,
                 )
         if auth_failed:
-            self._request_reauth()
+            self._request_reauth(alert_reason(hard_exc, auth_failed=True))
         if self.has_retained_state:
             _LOGGER.error(
                 "PGE poll failed (%s) — keeping previously downloaded data; will retry",
@@ -1281,7 +1300,16 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "Update credentials",
                 str(self.entry.entry_id)[:8],
             )
-        self._request_reauth()
+        self._request_reauth(ALERT_REASON_PASSWORD_REJECTED)
+
+    def _note_mfa_unsupported(self, exc: PGEMfaUnsupportedError) -> None:
+        """Count an MFA block for both alert streaks; the caller then raises.
+
+        MFA never reaches ``_request_reauth`` or ``_async_soft_fail_poll``:
+        ``ConfigEntryAuthFailed`` makes Home Assistant open its reauth flow.
+        """
+        self.alerts.note_auth_failed(ALERT_REASON_MFA_UNSUPPORTED)
+        self.alerts.note_poll_failed(exc)
 
     async def _async_soft_fail_password_rejected(
         self,
@@ -1368,17 +1396,37 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             return await self._async_poll_usage()
         finally:
-            _backfill_run_generation.reset(run_token)
-            if self._refresh_suppressed:
-                # This poll was the deferred retry. Come back at the deadline
-                # instead of waiting out the full schedule. A successful poll
-                # below restores the longer interval, so this does not stick.
-                delay, _reload_blocked = self.network_refresh_delay()
-                if delay > 0:
-                    self.update_interval = timedelta(seconds=delay)
-                self._refresh_suppressed = False
-            else:
-                self._apply_post_poll_update_interval()
+            try:
+                _backfill_run_generation.reset(run_token)
+                if self._refresh_suppressed:
+                    # This poll was the deferred retry. Come back at the deadline
+                    # instead of waiting out the full schedule. A successful poll
+                    # below restores the longer interval, so this does not stick.
+                    delay, _reload_blocked = self.network_refresh_delay()
+                    if delay > 0:
+                        self.update_interval = timedelta(seconds=delay)
+                    self._refresh_suppressed = False
+                else:
+                    self._apply_post_poll_update_interval()
+            finally:
+                # Save, then send, what this poll noted for the alerts (fork
+                # issue 202). In a ``finally`` so it runs for every outcome, the
+                # ConfigEntryAuthFailed raise included; it cannot change the
+                # poll's result or exception.
+                await self._async_flush_alerts()
+
+    async def _async_flush_alerts(self) -> None:
+        """``alerts.async_flush`` for the poll's ``finally``; never raises but cancellation.
+
+        ``async_flush`` already contains its own failures. This guard keeps a
+        defect in it from replacing the poll's result or exception.
+        """
+        try:
+            await self.alerts.async_flush()
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 - alerts must never change a poll's outcome
+            _LOGGER.debug("PGE alert flush after poll failed: %s", type(err).__name__)
 
     async def _async_poll_usage(self) -> dict[str, Any]:
         if self._retired:
@@ -1421,8 +1469,10 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._note_password_rejected()
             else:
                 self._reauth_requested = False
+                self.alerts.note_auth_recovered()
         except PGEMfaUnsupportedError as exc:
             # MFA is unsupported permanently — surface reauth/setup failure.
+            self._note_mfa_unsupported(exc)
             if tracking:
                 self.fail_sync_job(str(exc))
                 await self.async_persist_sync_progress()
@@ -1496,6 +1546,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # A 401 renewal inside this loop never reaches the poll-start
                 # handler. MFA is permanent, so fail the same way it does there
                 # instead of soft-failing as an ordinary credential error.
+                self._note_mfa_unsupported(exc)
                 if tracking:
                     self.fail_sync_job(str(exc))
                     await self.async_persist_sync_progress()
@@ -1625,6 +1676,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     _format_statistics_import_error(self.hass, attempt.error),
                     tracking=tracking,
                     hard_exc=attempt.error,
+                    reason=ALERT_REASON_IMPORT,
                 )
             if attempt.result is None:
                 if attempt.outcome is ImportOutcome.RECOVERY_PENDING:
@@ -1633,7 +1685,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # merged above keeps the sensors current. The next poll retries.
                 err = _IMPORT_NOT_RUN_MESSAGES[attempt.outcome]
                 self._last_api_error = err
-                return await self._async_soft_fail_poll(err, tracking=tracking)
+                return await self._async_soft_fail_poll(err, tracking=tracking, reason=ALERT_REASON_IMPORT)
             for iso in attempt.result.cost_failed_days:
                 if iso not in failed_days:
                     failed_days.append(iso)
@@ -1647,6 +1699,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     err,
                     tracking=tracking,
                     hard_exc=exc,
+                    reason=ALERT_REASON_IMPORT,
                 )
             self.update_checkpoint(
                 min(iv.start for iv in all_intervals),
@@ -1663,6 +1716,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return await self._async_soft_fail_poll(
                 f"API error on {failed_days[0]}: {self._last_api_error}",
                 tracking=tracking,
+                reason=ALERT_REASON_API,
             )
 
         if failed_days:
@@ -1687,6 +1741,10 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             yesterday_iso in {d.isoformat() for d in days} and yesterday_iso not in verified_days
         )
 
+        # The only return of a poll that ran and was not a soft-fail, a
+        # partial one with failed days included: it ends the usage alert
+        # streak (fork issue 202).
+        self.alerts.note_poll_succeeded()
         return {
             "intervals": all_intervals,
             "total_kwh": total_kwh,

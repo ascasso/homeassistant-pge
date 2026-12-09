@@ -52,6 +52,10 @@ def _full_day_intervals(day: date, account_key: str = "key") -> list[UsageInterv
 def _make_coordinator(*, auth_mode: str = "credential") -> PGECoordinator:
     hass = MagicMock()
     hass.config_entries.async_update_entry = MagicMock()
+    # Every poll now flushes the alert state (fork issue 202), so a poll whose
+    # test does not patch the Store makes an enqueued save. Close its debounce
+    # coroutine instead of leaving it unawaited on a mock.
+    hass.async_create_background_task = MagicMock(side_effect=lambda coro, **_kwargs: coro.close())
     entry = MagicMock()
     entry.entry_id = "entry1"
     entry.data = {
@@ -1694,7 +1698,12 @@ async def test_auth_failure_preserves_retained_snapshots():
     assert "PGE password reset required" in (coord.sync_progress.error or "")
     record_import.assert_not_awaited()
     record_clear.assert_not_called()
-    record_save.assert_not_awaited()
+    # The only Store writes are the alert flushes, one per poll (fork issue
+    # 202). The history fields above are unchanged.
+    assert record_save.await_count == 2
+    assert all(c.args[2] is coord.import_store for c in record_save.await_args_list)
+    assert coord.import_store.alert_state.usage.count == 2
+    assert coord.import_store.alert_state.auth.alerted is True
 
 
 @pytest.mark.asyncio
