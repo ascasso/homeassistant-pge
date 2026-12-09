@@ -14,6 +14,7 @@ from custom_components.pge_energy.alert_lifecycle import (
     portal_date,
     to_cents,
 )
+from custom_components.pge_energy.billing_api import _parse_date
 from custom_components.pge_energy.billing_models import AccountSnapshot, BillDetails, ProgramsSnapshot
 from custom_components.pge_energy.time_util import PGE_TZ
 
@@ -142,6 +143,7 @@ def test_first_snapshot_is_the_baseline_and_sends_nothing():
     assert diff.stale_bill_date is None
     assert diff.baseline == {
         "bill_date": "2026-12-08",
+        "bill_period_end": "2026-12-01",
         "amount_due_cents": 31235,
         "due_date": "2026-12-22",
         "last_payment_date": "2026-11-20",
@@ -329,7 +331,7 @@ def test_autopay_flip():
     assert diff.baseline["autopay"] is False
 
 
-def test_one_event_per_flipped_program():
+def test_one_event_per_flipped_program_after_two_syncs():
     baseline = {"time_of_day": False, "peak_time_rebates": True, "smart_battery": True, "green_future": False}
     programs = ProgramsSnapshot(
         time_of_day_enrolled=True,
@@ -339,13 +341,19 @@ def test_one_event_per_flipped_program():
         smart_charging_enrolled=True,  # new value after none: silent
         time_of_day_eligible=False,  # eligibility is never compared
     )
-    diff = diff_programs(baseline, programs)
-    assert [e.payload for e in diff.events] == [
+    first = diff_programs(baseline, programs, {})
+    assert first.events == []
+    assert first.candidates == {"time_of_day": True, "peak_time_rebates": False}
+    assert first.baseline == {**baseline, "smart_charging": True}
+
+    second = diff_programs(first.baseline, programs, first.candidates)
+    assert [e.payload for e in second.events] == [
         {"program": "peak_time_rebates", "enrolled": False, "previous": True},
         {"program": "time_of_day", "enrolled": True, "previous": False},
     ]
-    assert {e.alert_type for e in diff.events} == {"program_enrollment_changed"}
-    assert diff.baseline == {
+    assert {e.alert_type for e in second.events} == {"program_enrollment_changed"}
+    assert second.candidates == {}
+    assert second.baseline == {
         "time_of_day": True,
         "peak_time_rebates": False,
         "smart_battery": True,
@@ -354,8 +362,131 @@ def test_one_event_per_flipped_program():
     }
 
 
+@pytest.mark.parametrize(
+    ("sequence", "events"),
+    [
+        ([True, False, True], 0),  # a one-sync blip
+        ([True, False, False], 1),  # confirmed on the second sync
+        ([True, False, None, False], 1),  # None leaves the candidate alone
+        ([True, False, True, False], 0),  # the candidate was dropped in between
+        ([True, False, False, False], 1),  # sent once
+    ],
+)
+def test_program_flip_needs_two_syncs_in_a_row(sequence, events):
+    baseline, candidates = None, {}
+    sent = 0
+    for value in sequence:
+        diff = diff_programs(baseline, ProgramsSnapshot(time_of_day_enrolled=value), candidates)
+        baseline, candidates = diff.baseline, diff.candidates
+        sent += len(diff.events)
+    assert sent == events
+
+
 def test_unchanged_programs_send_nothing():
     baseline = {"time_of_day": True}
     diff = diff_programs(baseline, ProgramsSnapshot(time_of_day_enrolled=True))
     assert diff.events == []
     assert diff.baseline == baseline
+
+
+# -- the same bill seen with and without bill_date (review finding F2) -----------
+
+
+def test_same_bill_gaining_its_bill_date_sends_nothing():
+    """Sync 1 has no billDate (key period_end 12-01); sync 2 is the same bill with billDate 12-04."""
+    baseline = account_values(_snapshot(bill_date=None, period_end=date(2026, 12, 1)))
+    assert baseline["bill_date"] is None
+    assert baseline["bill_period_end"] == "2026-12-01"
+    diff = diff_account(baseline, _snapshot(bill_date=date(2026, 12, 4), period_end=date(2026, 12, 1)), NOW)
+    assert diff.events == []
+    assert diff.baseline["bill_date"] == "2026-12-04"
+    assert diff.baseline["bill_period_end"] == "2026-12-01"
+
+
+def test_same_bill_losing_its_bill_date_sends_nothing():
+    baseline = account_values(_snapshot(bill_date=date(2026, 12, 4), period_end=date(2026, 12, 1)))
+    diff = diff_account(baseline, _snapshot(bill_date=None, period_end=date(2026, 12, 1)), NOW)
+    assert diff.events == []
+    assert diff.baseline == baseline
+
+
+def test_new_bill_without_bill_date_then_with_it_is_announced_once():
+    baseline = account_values(_snapshot(bill_date=date(2026, 11, 4), period_end=date(2026, 11, 1)))
+    first = diff_account(baseline, _snapshot(bill_date=None, period_end=date(2026, 12, 3)), NOW)
+    assert _types(first) == ["new_bill"]
+    assert first.events[0].payload["bill_date"] == "2026-12-03"
+    # The old bill's bill_date is not kept for the new bill.
+    assert first.baseline["bill_date"] is None
+    second = diff_account(first.baseline, _snapshot(bill_date=date(2026, 12, 4), period_end=date(2026, 12, 3)), NOW)
+    assert second.events == []
+    assert second.baseline["bill_date"] == "2026-12-04"
+
+
+def test_no_common_bill_member_stores_silently():
+    baseline = account_values(_snapshot(bill_date=date(2026, 11, 4), period_end=None))
+    diff = diff_account(baseline, _snapshot(bill_date=None, period_end=date(2026, 12, 1)), NOW)
+    assert diff.events == []
+    assert diff.baseline["bill_date"] == "2026-11-04"
+    assert diff.baseline["bill_period_end"] == "2026-12-01"
+
+
+def test_period_end_never_moves_back_for_the_same_bill():
+    baseline = account_values(_snapshot(bill_date=date(2026, 12, 4), period_end=date(2026, 12, 1)))
+    diff = diff_account(baseline, _snapshot(bill_date=date(2026, 12, 4), period_end=date(2026, 11, 30)), NOW)
+    assert diff.events == []
+    assert diff.baseline["bill_period_end"] == "2026-12-01"
+
+
+# -- a bill dated after today (F6) -------------------------------------------------
+
+
+@pytest.mark.parametrize(("days_ahead", "ignored"), [(2, False), (3, True), (400, True)])
+def test_bill_dated_after_today(days_ahead, ignored):
+    today = NOW.astimezone(PGE_TZ).date()
+    bill_day = today + timedelta(days=days_ahead)
+    baseline = _baseline(bill_date="2026-11-04", bill_period_end="2026-11-01")
+    diff = diff_account(baseline, _snapshot(bill_date=bill_day, period_end=None), NOW)
+    if ignored:
+        assert diff.events == []
+        assert diff.ignored_bill_date == bill_day.isoformat()
+        assert diff.baseline["bill_date"] == "2026-11-04"
+        assert diff.baseline["bill_period_end"] == "2026-11-01"
+        # The next real bill is still announced.
+        diff = diff_account(diff.baseline, _snapshot(bill_date=date(2026, 12, 4)), NOW)
+        assert _types(diff) == ["new_bill"]
+    else:
+        assert _types(diff) == ["new_bill"]
+        assert diff.ignored_bill_date is None
+
+
+def test_first_snapshot_with_a_future_bill_keeps_no_bill_baseline():
+    diff = diff_account(None, _snapshot(bill_date=date(2027, 6, 1), period_end=date(2027, 5, 28)), NOW)
+    assert diff.events == []
+    assert diff.baseline["bill_date"] is None
+    assert diff.baseline["bill_period_end"] is None
+    assert diff.ignored_bill_date == "2027-06-01"
+
+
+# -- the real portal parser ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("12/22/2026", date(2026, 12, 22)),  # billInfo.dueDate
+        ("2026-12-22", date(2026, 12, 22)),
+        ("2026-12-22T08:00:00.000Z", date(2026, 12, 22)),  # billDetails, Pacific midnight in winter
+        ("2026-07-30T07:00:00.000Z", date(2026, 7, 30)),  # in summer
+        ("2026-12-22T00:00:00-08:00", date(2026, 12, 22)),
+        ("2026-12-22T23:59:00-08:00", date(2026, 12, 22)),
+        ("2026-12-23T07:59:00Z", date(2026, 12, 22)),  # 23:59 Pacific
+    ],
+)
+def test_portal_date_of_the_real_parser_output(raw, expected):
+    assert portal_date(_parse_date(raw)) == expected
+
+
+def test_both_portal_due_date_forms_compare_equal_through_the_parser():
+    baseline = account_values(_snapshot(due_date=_parse_date("12/22/2026")))
+    diff = diff_account(baseline, _snapshot(due_date=_parse_date("2026-12-22T08:00:00.000Z")), NOW)
+    assert diff.events == []

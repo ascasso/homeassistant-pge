@@ -411,7 +411,14 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         Called at the start of unload, before any await, so a task that is
         still between cancellation points cannot update the live entry.
+
+        Alerts noted but not sent yet are taken back first: their state goes
+        back to what it was before the notes, so unload's final flush does
+        not write a moved baseline or an ``alerted`` flag whose event was
+        never sent. The replacement coordinator sees the change again and
+        sends it once (fork issue 202).
         """
+        self.alerts.discard_unsent()
         self._retired = True
         self._import_store.retired = True
 

@@ -20,20 +20,26 @@ from .const import ALERT_PROGRAMS, ALERT_REASONS
 
 # Keys of ``AlertState.account_baseline``. Dates are Pacific ``YYYY-MM-DD``
 # (``alert_lifecycle.portal_date``); the amount is whole cents so a float
-# rounding difference never reads as a change.
+# rounding difference never reads as a change. The bill is kept as two
+# members, its ``bill_date`` and its ``period_end``, so a bill is compared
+# like with like when PGE sends one of them on one sync and both on the next.
 BASELINE_BILL_DATE = "bill_date"
+BASELINE_BILL_PERIOD_END = "bill_period_end"
 BASELINE_AMOUNT_DUE_CENTS = "amount_due_cents"
 BASELINE_DUE_DATE = "due_date"
 BASELINE_LAST_PAYMENT_DATE = "last_payment_date"
 BASELINE_AUTOPAY = "autopay"
 ACCOUNT_BASELINE_KEYS: tuple[str, ...] = (
     BASELINE_BILL_DATE,
+    BASELINE_BILL_PERIOD_END,
     BASELINE_AMOUNT_DUE_CENTS,
     BASELINE_DUE_DATE,
     BASELINE_LAST_PAYMENT_DATE,
     BASELINE_AUTOPAY,
 )
-_BASELINE_DATE_KEYS = frozenset({BASELINE_BILL_DATE, BASELINE_DUE_DATE, BASELINE_LAST_PAYMENT_DATE})
+_BASELINE_DATE_KEYS = frozenset(
+    {BASELINE_BILL_DATE, BASELINE_BILL_PERIOD_END, BASELINE_DUE_DATE, BASELINE_LAST_PAYMENT_DATE}
+)
 
 
 def _load_count(raw: Any) -> int:
@@ -64,14 +70,18 @@ def load_utc_iso(raw: Any) -> str | None:
 
 
 def load_iso_date(raw: Any) -> str | None:
-    """A ``YYYY-MM-DD`` string, or None for anything else."""
-    if not isinstance(raw, str) or len(raw) != 10:
+    """A date as ``YYYY-MM-DD``, or None for anything else.
+
+    Any form ``date.fromisoformat`` reads (an ISO week date such as
+    ``2026-W49-3``, or ``20261202``) is stored normalised, because the
+    baselines compare dates as text.
+    """
+    if not isinstance(raw, str) or not raw:
         return None
     try:
-        date.fromisoformat(raw)
+        return date.fromisoformat(raw).isoformat()
     except ValueError:
         return None
-    return raw
 
 
 def _load_cents(raw: Any) -> int | None:
@@ -135,6 +145,11 @@ def load_programs_baseline(raw: Any) -> dict[str, bool] | None:
     return {name: value for name, value in raw.items() if name in ALERT_PROGRAMS and isinstance(value, bool)}
 
 
+def load_program_candidates(raw: Any) -> dict[str, bool]:
+    """Known program names with a bool; empty when not a dict."""
+    return load_programs_baseline(raw) or {}
+
+
 @dataclass
 class AlertState:
     """Alert dedupe flags, failure streaks and lifecycle baselines."""
@@ -148,6 +163,12 @@ class AlertState:
     # already on the account.
     account_baseline: dict[str, Any] | None = None
     programs_baseline: dict[str, bool] | None = None
+    # Program -> an enrollment value that differs from the baseline, seen on
+    # the latest billing sync. A flip is sent only when the next sync shows
+    # it again: ``*_enrolled`` comes from the list request and is corrected
+    # only when the best-effort detail request succeeds, so one sync can show
+    # a flip that is not real.
+    program_candidates: dict[str, bool] = field(default_factory=dict)
     last_alert_type: str | None = None
     last_alert_at: str | None = None
 
@@ -165,6 +186,7 @@ class AlertState:
             auth=FailureStreak.from_dict(data.get("auth")),
             account_baseline=load_account_baseline(data.get("account_baseline")),
             programs_baseline=load_programs_baseline(data.get("programs_baseline")),
+            program_candidates=load_program_candidates(data.get("program_candidates")),
             last_alert_type=last_type if isinstance(last_type, str) and last_type else None,
             last_alert_at=load_utc_iso(data.get("last_alert_at")),
         )

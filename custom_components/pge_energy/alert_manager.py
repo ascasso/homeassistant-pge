@@ -9,56 +9,99 @@ backfill) cannot both send the same event: the second finds the state
 already moved. Only ``async_flush`` awaits. It saves the Store first, then
 fires (persist before fire: at most once, never twice).
 
-Contract for the call sites (each ``note_*`` returns at once on a retired
-coordinator and never raises; failures are logged at DEBUG):
+Unsent events never reach the disk without being sent. The manager keeps a
+copy of the state as it was before the first note that queued an event
+still unsent; ``discard_unsent`` (called by ``PGECoordinator.retire``, before
+unload's final Store write) puts that copy back and drops the events, so
+the replacement coordinator observes the change again and sends it once. A
+Store save between a note and its flush would still write the moved state,
+so a code path that saves the Store after a note that can queue an event
+flushes first (see ``note_account_snapshot`` and ``note_programs``).
 
-- ``note_poll_failed(exc, *, auth_failed=False, reason=None)``: every usage
-  poll that soft-fails (``PGECoordinator._async_soft_fail_poll``) and the two
-  MFA branches of the poll, once per poll. Adds one to the usage streak with
-  the category ``alert_reason(exc, auth_failed)``, or ``reason`` when it is
-  one of ``const.ALERT_REASONS`` (for a failure with no exception, such as a
-  statistics import that did not run: pass ``ALERT_REASON_IMPORT``). Sends
-  ``sync_failed`` at ``SYNC_FAILURE_ALERT_POLLS`` failures in a row, once per
-  streak. A CAPTCHA (``PGECaptchaUnsupportedError``) counts here with the
-  category ``login_challenge``, which is what ``login_challenge_active``
-  reads; there is no separate note for it.
-- ``note_poll_succeeded()``: every poll that returns normally, a partial poll
-  with failed days included. Ends the usage streak; sends ``sync_recovered``
-  only when ``sync_failed`` was sent for it.
-- ``note_auth_failed(reason)``: each time the coordinator asks Home Assistant
-  for reauthentication (``_request_reauth``, before its latch so the count
-  grows on every call) and in the two MFA branches. ``reason`` is
+Contract for the call sites. Each ``note_*`` returns at once on a retired
+coordinator and never raises (failures are logged at DEBUG). Line numbers
+are ``develop`` at 2580f94.
+
+Usage poll (``PGECoordinator._async_poll_usage``, slice B):
+
+- ``note_poll_failed(exc, *, auth_failed=False, reason=None)``: once per
+  failed poll. Call it in ``_async_soft_fail_poll`` (every soft-fail return
+  goes through it) with ``hard_exc`` and ``auth_failed``, and in the two MFA
+  branches (``PGEMfaUnsupportedError``, before the ``ConfigEntryAuthFailed``
+  raise). Two soft-fails pass no exception and must pass a ``reason``: the
+  import that did not run (``_IMPORT_NOT_RUN_MESSAGES``, coordinator.py
+  around line 1627) passes ``reason=ALERT_REASON_IMPORT``, and the poll whose
+  every correction day failed (``API error on ...``, around line 1657)
+  passes ``reason=ALERT_REASON_API``. The statistics error paths pass their
+  exception and ``reason=ALERT_REASON_IMPORT``. Otherwise the category is
+  ``alert_reason(exc, auth_failed)``. Adds one to the usage streak; sends
+  ``sync_failed`` at ``SYNC_FAILURE_ALERT_POLLS`` failures in a row, once
+  per streak. A CAPTCHA counts with the category ``login_challenge``, which
+  ``login_challenge_active`` reads; there is no separate note for it.
+- ``note_poll_succeeded()``: only at the final ``return {...}`` of a poll
+  that ran (coordinator.py around line 1683), a partial poll with failed
+  days included. Not at the early returns that did no network work (retired
+  coordinator, dead backfill released, refresh suppressed) and not at a
+  soft-fail return. Ends the usage streak; sends ``sync_recovered`` only when
+  ``sync_failed`` was sent for it.
+- ``note_auth_failed(reason)``: in ``_request_reauth``, before its
+  ``_reauth_requested`` latch, and in the two MFA branches. ``reason`` is
   ``password_rejected``, ``auth`` or ``mfa_unsupported`` (``alert_reason``
-  maps an exception). Sends ``auth_failed`` at once, once per streak.
-- ``note_auth_recovered()``: after a login that needed no refresh fallback
-  (where the poll clears ``_reauth_requested``). Ends the auth streak; sends
+  maps an exception; any other value counts as ``auth``). Sends
+  ``auth_failed`` at once, once per streak. The count is per poll: the
+  manager counts at most one call per asyncio task, and every poll runs in a
+  task of its own (Home Assistant's interval and debounced refreshes each
+  create one), so the two calls one poll can make (``_note_password_rejected``
+  at poll start, then the password-rejected soft-fail in the day loop) count
+  once. Two polls awaited one after the other in one task count once.
+- ``note_auth_recovered()``: where the poll clears ``_reauth_requested``
+  after a login that needed no refresh fallback. Ends the auth streak; sends
   ``auth_recovered`` only when ``auth_failed`` was sent for it.
-- ``note_billing_failed(exc)``: the ``except`` of ``async_run_billing_sync``.
-  Sends ``billing_sync_failed`` at ``BILLING_FAILURE_ALERT_SYNCS`` in a row.
-- ``note_billing_succeeded()``: the success block of the billing sync. Ends
-  the billing streak; ``billing_sync_recovered`` only after an alert.
-- ``note_account_snapshot(snapshot)``: right after the billing sync sets
-  ``coordinator.account_snapshot`` from a live fetch (never a snapshot
-  rehydrated from the Store). Diffs it against the account baseline
-  (``alert_lifecycle.diff_account``): ``new_bill``, ``amount_due_changed``,
-  ``autopay_changed``.
-- ``note_programs(programs)``: right after the billing sync sets
-  ``coordinator.programs_snapshot`` from a live fetch.
-  ``program_enrollment_changed`` once per flipped program.
-- ``drop_lifecycle_baseline()``: when billing import is off (the early
-  return of ``async_run_billing_sync``). Drops both baselines and ends the
-  billing streak without an event, so turning billing back on starts from a
-  new baseline instead of sending months of changes at once.
-- ``async_flush()``: after the notes of one run, in a ``finally``: in
-  ``PGECoordinator._async_update_data`` (every poll outcome, the
-  ``ConfigEntryAuthFailed`` raise included) and in ``async_run_billing_sync``
-  (its run at the end of a backfill is not inside a poll). A flush with
-  nothing to do does nothing.
+- ``async_flush()``: in a ``finally`` of ``_async_update_data``, so it runs
+  for every poll outcome, the ``ConfigEntryAuthFailed`` raise included.
 
-Read-only helpers for entities and repairs: ``state``, ``sync_problem_reasons``,
-``reauth_required``, ``sync_stalled_active``, ``login_challenge_active``,
-``diagnostics`` (and the module functions of the same names, which take an
-``AlertState``).
+Billing sync (``billing_sync.async_run_billing_sync``, slice C):
+
+- ``note_account_snapshot(snapshot)``: right after
+  ``coordinator.account_snapshot = snapshot`` from a live fetch (never a
+  snapshot rehydrated from the Store), followed at once by
+  ``await coordinator.alerts.async_flush()``: the sync saves the Store
+  several times before its ``finally`` (the ledger checkpoints and the bill
+  PDF index), and a restart after such a save would keep the moved baseline
+  with the event unsent. Can send ``new_bill``, ``amount_due_changed`` and
+  ``autopay_changed``.
+- ``note_programs(programs)``: right after ``coordinator.programs_snapshot =
+  programs``, followed at once by ``await coordinator.alerts.async_flush()``,
+  for the same reason. Sends ``program_enrollment_changed`` once per program
+  whose flip two syncs in a row confirmed.
+- ``note_billing_succeeded()``: after the success block's
+  ``await coordinator.async_save_store()`` (billing_sync.py line 192), so a
+  ``TimeoutError`` from that save, which lands in the ``except``, does not
+  note a success and a failure for one run. Ends the billing streak;
+  ``billing_sync_recovered`` only after an alert.
+- ``note_billing_failed(exc)``: in the ``except`` of the sync. Never pass or
+  copy ``billing_last_error``. Sends ``billing_sync_failed`` at
+  ``BILLING_FAILURE_ALERT_SYNCS`` failures in a row.
+- ``drop_lifecycle_baseline()``: at the early return when billing import is
+  off, and once after ``async_load_store`` when billing import is off (with
+  every correction day failing, the poll never reaches the billing sync, so
+  the early return alone could leave an old baseline). Drops both baselines,
+  the program candidates and the billing streak with no event, so turning
+  billing back on starts from a new baseline instead of sending months of
+  changes at once. Idempotent.
+- ``async_flush()``: also in a ``finally`` of the sync (its run at the end of
+  a backfill job is not inside a poll). A flush with nothing to do does
+  nothing.
+
+Any other code path that notes something that can queue an event and then
+saves the Store before its ``finally`` flushes right after the note.
+
+Unload (done here, in ``PGECoordinator.retire``): ``discard_unsent()``.
+
+Read-only helpers for entities and repairs (slices D and E): ``state``,
+``sync_problem_reasons``, ``sync_problem``, ``reauth_required``,
+``sync_stalled_active``, ``login_challenge_active``, ``diagnostics`` (and
+the module functions of the same names, which take an ``AlertState``).
 
 Payloads carry ``entry_id``, ``account_key``, ``source`` and type-specific
 fields: fixed reason categories, dates, amounts and flags. Never the login
@@ -69,7 +112,9 @@ none of those is logged here either.
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
+import weakref
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -82,6 +127,7 @@ from .alert_lifecycle import LifecycleEvent, diff_account, diff_programs
 from .alert_state import (
     BASELINE_AUTOPAY,
     BASELINE_BILL_DATE,
+    BASELINE_BILL_PERIOD_END,
     BASELINE_DUE_DATE,
     BASELINE_LAST_PAYMENT_DATE,
     AlertState,
@@ -237,11 +283,13 @@ def alert_diagnostics(state: AlertState, now: datetime | None = None) -> dict[st
         "login_challenge": login_challenge_active(state),
         "account_baseline_set": account is not None,
         "baseline_bill_date": account.get(BASELINE_BILL_DATE) if account is not None else None,
+        "baseline_bill_period_end": account.get(BASELINE_BILL_PERIOD_END) if account is not None else None,
         "baseline_due_date": account.get(BASELINE_DUE_DATE) if account is not None else None,
         "baseline_last_payment_date": account.get(BASELINE_LAST_PAYMENT_DATE) if account is not None else None,
         "baseline_autopay": account.get(BASELINE_AUTOPAY) if account is not None else None,
         "programs_baseline_set": state.programs_baseline is not None,
         "programs_known": len(state.programs_baseline or {}),
+        "program_flips_unconfirmed": len(state.program_candidates),
         "last_alert_type": state.last_alert_type,
         "last_alert_at": state.last_alert_at,
     }
@@ -257,6 +305,20 @@ class AlertManager:
         self._pending: list[tuple[str, dict[str, Any]]] = []
         # The state changed since the last flush (save, repairs, listeners).
         self._changed = False
+        # A copy of the state from before the first note whose events are in
+        # ``_pending``; ``discard_unsent`` puts it back. None when nothing is
+        # pending.
+        self._snapshot: AlertState | None = None
+        # The same copy for each batch a flush is saving right now, by flush
+        # number (oldest first), so a discard during the save covers it too.
+        self._inflight: dict[int, AlertState] = {}
+        self._flush_seq = 0
+        # Counts ``discard_unsent`` calls; a flush that sees it change during
+        # its save sends nothing.
+        self._discards = 0
+        # The task (poll) whose auth failure was counted last, held weakly so
+        # a finished task's identity can never match a new one.
+        self._auth_task: weakref.ref[asyncio.Task[Any]] | None = None
 
     # -- read-only helpers ---------------------------------------------------
 
@@ -292,13 +354,33 @@ class AlertManager:
     # -- internals -------------------------------------------------------------
 
     def _guard(self, name: str, body: Callable[[], None]) -> None:
-        """Run a note unless the coordinator is retired; never raise into the caller."""
+        """Run a note unless the coordinator is retired; never raise into the caller.
+
+        When nothing is pending yet, keep a copy of the state from before the
+        note, and hold on to it when the note queued an event.
+        """
         try:
             if self._coordinator.retired:
                 return
+            before = copy.deepcopy(self.state) if self._snapshot is None else None
             body()
+            if before is not None and self._pending and self._snapshot is None:
+                self._snapshot = before
         except Exception as err:  # noqa: BLE001 - alerts must never break a poll or billing sync
             _LOGGER.debug("PGE alert %s failed: %s", name, type(err).__name__)
+
+    def _first_auth_note_in_this_task(self) -> bool:
+        """True unless an auth failure was already counted in the running task (poll)."""
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        if task is None:
+            return True
+        if self._auth_task is not None and self._auth_task() is task:
+            return False
+        self._auth_task = weakref.ref(task)
+        return True
 
     def _event(self, alert_type: str, source: str, payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         coordinator = self._coordinator
@@ -409,7 +491,13 @@ class AlertManager:
                         {"reason": category, "since": streak.since or now.isoformat()},
                     )
                 )
-            self._extend_streak(streak, category, now)
+            if self._first_auth_note_in_this_task():
+                self._extend_streak(streak, category, now)
+            else:
+                # Same poll: the count stays, the latest reason is kept.
+                if streak.since is None:
+                    streak.since = now.isoformat()
+                streak.reason = category
             self._changed = True
             if events:
                 streak.alerted = True
@@ -508,6 +596,12 @@ class AlertManager:
                 state.account_baseline = diff.baseline
                 self._changed = True
             self._queue(events, now)
+            if diff.ignored_bill_date is not None:
+                _LOGGER.debug(
+                    "PGE bill dated %s for %s is after today; ignored until that date",
+                    diff.ignored_bill_date,
+                    self._coordinator.entry.entry_id[:8],
+                )
             if diff.stale_bill_date is not None:
                 _LOGGER.info(
                     "PGE bill dated %s for %s was first seen more than its maximum age after its date; "
@@ -519,15 +613,18 @@ class AlertManager:
         self._guard("note_account_snapshot", body)
 
     def note_programs(self, programs: ProgramsSnapshot) -> None:
-        """A live programs snapshot: one event per program whose enrollment flipped."""
+        """A live programs snapshot: one event per program whose flip two syncs confirmed."""
 
         def body() -> None:
             now = self._clock()
             state = self.state
-            diff = diff_programs(state.programs_baseline, programs)
+            diff = diff_programs(state.programs_baseline, programs, state.program_candidates)
             events = self._lifecycle_events(diff.events)
             if diff.baseline != state.programs_baseline:
                 state.programs_baseline = diff.baseline
+                self._changed = True
+            if diff.candidates != state.program_candidates:
+                state.program_candidates = diff.candidates
                 self._changed = True
             self._queue(events, now)
 
@@ -538,14 +635,51 @@ class AlertManager:
 
         def body() -> None:
             state = self.state
-            if state.account_baseline is None and state.programs_baseline is None and state.billing.is_default:
+            if (
+                state.account_baseline is None
+                and state.programs_baseline is None
+                and not state.program_candidates
+                and state.billing.is_default
+            ):
                 return
             state.account_baseline = None
             state.programs_baseline = None
+            state.program_candidates = {}
             state.billing = FailureStreak()
             self._changed = True
 
         self._guard("drop_lifecycle_baseline", body)
+
+    # -- unload ----------------------------------------------------------------
+
+    def discard_unsent(self) -> None:
+        """Take back every alert not sent yet; called by ``PGECoordinator.retire``.
+
+        While events are queued or being saved, the state goes back to the
+        copy taken before the first of their notes, and the events are
+        dropped. Unload's final flush then writes the state as it was before
+        those notes, and the replacement coordinator observes the change
+        again and sends it once. Synchronous; never raises.
+        """
+        try:
+            snapshots = [self._inflight[key] for key in sorted(self._inflight)]
+            if self._snapshot is not None:
+                snapshots.append(self._snapshot)
+            if snapshots and (self._pending or self._inflight):
+                # The oldest copy predates every unsent note.
+                self._coordinator.import_store.alert_state = copy.deepcopy(snapshots[0])
+                _LOGGER.debug(
+                    "PGE alerts not sent before unload of %s were taken back",
+                    self._coordinator.entry.entry_id[:8],
+                )
+        except Exception as err:  # noqa: BLE001 - unload must go on
+            _LOGGER.debug("PGE alert discard failed: %s", type(err).__name__)
+        finally:
+            self._pending.clear()
+            self._inflight.clear()
+            self._snapshot = None
+            self._changed = False
+            self._discards += 1
 
     # -- flush -----------------------------------------------------------------
 
@@ -557,11 +691,12 @@ class AlertManager:
            event is queued, enqueued (``critical=False``) when only a count
            or baseline changed.
         3. A save that returns False (coordinator retired) drops the events:
-           the replacement coordinator owns the Store. A ``TimeoutError``
-           still sends them, because the write stays queued and lands later.
-           Any other exception keeps them for the next flush (at most
-           ``_MAX_PENDING``), so an event is never sent before its state is
-           saved.
+           the replacement coordinator owns the Store. So does a
+           ``discard_unsent`` during the save. A ``TimeoutError`` still sends
+           them, because the write stays queued and lands later. Any other
+           exception, or a cancellation, keeps them (and the state change)
+           for the next flush, at most ``_MAX_PENDING`` events, so an event
+           is never sent before its state is saved.
         4. Fire each event in its own ``try``; then update repairs and tell
            the entities.
         """
@@ -575,25 +710,37 @@ class AlertManager:
     async def _async_flush(self) -> None:
         coordinator = self._coordinator
         if coordinator.retired:
-            self._pending.clear()
+            # ``retire`` already took everything back; this covers a
+            # coordinator retired some other way.
+            if self._pending or self._inflight:
+                self.discard_unsent()
             self._changed = False
             return
         if not self._pending and not self._changed:
             return
         events, self._pending = self._pending, []
         changed, self._changed = self._changed, False
+        snapshot, self._snapshot = self._snapshot, None
+        self._flush_seq += 1
+        seq = self._flush_seq
+        if snapshot is not None:
+            self._inflight[seq] = snapshot
+        discards = self._discards
         try:
-            saved = await coordinator.async_save_store(critical=bool(events))
-        except TimeoutError:
-            saved = True
-        except asyncio.CancelledError:
-            self._requeue(events, changed)
-            raise
-        except Exception as err:  # noqa: BLE001 - kept for the next flush
-            _LOGGER.debug("PGE alert state save failed: %s", type(err).__name__)
-            self._requeue(events, changed)
-            return
-        if saved is False:
+            try:
+                saved = await coordinator.async_save_store(critical=bool(events))
+            except TimeoutError:
+                saved = True
+            except asyncio.CancelledError:
+                self._requeue(events, changed, snapshot, discards)
+                raise
+            except Exception as err:  # noqa: BLE001 - kept for the next flush
+                _LOGGER.debug("PGE alert state save failed: %s", type(err).__name__)
+                self._requeue(events, changed, snapshot, discards)
+                return
+        finally:
+            self._inflight.pop(seq, None)
+        if saved is False or self._discards != discards:
             if events:
                 _LOGGER.debug("PGE alerts dropped: coordinator for %s is unloaded", coordinator.entry.entry_id[:8])
             return
@@ -616,9 +763,24 @@ class AlertManager:
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("PGE alert listener update failed: %s", type(err).__name__)
 
-    def _requeue(self, events: list[tuple[str, dict[str, Any]]], changed: bool) -> None:
-        """Put unsent events back in front of any queued since, keeping the newest."""
+    def _requeue(
+        self,
+        events: list[tuple[str, dict[str, Any]]],
+        changed: bool,
+        snapshot: AlertState | None,
+        discards: int,
+    ) -> None:
+        """Keep an unsaved batch for the next flush, in front of any queued since.
+
+        Its copy of the state is older than one taken by a note during the
+        save, so it replaces it. The newest ``_MAX_PENDING`` events are kept.
+        Nothing is kept after a ``discard_unsent`` during the save.
+        """
+        if self._discards != discards:
+            return
         self._pending[:0] = events
         if len(self._pending) > _MAX_PENDING:
             del self._pending[: len(self._pending) - _MAX_PENDING]
+        if snapshot is not None:
+            self._snapshot = snapshot
         self._changed = self._changed or changed

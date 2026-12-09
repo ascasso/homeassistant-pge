@@ -17,6 +17,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 
 from custom_components.pge_energy import issues as issues_mod
+from custom_components.pge_energy import store as store_mod
 from custom_components.pge_energy.alert_manager import (
     AlertManager,
     alert_reason,
@@ -143,6 +144,22 @@ def _restart(coordinator: FakeCoordinator, clock: _Clock):
     """Write the Store as JSON, load it into a new coordinator and manager."""
     raw = json.loads(json.dumps(coordinator.import_store.to_dict()))
     return _manager(ImportStoreData.from_dict(raw), clock)
+
+
+def _retire(coordinator: FakeCoordinator, alerts: AlertManager) -> None:
+    """What ``PGECoordinator.retire`` does (the real one is tested in test_coordinator.py)."""
+    alerts.discard_unsent()
+    coordinator.retired = True
+    coordinator.import_store.retired = True
+
+
+async def _in_new_task(fn, *args) -> None:
+    """Run a note in a task of its own, as each poll runs."""
+
+    async def _run() -> None:
+        fn(*args)
+
+    await asyncio.create_task(_run())
 
 
 def _assert_no_identifiers(payload: dict) -> None:
@@ -294,8 +311,8 @@ async def test_auth_failed_fires_at_once_and_once_per_streak():
     coordinator, alerts = _manager(clock=clock)
     alerts.note_auth_failed("password_rejected")
     await alerts.async_flush()
-    alerts.note_auth_failed("password_rejected")
-    alerts.note_auth_failed("password_rejected")
+    await _in_new_task(alerts.note_auth_failed, "password_rejected")
+    await _in_new_task(alerts.note_auth_failed, "password_rejected")
     await alerts.async_flush()
     assert [t for t, _ in coordinator.fired] == ["auth_failed"]
     payload = coordinator.fired[0][1]
@@ -322,6 +339,30 @@ async def test_auth_failed_fires_at_once_and_once_per_streak():
     await alerts.async_flush()
     assert [t for t, _ in coordinator.fired][-1] == "auth_failed"
     assert coordinator.fired[-1][1]["reason"] == "mfa_unsupported"
+
+
+async def test_auth_count_is_per_poll():
+    """One poll can ask for reauth twice (poll start, then the day loop): it counts once."""
+    _coordinator, alerts = _manager()
+
+    async def _poll(calls: int) -> None:
+        for _ in range(calls):
+            alerts.note_auth_failed("password_rejected")
+
+    await asyncio.create_task(_poll(2))
+    assert alerts.state.auth.count == 1
+    await asyncio.create_task(_poll(2))
+    assert alerts.state.auth.count == 2
+    await asyncio.create_task(_poll(1))
+    assert alerts.state.auth.count == 3
+
+
+async def test_auth_reason_follows_the_latest_call_in_one_poll():
+    _coordinator, alerts = _manager()
+    alerts.note_auth_failed("auth")
+    alerts.note_auth_failed("password_rejected")
+    assert alerts.state.auth.count == 1
+    assert alerts.state.auth.reason == "password_rejected"
 
 
 async def test_unknown_auth_reason_is_auth():
@@ -545,6 +586,47 @@ async def test_restart_sends_nothing_again_but_a_recovery_is_sent():
 # -- retired, save failures, contained errors ---------------------------------------------
 
 
+async def test_program_flip_is_sent_on_the_second_sync_also_across_a_restart():
+    clock = _Clock()
+    coordinator, alerts = _manager(clock=clock)
+    alerts.note_programs(ProgramsSnapshot(time_of_day_enrolled=True))
+    await alerts.async_flush()
+    alerts.note_programs(ProgramsSnapshot(time_of_day_enrolled=False))
+    await alerts.async_flush()
+    assert coordinator.fired == []
+    assert alerts.state.program_candidates == {"time_of_day": False}
+    assert coordinator.saves[-1][0] is False  # a candidate alone is an enqueued save
+
+    coordinator2, alerts2 = _restart(coordinator, clock)
+    alerts2.note_programs(ProgramsSnapshot(time_of_day_enrolled=False))
+    await alerts2.async_flush()
+    assert [(t, p["program"], p["enrolled"], p["previous"]) for t, p in coordinator2.fired] == [
+        ("program_enrollment_changed", "time_of_day", False, True)
+    ]
+    alerts2.note_programs(ProgramsSnapshot(time_of_day_enrolled=False))
+    await alerts2.async_flush()
+    assert len(coordinator2.fired) == 1
+
+
+async def test_program_blip_sends_nothing():
+    coordinator, alerts = _manager()
+    for value in (True, False, True, False, True):
+        alerts.note_programs(ProgramsSnapshot(time_of_day_enrolled=value))
+        await alerts.async_flush()
+    assert coordinator.fired == []
+    assert alerts.state.program_candidates == {}
+
+
+async def test_billing_off_drops_program_candidates():
+    _coordinator, alerts = _manager()
+    alerts.note_programs(ProgramsSnapshot(time_of_day_enrolled=True))
+    alerts.note_programs(ProgramsSnapshot(time_of_day_enrolled=False))
+    assert alerts.state.program_candidates
+    alerts.drop_lifecycle_baseline()
+    assert alerts.state.program_candidates == {}
+    assert alerts.state.programs_baseline is None
+
+
 async def test_retired_coordinator_never_queues_or_fires():
     coordinator, alerts = _manager()
     coordinator.retired = True
@@ -557,13 +639,148 @@ async def test_retired_coordinator_never_queues_or_fires():
     assert alerts.state == AlertState()
 
 
-async def test_coordinator_retired_between_note_and_flush_drops_the_events():
+async def test_retire_between_note_and_flush_takes_the_notes_back():
     coordinator, alerts = _manager()
+    alerts.note_poll_failed(PGEConnectionError("x"))
+    alerts.note_poll_failed(PGEConnectionError("x"))
+    before = copy.deepcopy(alerts.state)
+    alerts.note_poll_failed(PGEConnectionError("x"))  # queues sync_failed
+    alerts.note_auth_failed("auth")
+    assert alerts.pending_alert_types == ("sync_failed", "auth_failed")
+    _retire(coordinator, alerts)
+    await alerts.async_flush()
+    assert coordinator.log == []
+    assert alerts.pending_alert_types == ()
+    # The state unload writes is the state before the first unsent note.
+    assert coordinator.import_store.alert_state == before
+    assert coordinator.import_store.alert_state.usage.count == 2
+    assert not coordinator.import_store.alert_state.usage.alerted
+    assert not coordinator.import_store.alert_state.auth.alerted
+
+
+async def test_retired_without_discard_is_taken_back_by_the_flush():
+    coordinator, alerts = _manager()
+    before = copy.deepcopy(alerts.state)
     alerts.note_auth_failed("auth")
     coordinator.retired = True
     await alerts.async_flush()
     assert coordinator.log == []
-    assert alerts.pending_alert_types == ()
+    assert coordinator.import_store.alert_state == before
+
+
+async def test_discard_with_nothing_unsent_keeps_the_state():
+    coordinator, alerts = _manager()
+    alerts.note_auth_failed("auth")
+    await alerts.async_flush()
+    alerts.note_poll_failed(PGEConnectionError("x"))  # count only, no event
+    after = copy.deepcopy(alerts.state)
+    _retire(coordinator, alerts)
+    assert coordinator.import_store.alert_state == after
+
+
+async def test_notes_before_retire_are_never_written_by_unload_and_sent_once_after():
+    """A real unload write (``retiring=``) after retire writes the state before the unsent notes.
+
+    Review finding F1: the notes moved the baseline and set ``alerted``, retire
+    dropped the events, and unload's final flush wrote the moved state, so the
+    replacement never sent ``new_bill`` or ``sync_failed``.
+    """
+    disk: list[dict] = []
+
+    class _Disk:
+        async def async_save(self, payload):
+            disk.append(payload)
+
+    entry_id = "entry-review-f1"
+    coordinator, alerts = _manager()
+    alerts.note_account_snapshot(_snapshot(bill_date=date(2026, 11, 4)))
+    await alerts.async_flush()
+    for _ in range(3):
+        alerts.note_poll_failed(PGEConnectionError("x"))
+    alerts.note_account_snapshot(_snapshot(bill_date=date(2026, 12, 4)))
+    assert set(alerts.pending_alert_types) == {"sync_failed", "new_bill"}
+    # Unload: retire (synchronous), the poll's own finally flush, then the
+    # final write of the retired store object.
+    _retire(coordinator, alerts)
+    await alerts.async_flush()
+    assert coordinator.fired == []
+    try:
+        with patch.object(store_mod, "_store_for_entry", return_value=_Disk()):
+            store_mod._save_state(entry_id).data = coordinator.import_store
+            ok = await store_mod.async_flush_import_state(coordinator.hass, entry_id, retiring=coordinator.import_store)
+    finally:
+        store_mod._SAVE_STATES.pop(entry_id, None)
+        store_mod._STORES.pop(entry_id, None)
+    assert ok is True
+    written = ImportStoreData.from_dict(json.loads(json.dumps(disk[-1])))
+    assert written.alert_state.usage.count == 2
+    assert written.alert_state.usage.alerted is False
+    assert written.alert_state.account_baseline is not None
+    assert written.alert_state.account_baseline["bill_date"] == "2026-11-04"
+
+    # The replacement observes the same things again and sends each once.
+    coordinator2, alerts2 = _manager(written)
+    alerts2.note_poll_failed(PGEConnectionError("x"))
+    alerts2.note_account_snapshot(_snapshot(bill_date=date(2026, 12, 4)))
+    await alerts2.async_flush()
+    alerts2.note_poll_failed(PGEConnectionError("x"))
+    alerts2.note_account_snapshot(_snapshot(bill_date=date(2026, 12, 4)))
+    await alerts2.async_flush()
+    assert sorted(t for t, _ in coordinator2.fired) == ["new_bill", "sync_failed"]
+
+
+async def test_retire_during_the_save_sends_nothing_and_takes_the_notes_back():
+    """The event's own save is in flight when unload retires the coordinator."""
+    coordinator, alerts = _manager()
+    release = asyncio.Event()
+    started = asyncio.Event()
+    real_save = coordinator.async_save_store
+
+    async def _slow_save(*, critical: bool = True):
+        started.set()
+        await release.wait()
+        return await real_save(critical=critical)
+
+    coordinator.async_save_store = _slow_save
+    before = copy.deepcopy(alerts.state)
+    alerts.note_auth_failed("auth")
+    flush = asyncio.create_task(alerts.async_flush())
+    await started.wait()
+    # A note during the save starts a new batch.
+    alerts.note_account_snapshot(_snapshot())
+    _retire(coordinator, alerts)
+    assert coordinator.import_store.alert_state == before
+    coordinator.retired = False  # the save itself still reports success
+    release.set()
+    await flush
+    assert coordinator.fired == []
+
+
+async def test_a_batch_fired_during_a_later_save_is_not_taken_back():
+    """After a fire, discard only takes back what came after it."""
+    coordinator, alerts = _manager()
+    alerts.note_auth_failed("auth")
+    await alerts.async_flush()
+    for _ in range(3):
+        alerts.note_poll_failed(PGEConnectionError("x"))
+    _retire(coordinator, alerts)
+    state = coordinator.import_store.alert_state
+    assert state.auth.alerted is True  # sent: kept
+    # Back to just before the note that queued sync_failed.
+    assert state.usage.count == 2
+    assert state.usage.alerted is False
+
+
+async def test_save_error_then_retire_takes_back_to_the_oldest_unsent_note():
+    coordinator, alerts = _manager()
+    before = copy.deepcopy(alerts.state)
+    coordinator.save_exc = OSError("disk full")
+    alerts.note_auth_failed("auth")
+    await alerts.async_flush()  # kept for the next flush
+    alerts.note_account_snapshot(_snapshot())
+    alerts.note_account_snapshot(_snapshot(bill_date=date(2026, 12, 4)))
+    _retire(coordinator, alerts)
+    assert coordinator.import_store.alert_state == before
 
 
 async def test_save_returning_false_sends_nothing():
@@ -582,6 +799,48 @@ async def test_save_timeout_still_fires():
     alerts.note_auth_failed("auth")
     await alerts.async_flush()
     assert [t for t, _ in coordinator.fired] == ["auth_failed"]
+
+
+async def test_cancelled_save_keeps_the_events_for_the_next_flush():
+    coordinator, alerts = _manager()
+    coordinator.save_exc = asyncio.CancelledError()
+    alerts.note_auth_failed("auth")
+    with pytest.raises(asyncio.CancelledError):
+        await alerts.async_flush()
+    assert alerts.pending_alert_types == ("auth_failed",)
+    coordinator.save_exc = None
+    await alerts.async_flush()
+    assert [t for t, _ in coordinator.fired] == ["auth_failed"]
+
+
+async def test_events_kept_after_save_errors_are_capped_newest_first():
+    coordinator, alerts = _manager()
+    coordinator.save_exc = OSError("disk full")
+    for _ in range(20):
+        await _in_new_task(alerts.note_auth_failed, "auth")
+        alerts.note_auth_recovered()
+        await alerts.async_flush()
+    assert len(alerts.pending_alert_types) == 32
+    coordinator.save_exc = None
+    await alerts.async_flush()
+    assert len(coordinator.fired) == 32
+    # The 8 oldest of the 40 were dropped; the newest is the last recovery.
+    assert coordinator.fired[0][0] == "auth_failed"
+    assert coordinator.fired[-1][0] == "auth_recovered"
+
+
+async def test_count_only_change_is_saved_again_after_a_save_error():
+    coordinator, alerts = _manager()
+    coordinator.save_exc = OSError("disk full")
+    alerts.note_poll_failed(PGEConnectionError("x"))
+    await alerts.async_flush()
+    assert len(coordinator.saves) == 1
+    coordinator.save_exc = None
+    await alerts.async_flush()  # nothing new noted: the failed change is retried
+    assert len(coordinator.saves) == 2
+    critical, saved_state = coordinator.saves[-1]
+    assert critical is False
+    assert saved_state["usage"]["count"] == 1
 
 
 async def test_save_error_keeps_the_events_for_the_next_flush():

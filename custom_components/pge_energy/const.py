@@ -514,5 +514,8 @@ BILLING_FAILURE_ALERT_SYNCS = 3
 # A bill first seen more than this many days after its date is recorded with
 # no ``new_bill`` alert (after a long outage), like ``PTR_EVENT_MAX_PAST_DAYS``.
 NEW_BILL_MAX_AGE_DAYS = 7
+# A bill dated more than this many days after today (Pacific) is ignored: no
+# alert and no baseline move, so one bad date cannot block every later bill.
+NEW_BILL_MAX_FUTURE_DAYS = 2
 # Hours a usage failure streak must last before the ``sync_stalled`` repair.
 SYNC_STALLED_REPAIR_HOURS = 72

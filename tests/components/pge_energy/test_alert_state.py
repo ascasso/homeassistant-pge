@@ -17,12 +17,14 @@ def _full_state() -> AlertState:
         auth=FailureStreak(count=2, since="2026-12-03T08:00:00+00:00", reason="password_rejected", alerted=True),
         account_baseline={
             "bill_date": "2026-11-20",
+            "bill_period_end": "2026-11-17",
             "amount_due_cents": 31235,
             "due_date": "2026-12-08",
             "last_payment_date": "2026-11-01",
             "autopay": True,
         },
         programs_baseline={"time_of_day": True, "peak_time_rebates": False},
+        program_candidates={"time_of_day": False},
         last_alert_type="sync_failed",
         last_alert_at="2026-12-03T08:00:00+00:00",
     )
@@ -74,6 +76,7 @@ def test_partial_state_keeps_valid_members_and_defaults_the_rest():
             "account_number": "0000012345",  # unknown key, dropped
         },
         "programs_baseline": {"time_of_day": True, "smart_battery": "yes", "unknown_program": True},
+        "program_candidates": {"time_of_day": False, "green_future": 1, "unknown_program": True},
         "last_alert_type": 7,
         "last_alert_at": "not a time",
         "unknown_top_level": {"x": 1},
@@ -84,12 +87,14 @@ def test_partial_state_keeps_valid_members_and_defaults_the_rest():
     assert state.auth == FailureStreak()
     assert state.account_baseline == {
         "bill_date": None,
+        "bill_period_end": None,
         "amount_due_cents": None,
         "due_date": "2026-12-08",
         "last_payment_date": None,
         "autopay": None,
     }
     assert state.programs_baseline == {"time_of_day": True}
+    assert state.program_candidates == {"time_of_day": False}
     assert state.last_alert_type is None
     assert state.last_alert_at is None
     assert "unknown_top_level" not in state.to_dict()
@@ -146,3 +151,29 @@ def test_checkpoint_reset_keeps_the_alert_state():
     reset_import_progress(data)
     assert data.completed_local_dates == []
     assert data.alert_state == _full_state()
+
+
+@pytest.mark.parametrize("raw", [None, [], "x", {"time_of_day": "yes"}])
+def test_malformed_program_candidates_load_empty(raw):
+    assert AlertState.from_dict({"program_candidates": raw}).program_candidates == {}
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("2026-12-02", "2026-12-02"),
+        # Other forms ``date.fromisoformat`` reads are stored as YYYY-MM-DD,
+        # because the baselines compare dates as text.
+        ("2026-W49-3", "2026-12-02"),
+        ("20261202", "2026-12-02"),
+        ("2026-12-32", None),
+        ("12/02/2026", None),
+        ("", None),
+        (20261202, None),
+    ],
+)
+def test_baseline_dates_load_normalised(raw, expected):
+    state = AlertState.from_dict({"account_baseline": {"bill_date": raw, "due_date": raw}})
+    assert state.account_baseline is not None
+    assert state.account_baseline["bill_date"] == expected
+    assert state.account_baseline["due_date"] == expected
