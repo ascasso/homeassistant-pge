@@ -6626,9 +6626,7 @@ class PgeEnergyPanel extends HTMLElement {
         ? "Cannot tell yet — rates missing."
         : "Cannot tell yet — rates missing.";
     } else if (Math.abs(localSavings) < 0.01) {
-      verdictText = enrolled
-        ? "About the same as the Basic rate card"
-        : "About the same as billed energy";
+      verdictText = "About the same as the Basic rate card";
     } else if ((enrolled && localSavings < 0) || (!enrolled && localSavings > 0)) {
       // Enrolled: negative savings = costing more. Not enrolled: positive savings = would save.
       verdictClass += enrolled ? " cost-more" : " save";
@@ -6702,9 +6700,9 @@ class PgeEnergyPanel extends HTMLElement {
       `;
     }
 
-    const mathNote = enrolled
-      ? `Versus the Basic rate card${windowLabel ? ` (${windowLabel})` : ""}, not a full bill.`
-      : `Versus billed energy${windowLabel ? ` (${windowLabel})` : ""}, not a full bill.`;
+    // Enrolled or not, the comparison is the local Basic estimate:
+    // localSavings is localBasicTotal - localTodTotal.
+    const mathNote = `Versus the Basic rate card${windowLabel ? ` (${windowLabel})` : ""}, not a full bill.`;
     const money = (n) => (n == null ? "—" : this._fmt(n, "", true));
     const line = (label, amount, rate, note) => `<tr>
       <td>${label}</td>
