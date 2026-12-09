@@ -5,10 +5,11 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from homeassistant.components.binary_sensor import BinarySensorEntity
+from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from .const import (
     BINARY_UNIQUE_AUTOPAY,
@@ -20,6 +21,8 @@ from .const import (
     BINARY_UNIQUE_PROGRAM_SMART_CHARGING,
     BINARY_UNIQUE_PROGRAM_SMART_THERMOSTAT,
     BINARY_UNIQUE_PROGRAM_TIME_OF_DAY,
+    BINARY_UNIQUE_REAUTH_REQUIRED,
+    BINARY_UNIQUE_SYNC_PROBLEM,
     CONF_INCLUDE_BILLING,
     DEFAULT_INCLUDE_BILLING,
     ENTITY_UNIQUE_PTR_EVENT_ACTIVE,
@@ -40,6 +43,8 @@ async def async_setup_entry(
     coordinator = entry.runtime_data
     account_key = coordinator.account_key
     entities: list[BinarySensorEntity] = [
+        PGESyncProblemBinarySensor(coordinator, account_key),
+        PGEReauthRequiredBinarySensor(coordinator, account_key),
         PGEPtrEventActiveBinarySensor(coordinator, account_key),
     ]
     if bool(get_entry_option(entry, CONF_INCLUDE_BILLING, DEFAULT_INCLUDE_BILLING)):
@@ -69,6 +74,72 @@ class _PGEBinarySensor(PGEBaseEntity, BinarySensorEntity):
         super().__init__(coordinator)
         self._account_key = account_key
         self._attr_unique_id = f"{account_key}_{unique_suffix}"
+
+
+class _PGEAlertStateBinarySensor(_PGEBinarySensor):
+    """Health sensor over the stored alert state (fork issue 202).
+
+    It reports health, so it stays available when polls fail, and it is
+    created whatever the options. It reads ``coordinator.alerts.state`` on
+    every call: the Store object is replaced at load, so nothing is cached.
+    """
+
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    @property
+    def available(self) -> bool:
+        return True
+
+
+class PGESyncProblemBinarySensor(_PGEAlertStateBinarySensor):
+    """On while any failure streak has sent its failed alert."""
+
+    _attr_translation_key = "sync_problem"
+
+    def __init__(self, coordinator: PGECoordinator, account_key: str) -> None:
+        super().__init__(coordinator, account_key, BINARY_UNIQUE_SYNC_PROBLEM)
+
+    @property
+    def is_on(self) -> bool:
+        return self.coordinator.alerts.sync_problem
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        state = self.coordinator.alerts.state
+        return {
+            "reasons": self.coordinator.alerts.sync_problem_reasons(),
+            "usage_failed_polls": state.usage.count,
+            "usage_failing_since": state.usage.since,
+            "usage_reason": state.usage.reason,
+            "billing_failed_syncs": state.billing.count,
+            "billing_failing_since": state.billing.since,
+            "billing_reason": state.billing.reason,
+        }
+
+
+class PGEReauthRequiredBinarySensor(_PGEAlertStateBinarySensor):
+    """On while the auth failed alert is open (the same state as Home Assistant's reauth prompt)."""
+
+    _attr_translation_key = "reauth_required"
+
+    def __init__(self, coordinator: PGECoordinator, account_key: str) -> None:
+        super().__init__(coordinator, account_key, BINARY_UNIQUE_REAUTH_REQUIRED)
+
+    @property
+    def is_on(self) -> bool:
+        return self.coordinator.alerts.reauth_required
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        auth = self.coordinator.alerts.state.auth
+        until = self.coordinator.auth_manager.cognito_rate_limit_until()
+        return {
+            "reason": auth.reason,
+            "since": auth.since,
+            "consecutive_auth_failures": auth.count,
+            "login_cooldown_until": until.isoformat() if until is not None and until > dt_util.utcnow() else None,
+        }
 
 
 class PGEAutopayBinarySensor(_PGEBinarySensor):

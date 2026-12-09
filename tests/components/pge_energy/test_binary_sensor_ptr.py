@@ -32,14 +32,16 @@ def _hass(entry: MagicMock) -> MagicMock:
 
 
 @pytest.mark.asyncio
-async def test_billing_disabled_registers_only_the_manual_active_sensor():
+async def test_billing_disabled_registers_the_manual_active_sensor_and_no_billing_sensors():
     entry = _entry(include_billing=False)
     added: list = []
 
     await async_setup_entry(_hass(entry), entry, added.extend)
 
-    assert len(added) == 1
-    assert isinstance(added[0], PGEPtrEventActiveBinarySensor)
+    # The two alert health sensors (fork issue 202) exist whatever the options.
+    assert len(added) == 3
+    assert sum(isinstance(entity, PGEPtrEventActiveBinarySensor) for entity in added) == 1
+    assert not any(isinstance(entity, PGEPtrEventDetectedBinarySensor) for entity in added)
 
 
 @pytest.mark.asyncio
@@ -51,7 +53,7 @@ async def test_billing_enabled_registers_detection_and_the_manual_sensor():
 
     assert any(isinstance(entity, PGEPtrEventActiveBinarySensor) for entity in added)
     assert any(isinstance(entity, PGEPtrEventDetectedBinarySensor) for entity in added)
-    assert len(added) > 2
+    assert len(added) > 3
 
 
 def test_missing_detection_flag_stays_unset_until_seen_dates_exist():
