@@ -13,6 +13,7 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
+from .alert_state import AlertState
 from .bill_pdf_models import BillPdfIndexEntry
 from .billing_statements import load_statement_periods
 from .const import (
@@ -228,6 +229,12 @@ class ImportStoreData:
     ptr_detected_event: dict[str, Any] | None = None
     # Distinguishes "detection has never run" from "ran when history was empty".
     ptr_detection_initialized: bool = False
+    # Alert dedupe flags, failure streaks and lifecycle baselines (fork issue
+    # 202; only ``alert_manager.AlertManager`` changes it). Kept by a
+    # checkpoint reset: it is not usage import progress, and a reset must not
+    # send ``new_bill`` again or reopen a streak. Missing on older stores,
+    # which load the default (no baseline, no streak); no schema bump.
+    alert_state: AlertState = field(default_factory=AlertState)
 
     # Not a field: never saved, and False on every loaded object. The one
     # coordinator that owns this object sets it on unload (``retire``) and
@@ -311,6 +318,7 @@ class ImportStoreData:
             ptr_seen_event_dates=list(data.get("ptr_seen_event_dates") or []),
             ptr_detected_event=_load_dict_snapshot(data, "ptr_detected_event"),
             ptr_detection_initialized=_load_ptr_detection_initialized(data),
+            alert_state=AlertState.from_dict(data.get("alert_state")),
         )
 
 
@@ -340,8 +348,9 @@ def _load_dict_snapshot(data: dict[str, Any], key: str) -> dict[str, Any] | None
 # 87). Every other field survives a reset: the coarse record and the null-hour
 # record (both describe recorder rows, fork issue 170) with their migration
 # flags, bill PDF index,
-# Peak Time Rebate state, one-time clean-up flags, auth cooldown, API host,
-# last-good snapshots and billing paging do not describe usage progress.
+# Peak Time Rebate state, alert state, one-time clean-up flags, auth cooldown,
+# API host, last-good snapshots and billing paging do not describe usage
+# progress.
 IMPORT_PROGRESS_FIELDS: tuple[str, ...] = (
     "target_start",
     "target_end",

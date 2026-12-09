@@ -12,6 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .alert_manager import AlertManager
 from .api import PGEApiClient
 from .api_host import resolver_from_client
 from .auth import PGEAuthManager
@@ -300,6 +301,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.tod = TodPricingCoordinator(hass, entry, self)
         # Peak Time Rebate event coordinator (manual schedule + detection).
         self.ptr = PtrEventCoordinator(hass, entry, self)
+        # Operations and account-lifecycle alerts (fork issue 202); the only
+        # owner of ``import_store.alert_state`` changes.
+        self.alerts = AlertManager(self)
         # Keep a login cooldown in the Store so a restart inside it does not
         # try another password login.
         auth_manager.on_cognito_rate_limited = self.note_cognito_rate_limited
@@ -407,7 +411,14 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         Called at the start of unload, before any await, so a task that is
         still between cancellation points cannot update the live entry.
+
+        Alerts noted but not sent yet are taken back first: their state goes
+        back to what it was before the notes, so unload's final flush does
+        not write a moved baseline or an ``alerted`` flag whose event was
+        never sent. The replacement coordinator sees the change again and
+        sends it once (fork issue 202).
         """
+        self.alerts.discard_unsent()
         self._retired = True
         self._import_store.retired = True
 

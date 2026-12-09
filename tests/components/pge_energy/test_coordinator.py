@@ -11,6 +11,7 @@ import pytest
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.pge_energy import store as store_mod
+from custom_components.pge_energy.alert_state import AlertState, FailureStreak
 from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
 from custom_components.pge_energy.exceptions import (
     PGEAuthenticationError,
@@ -979,6 +980,7 @@ _KEPT_FIELDS = {
     "ptr_seen_event_dates",
     "ptr_detected_event",
     "ptr_detection_initialized",
+    "alert_state",
 }
 
 
@@ -988,6 +990,12 @@ def _field_default(f: dataclasses.Field):
 
 def _filled_value(f: dataclasses.Field):
     default = _field_default(f)
+    if isinstance(default, AlertState):
+        return AlertState(
+            usage=FailureStreak(count=7, since="2026-12-01T08:00:00+00:00", reason="connection", alerted=True),
+            account_baseline={"bill_date": "2026-12-01"},
+            programs_baseline={"time_of_day": True},
+        )
     if isinstance(default, bool):
         return not default
     if isinstance(default, int):
@@ -1714,3 +1722,18 @@ async def test_backfill_poll_does_not_force_credential_login():
     coord.auth_manager.force_renew = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
     await coord._async_update_data()
     assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is False
+
+
+@pytest.mark.asyncio
+async def test_retire_takes_back_unsent_alerts_before_marking_the_store():
+    """Fork issue 202: unload's final write must not carry an alert state whose event was never sent."""
+    coord = _make_coordinator()
+    store = coord.import_store
+    coord.alerts.note_auth_failed("password_rejected")
+    assert store.alert_state.auth.alerted is True
+    assert coord.alerts.pending_alert_types == ("auth_failed",)
+    coord.retire()
+    assert coord.alerts.pending_alert_types == ()
+    assert coord.import_store is store
+    assert store.retired is True
+    assert store.alert_state == AlertState()

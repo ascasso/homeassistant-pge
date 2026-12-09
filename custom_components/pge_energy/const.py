@@ -422,8 +422,100 @@ ALERT_PTR_EVENT_STARTING = "ptr_event_starting"
 ALERT_PTR_EVENT_ACTIVE = "ptr_event_active"
 ALERT_PTR_EVENT_ENDED = "ptr_event_ended"
 
+# Operations and account-lifecycle alerts (fork issue 202; alert_manager.py).
+ALERT_AUTH_FAILED = "auth_failed"
+ALERT_AUTH_RECOVERED = "auth_recovered"
+ALERT_SYNC_FAILED = "sync_failed"
+ALERT_SYNC_RECOVERED = "sync_recovered"
+ALERT_BILLING_SYNC_FAILED = "billing_sync_failed"
+ALERT_BILLING_SYNC_RECOVERED = "billing_sync_recovered"
+ALERT_NEW_BILL = "new_bill"
+ALERT_AMOUNT_DUE_CHANGED = "amount_due_changed"
+ALERT_AUTOPAY_CHANGED = "autopay_changed"
+ALERT_PROGRAM_ENROLLMENT_CHANGED = "program_enrollment_changed"
+# Every alert type the integration fires, Peak Time Rebate included.
+ALERT_TYPES: tuple[str, ...] = (
+    ALERT_AUTH_FAILED,
+    ALERT_AUTH_RECOVERED,
+    ALERT_SYNC_FAILED,
+    ALERT_SYNC_RECOVERED,
+    ALERT_BILLING_SYNC_FAILED,
+    ALERT_BILLING_SYNC_RECOVERED,
+    ALERT_NEW_BILL,
+    ALERT_AMOUNT_DUE_CHANGED,
+    ALERT_AUTOPAY_CHANGED,
+    ALERT_PROGRAM_ENROLLMENT_CHANGED,
+    ALERT_PTR_EVENT_DETECTED,
+    ALERT_PTR_EVENT_STARTING,
+    ALERT_PTR_EVENT_ACTIVE,
+    ALERT_PTR_EVENT_ENDED,
+)
+
+# ``source`` of an alert payload: the code path that observed the change.
+ALERT_SOURCE_POLL = "poll"
+ALERT_SOURCE_BILLING = "billing"
+ALERT_SOURCE_LOGIN = "login"
+
+# Failure ``reason`` categories. Fixed strings the integration writes; a
+# payload never carries server message text.
+ALERT_REASON_AUTH = "auth"
+ALERT_REASON_PASSWORD_REJECTED = "password_rejected"
+ALERT_REASON_MFA_UNSUPPORTED = "mfa_unsupported"
+ALERT_REASON_LOGIN_CHALLENGE = "login_challenge"
+ALERT_REASON_RATE_LIMITED = "rate_limited"
+ALERT_REASON_TOKEN_REJECTED = "token_rejected"
+ALERT_REASON_CONNECTION = "connection"
+ALERT_REASON_API = "api"
+ALERT_REASON_IMPORT = "import"
+ALERT_REASON_OTHER = "other"
+ALERT_REASONS: tuple[str, ...] = (
+    ALERT_REASON_AUTH,
+    ALERT_REASON_PASSWORD_REJECTED,
+    ALERT_REASON_MFA_UNSUPPORTED,
+    ALERT_REASON_LOGIN_CHALLENGE,
+    ALERT_REASON_RATE_LIMITED,
+    ALERT_REASON_TOKEN_REJECTED,
+    ALERT_REASON_CONNECTION,
+    ALERT_REASON_API,
+    ALERT_REASON_IMPORT,
+    ALERT_REASON_OTHER,
+)
+# Reasons Home Assistant's own reauth repair already covers.
+ALERT_AUTH_REASONS = frozenset({ALERT_REASON_AUTH, ALERT_REASON_PASSWORD_REJECTED, ALERT_REASON_MFA_UNSUPPORTED})
+
+# ``cause`` of an ``amount_due_changed`` alert.
+ALERT_CAUSE_NEW_BILL = "new_bill"
+ALERT_CAUSE_PAYMENT = "payment"
+ALERT_CAUSE_OTHER = "other"
+
+# Programs whose enrollment flips send ``program_enrollment_changed``; each
+# name is the prefix of a ``ProgramsSnapshot.<name>_enrolled`` field.
+ALERT_PROGRAMS: tuple[str, ...] = (
+    "peak_time_rebates",
+    "time_of_day",
+    "green_future",
+    "smart_thermostat",
+    "habitat_support",
+    "smart_charging",
+    "smart_battery",
+)
+
 # PTR event window validation (Pacific-local hours).
 PTR_EVENT_MIN_DURATION_HOURS = 1
 PTR_EVENT_MAX_DURATION_HOURS = 8
 PTR_EVENT_MAX_PAST_DAYS = 7
 PTR_EVENT_STARTING_WARN_MINUTES = 15
+
+# Alert thresholds (fork issue 202).
+# Failed polls in a row before ``sync_failed``; failed billing syncs in a row
+# before ``billing_sync_failed``. An auth failure alerts at once.
+SYNC_FAILURE_ALERT_POLLS = 3
+BILLING_FAILURE_ALERT_SYNCS = 3
+# A bill first seen more than this many days after its date is recorded with
+# no ``new_bill`` alert (after a long outage), like ``PTR_EVENT_MAX_PAST_DAYS``.
+NEW_BILL_MAX_AGE_DAYS = 7
+# A bill dated more than this many days after today (Pacific) is ignored: no
+# alert and no baseline move, so one bad date cannot block every later bill.
+NEW_BILL_MAX_FUTURE_DAYS = 2
+# Hours a usage failure streak must last before the ``sync_stalled`` repair.
+SYNC_STALLED_REPAIR_HOURS = 72
