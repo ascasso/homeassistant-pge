@@ -756,6 +756,29 @@ async def test_retire_during_the_save_sends_nothing_and_takes_the_notes_back():
     assert coordinator.fired == []
 
 
+async def test_retire_prefers_the_in_flight_copy_over_a_newer_queued_one():
+    """A note during the save queues its own event and copy; retire restores the older one.
+
+    The newer copy already holds E1's change (``auth.alerted``), so restoring
+    it would keep that change on disk while E1 itself is dropped, and the
+    replacement coordinator would never send ``auth_failed``.
+    """
+    coordinator, alerts = _manager()
+    gate = _GatedSaves(coordinator)
+    before = copy.deepcopy(alerts.state)
+    alerts.note_auth_failed("auth")  # E1, copy taken before it
+    flush = asyncio.create_task(alerts.async_flush())
+    save = await gate.wait_for(1)
+    alerts.note_auth_recovered()  # E2, queued with a copy that includes E1
+    assert alerts.pending_alert_types == ("auth_recovered",)
+    _retire(coordinator, alerts)
+    assert coordinator.import_store.alert_state == before
+    coordinator.retired = False  # the save itself still reports success
+    save.set_result(None)
+    await asyncio.wait_for(flush, timeout=2)
+    assert coordinator.fired == []
+
+
 async def test_a_batch_fired_during_a_later_save_is_not_taken_back():
     """After a fire, discard only takes back what came after it."""
     coordinator, alerts = _manager()
