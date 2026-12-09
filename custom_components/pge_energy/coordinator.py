@@ -64,6 +64,7 @@ from .exceptions import (
     PGETokenRejectedError,
 )
 from .import_transaction import ImportOutcome, async_import_locked
+from .issues import async_update_issues
 from .models import (
     DataFreshness,
     ImportCheckpoint,
@@ -680,6 +681,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ):
             self.data = self._retained_poll_payload()
             self.data["stale"] = False
+        # Home Assistant forgets a non-persistent repair at restart: put back the
+        # alert repairs the stored state still calls for (fork issue 202).
+        async_update_issues(self)
 
     def _hydrate_sensor_snapshots_from_store(self) -> None:
         """Restore tip/billing/program fields sensors need after cold boot."""
