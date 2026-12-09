@@ -53,6 +53,7 @@ from .const import (
     CONF_ENCRYPTED_PERSON_ID,
     CONF_ENCRYPTED_PREMISE_ID,
     CONF_ENCRYPTED_SA_ID,
+    CONF_INCLUDE_BILLING,
     CONF_INCLUDE_COST,
     CONF_PASSWORD,
     CONF_PASSWORD_REJECTED,
@@ -60,6 +61,7 @@ from .const import (
     CONF_TOKEN_EXPIRES_AT,
     DEFAULT_AUTO_BACKFILL,
     DEFAULT_CAPTURE_GRAPHQL_DIAGNOSTICS,
+    DEFAULT_INCLUDE_BILLING,
     DEFAULT_INCLUDE_COST,
     DOMAIN,
     PLATFORMS,
@@ -301,6 +303,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
         raise ConfigEntryNotReady("PGE import state write still draining on slow storage") from exc
     # A restart inside a Cognito cooldown must not try another password login.
     coordinator.restore_cognito_rate_limit()
+    # Billing import off: drop the alert lifecycle baselines now (fork issue
+    # 202). The billing sync's early return does it too, but a poll whose
+    # every correction day fails never reaches the billing sync. The first
+    # flush (a poll's ``finally``) saves it; no event is queued.
+    if not bool(get_entry_option(entry, CONF_INCLUDE_BILLING, DEFAULT_INCLUDE_BILLING)):
+        coordinator.alerts.drop_lifecycle_baseline()
 
     # Bill PDFs used to sit under www/ (served at /local/ without login). Move
     # this account's files to the private folder before anything can read
