@@ -964,3 +964,131 @@ async def test_sync_problem_reasons_and_diagnostics():
     assert diag["account_baseline_set"] is True
     assert diag["baseline_bill_date"] == "2026-11-04"
     assert "312" not in json.dumps(diag)
+
+
+# -- serialised flushes (second review, N1 and N2) -------------------------------------------
+
+
+class _GatedSaves:
+    """Each save waits on its own future, which the test resolves."""
+
+    def __init__(self, coordinator: FakeCoordinator) -> None:
+        self.coordinator = coordinator
+        self.real_save = coordinator.async_save_store
+        self.futures: list[asyncio.Future] = []
+        self.started = asyncio.Event()
+        coordinator.async_save_store = self.save
+
+    async def save(self, *, critical: bool = True):
+        future = asyncio.get_running_loop().create_future()
+        self.futures.append(future)
+        self.started.set()
+        await future  # raises what the test set
+        return await self.real_save(critical=critical)
+
+    async def wait_for(self, count: int) -> asyncio.Future:
+        """The ``count``-th save; fails (instead of hanging) when it never starts."""
+        while len(self.futures) < count:
+            self.started.clear()
+            await asyncio.wait_for(self.started.wait(), timeout=2)
+        return self.futures[count - 1]
+
+
+async def _settle() -> None:
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+async def test_flushes_are_serialised_and_a_requeued_batch_goes_out_with_later_notes():
+    coordinator, alerts = _manager()
+    gate = _GatedSaves(coordinator)
+    alerts.note_auth_failed("auth")  # E1
+    first = asyncio.create_task(alerts.async_flush())
+    save1 = await gate.wait_for(1)
+    for _ in range(3):
+        await _in_new_task(alerts.note_poll_failed, PGEConnectionError("x"))  # E2 at the third
+    second = asyncio.create_task(alerts.async_flush())
+    await _settle()
+    assert len(gate.futures) == 1  # the second flush waits for the first
+    save1.set_exception(OSError("disk full"))
+    await asyncio.wait_for(first, timeout=2)
+    save2 = await gate.wait_for(2)
+    assert alerts.pending_alert_types == ()  # the second flush took both
+    save2.set_result(None)
+    await asyncio.wait_for(second, timeout=2)
+    assert [t for t, _ in coordinator.fired] == ["auth_failed", "sync_failed"]
+
+
+async def test_retire_after_a_failed_save_restores_the_oldest_copy_and_resends_each_once():
+    """N1: the copy put back must predate E1, not E2, or E1 is lost (or E2 sent twice)."""
+    clock = _Clock()
+    coordinator, alerts = _manager(clock=clock)
+    before_e1 = copy.deepcopy(alerts.state)
+    gate = _GatedSaves(coordinator)
+    alerts.note_auth_failed("auth")  # E1
+    first = asyncio.create_task(alerts.async_flush())
+    save1 = await gate.wait_for(1)
+    for _ in range(3):
+        await _in_new_task(alerts.note_poll_failed, PGEConnectionError("x"))  # E2
+    second = asyncio.create_task(alerts.async_flush())
+    await _settle()
+    save1.set_exception(OSError("disk full"))
+    await asyncio.wait_for(first, timeout=2)
+    save2 = await gate.wait_for(2)
+    _retire(coordinator, alerts)  # unload while the second save runs
+    save2.set_result(None)
+    await asyncio.wait_for(second, timeout=2)
+    assert coordinator.fired == []
+    assert coordinator.import_store.alert_state == before_e1
+
+    coordinator2, alerts2 = _restart(coordinator, clock)
+    for _ in range(4):
+        await _in_new_task(alerts2.note_auth_failed, "auth")
+        await _in_new_task(alerts2.note_poll_failed, PGEConnectionError("x"))
+        await alerts2.async_flush()
+    assert sorted(t for t, _ in coordinator2.fired) == ["auth_failed", "sync_failed"]
+
+
+@pytest.mark.parametrize("failure", [OSError("disk full"), asyncio.CancelledError()])
+async def test_retire_during_a_failing_save_keeps_nothing(failure):
+    """N2: after a discard, a save that raises or is cancelled requeues and sends nothing."""
+    coordinator, alerts = _manager()
+    before = copy.deepcopy(alerts.state)
+    gate = _GatedSaves(coordinator)
+    alerts.note_auth_failed("auth")
+    flush = asyncio.create_task(alerts.async_flush())
+    save = await gate.wait_for(1)
+    _retire(coordinator, alerts)
+    save.set_exception(failure)
+    if isinstance(failure, asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(flush, timeout=2)
+    else:
+        await asyncio.wait_for(flush, timeout=2)
+    assert alerts.pending_alert_types == ()
+    assert coordinator.import_store.alert_state == before
+    # Even if the unload then failed and the coordinator lived on, nothing is sent.
+    coordinator.retired = False
+    coordinator.import_store.retired = False
+    coordinator.async_save_store = gate.real_save
+    await alerts.async_flush()
+    assert coordinator.fired == []
+    assert coordinator.import_store.alert_state == before
+
+
+async def test_discard_while_a_flush_waits_for_the_lock_sends_nothing():
+    coordinator, alerts = _manager()
+    gate = _GatedSaves(coordinator)
+    alerts.note_poll_failed(PGEConnectionError("x"))  # count only
+    first = asyncio.create_task(alerts.async_flush())
+    save1 = await gate.wait_for(1)
+    alerts.note_auth_failed("auth")
+    waiting = asyncio.create_task(alerts.async_flush())
+    await _settle()
+    _retire(coordinator, alerts)
+    coordinator.retired = False  # only the discard counter tells the waiting flush
+    save1.set_result(None)
+    await asyncio.wait_for(first, timeout=2)
+    await asyncio.wait_for(waiting, timeout=2)
+    assert coordinator.fired == []
+    assert len(gate.futures) == 1

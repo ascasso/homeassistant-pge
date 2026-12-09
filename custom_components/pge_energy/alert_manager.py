@@ -7,7 +7,9 @@ state and queues the events to send with no ``await`` in between, so two
 overlapping callers (a poll's billing sync and the one at the end of a
 backfill) cannot both send the same event: the second finds the state
 already moved. Only ``async_flush`` awaits. It saves the Store first, then
-fires (persist before fire: at most once, never twice).
+fires (persist before fire: at most once, never twice). Flushes are
+serialised by one lock in the manager (take the batch, save, fire), so a
+batch put back after a failed save goes out together with later notes.
 
 Unsent events never reach the disk without being sent. The manager keeps a
 copy of the state as it was before the first note that queued an event
@@ -309,12 +311,14 @@ class AlertManager:
         # ``_pending``; ``discard_unsent`` puts it back. None when nothing is
         # pending.
         self._snapshot: AlertState | None = None
-        # The same copy for each batch a flush is saving right now, by flush
-        # number (oldest first), so a discard during the save covers it too.
-        self._inflight: dict[int, AlertState] = {}
-        self._flush_seq = 0
-        # Counts ``discard_unsent`` calls; a flush that sees it change during
-        # its save sends nothing.
+        # The same copy for the batch the flush is saving right now, so a
+        # discard during the save covers it too. Flushes are serialised, so
+        # that batch is always older than anything in ``_pending``.
+        self._inflight: AlertState | None = None
+        # One flush at a time: take the batch, save, fire, all under the lock.
+        self._flush_lock = asyncio.Lock()
+        # Counts ``discard_unsent`` calls; a flush that sees it change while
+        # it waits for the lock or for its save sends nothing.
         self._discards = 0
         # The task (poll) whose auth failure was counted last, held weakly so
         # a finished task's identity can never match a new one.
@@ -662,12 +666,11 @@ class AlertManager:
         again and sends it once. Synchronous; never raises.
         """
         try:
-            snapshots = [self._inflight[key] for key in sorted(self._inflight)]
-            if self._snapshot is not None:
-                snapshots.append(self._snapshot)
-            if snapshots and (self._pending or self._inflight):
-                # The oldest copy predates every unsent note.
-                self._coordinator.import_store.alert_state = copy.deepcopy(snapshots[0])
+            # The batch in flight is older than the queued one (flushes are
+            # serialised), so its copy predates every unsent note.
+            oldest = self._inflight if self._inflight is not None else self._snapshot
+            if oldest is not None:
+                self._coordinator.import_store.alert_state = copy.deepcopy(oldest)
                 _LOGGER.debug(
                     "PGE alerts not sent before unload of %s were taken back",
                     self._coordinator.entry.entry_id[:8],
@@ -676,7 +679,7 @@ class AlertManager:
             _LOGGER.debug("PGE alert discard failed: %s", type(err).__name__)
         finally:
             self._pending.clear()
-            self._inflight.clear()
+            self._inflight = None
             self._snapshot = None
             self._changed = False
             self._discards += 1
@@ -699,6 +702,15 @@ class AlertManager:
            is never sent before its state is saved.
         4. Fire each event in its own ``try``; then update repairs and tell
            the entities.
+
+        Flushes are serialised by one lock held from taking the batch to the
+        last fire, so a batch put back after a failed save always goes out
+        with the notes queued after it, under the copy from before the
+        oldest of them. A ``discard_unsent`` while a flush waits for the lock
+        or for its save makes that flush send nothing. Nothing else takes the
+        lock, and the save under it is bounded (a critical save raises
+        ``TimeoutError`` after ``IMPORT_STATE_SAVE_TIMEOUT``; an enqueued one
+        returns at once), so a waiting flush always ends.
         """
         try:
             await self._async_flush()
@@ -712,20 +724,25 @@ class AlertManager:
         if coordinator.retired:
             # ``retire`` already took everything back; this covers a
             # coordinator retired some other way.
-            if self._pending or self._inflight:
+            if self._pending or self._inflight is not None:
                 self.discard_unsent()
             self._changed = False
             return
         if not self._pending and not self._changed:
             return
+        async with self._flush_lock:
+            # A discard while this flush waited cleared everything it would
+            # have sent; a retired coordinator sends nothing.
+            if coordinator.retired or (not self._pending and not self._changed):
+                return
+            await self._async_flush_locked(self._discards)
+
+    async def _async_flush_locked(self, discards: int) -> None:
+        coordinator = self._coordinator
         events, self._pending = self._pending, []
         changed, self._changed = self._changed, False
         snapshot, self._snapshot = self._snapshot, None
-        self._flush_seq += 1
-        seq = self._flush_seq
-        if snapshot is not None:
-            self._inflight[seq] = snapshot
-        discards = self._discards
+        self._inflight = snapshot
         try:
             try:
                 saved = await coordinator.async_save_store(critical=bool(events))
@@ -739,7 +756,8 @@ class AlertManager:
                 self._requeue(events, changed, snapshot, discards)
                 return
         finally:
-            self._inflight.pop(seq, None)
+            if self._discards == discards:
+                self._inflight = None
         if saved is False or self._discards != discards:
             if events:
                 _LOGGER.debug("PGE alerts dropped: coordinator for %s is unloaded", coordinator.entry.entry_id[:8])
@@ -772,9 +790,12 @@ class AlertManager:
     ) -> None:
         """Keep an unsaved batch for the next flush, in front of any queued since.
 
-        Its copy of the state is older than one taken by a note during the
-        save, so it replaces it. The newest ``_MAX_PENDING`` events are kept.
-        Nothing is kept after a ``discard_unsent`` during the save.
+        Flushes are serialised, so everything queued meanwhile is newer and
+        this batch's copy of the state, from before its first note, is the
+        oldest: it replaces the copy a later note took. The newest
+        ``_MAX_PENDING`` events are kept. Nothing is kept after a
+        ``discard_unsent`` during the save, which already put the oldest
+        copy back.
         """
         if self._discards != discards:
             return
