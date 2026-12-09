@@ -11,6 +11,7 @@ import pytest
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.pge_energy import store as store_mod
+from custom_components.pge_energy.alert_state import AlertState, FailureStreak
 from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
 from custom_components.pge_energy.exceptions import (
     PGEAuthenticationError,
@@ -979,6 +980,7 @@ _KEPT_FIELDS = {
     "ptr_seen_event_dates",
     "ptr_detected_event",
     "ptr_detection_initialized",
+    "alert_state",
 }
 
 
@@ -988,6 +990,12 @@ def _field_default(f: dataclasses.Field):
 
 def _filled_value(f: dataclasses.Field):
     default = _field_default(f)
+    if isinstance(default, AlertState):
+        return AlertState(
+            usage=FailureStreak(count=7, since="2026-12-01T08:00:00+00:00", reason="connection", alerted=True),
+            account_baseline={"bill_date": "2026-12-01"},
+            programs_baseline={"time_of_day": True},
+        )
     if isinstance(default, bool):
         return not default
     if isinstance(default, int):

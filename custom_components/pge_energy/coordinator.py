@@ -12,6 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .alert_manager import AlertManager
 from .api import PGEApiClient
 from .api_host import resolver_from_client
 from .auth import PGEAuthManager
@@ -300,6 +301,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.tod = TodPricingCoordinator(hass, entry, self)
         # Peak Time Rebate event coordinator (manual schedule + detection).
         self.ptr = PtrEventCoordinator(hass, entry, self)
+        # Operations and account-lifecycle alerts (fork issue 202); the only
+        # owner of ``import_store.alert_state`` changes.
+        self.alerts = AlertManager(self)
         # Keep a login cooldown in the Store so a restart inside it does not
         # try another password login.
         auth_manager.on_cognito_rate_limited = self.note_cognito_rate_limited

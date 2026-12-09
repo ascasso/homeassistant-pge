@@ -8,6 +8,7 @@ from homeassistant.const import CONF_TOKEN
 from homeassistant.const import __version__ as ha_version
 from homeassistant.core import HomeAssistant
 
+from .alert_manager import alert_diagnostics
 from .api_host import public_hostname, resolver_from_client
 from .const import (
     CONF_ACCOUNT_ID,
@@ -121,6 +122,8 @@ async def async_get_config_entry_diagnostics(
             "last_success": coordinator.import_store.bill_pdf_last_success,
             "last_error": coordinator.import_store.bill_pdf_last_error,
         },
+        # Counts, flags, reasons and dates only: no amounts (fork issue 202).
+        "alerts": alert_diagnostics(coordinator.import_store.alert_state),
     }
 
     redacted = async_redact_data(dict(entry.data), TO_REDACT | {"encrypted_bill_id"})
