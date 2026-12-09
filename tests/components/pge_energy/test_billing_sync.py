@@ -65,6 +65,9 @@ def _coordinator(*, include_billing: bool = True) -> MagicMock:
     coord.lifetime_return_kwh = None
     coord.lifetime_payments_usd = None
     coord.lifetime_billed_usd = None
+    # Alert calls (fork issue 202) are covered in test_alert_billing_wiring.py.
+    coord.alerts = MagicMock()
+    coord.alerts.async_flush = AsyncMock()
     return coord
 
 

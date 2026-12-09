@@ -204,6 +204,9 @@ def _sync_coordinator(*, include_billing: bool = True) -> MagicMock:
     coord.net_metering_snapshot = None
     coord.rate_compare_snapshot = None
     coord.lifetime_return_kwh = None
+    # Alert calls (fork issue 202) are covered in test_alert_billing_wiring.py.
+    coord.alerts = MagicMock()
+    coord.alerts.async_flush = AsyncMock()
     return coord
 
 
