@@ -319,7 +319,7 @@ This speculative GraphQL operation was never verified against a live portal and 
 - **Detail ops (best-effort):** Peak Time (`encryptedAccountNumber` + `ptrMockServerDate: ""`; extended v0.9.1 with `peakTimeEvents`, `seasonalDates`, `lastPTRSeason`, `nextPTRSeason`), Renewables (`encryptedServiceAgreementId`), TOD (`encryptedAccountNumber` + `encryptedServiceAgreementId`; extended v0.9.1 with `annualLookBackEarnedCredit`, `offPeakCharges`, `midPeakCharges`, `onPeakCharges`, `planSavings`), Smart Thermostat (`encryptedAccountNumber`), EV Smart Charging (`encryptedAccountNumber`, v0.9.1+), Smart Battery Pilot (`encryptedServiceAgreementId`, v0.9.1+).
 - **Program matching:** status list keyword matching plus `_program_list_lookup` for Smart Charging (`EV_SMART_CHARGING` aliases) and Smart Battery (`SMART_BATTERY_PILOT` aliases). Every program row preserves `is_eligible` from the enrollment status list; per-program eligibility (`*_eligible`) is surfaced as an `is_eligible` attribute on each program binary sensor (PTR, Green Future, TOD, Smart Thermostat, Habitat Support, Smart Charging, Smart Battery) so the panel can distinguish "Eligible" from "Not enrolled".
 - **HA import:** enrollment flags + YTD / on-bill flex earnings; dual-publish mean series for YTD savings. `next_ptr_event_date` sensor exposes the nearest future PTR event from sorted/deduped `peakTimeEvents`. Bill PDF download is opt-in (`download_bill_pdfs`, v0.7+).
-- **Manual window alerts:** PGE has no upcoming-event API, so a window entered with `pge_energy.set_ptr_event` drives `binary_sensor.*_ptr_event_active` and three `pge_energy_alert` events: `ptr_event_starting` 15 minutes before the start, `ptr_event_active` at the start, `ptr_event_ended` at the end. Each carries `entry_id`, `account_key`, `source: manual`, `label`, `start` and `end`, and is sent at most once per window. A timer that is late (a wall-clock step forward, a host suspend) is covered by a 5-minute recheck (fork issue 157), so an alert is at most about 5 minutes late. A warning that would come after the start, or a start that would come after the end, is skipped and logged instead. An instant already past when the window is set, or when Home Assistant starts, gets no alert. Before 0.14.3 the timer callbacks ran in a worker thread and no window alert was sent at all.
+- **Manual window alerts:** PGE has no upcoming-event API, so a window entered with `pge_energy.set_ptr_event` drives `binary_sensor.*_ptr_event_active` and three `pge_energy_alert` events: `ptr_event_starting` 15 minutes before the start, `ptr_event_active` at the start, `ptr_event_ended` at the end. Each carries `entry_id`, `account_key`, `source: manual`, `label`, `start` and `end`, and is sent at most once per window. A timer that is late (a wall-clock step forward, a host suspend) is covered by a 5-minute recheck (fork issue 157), so an alert is at most about 5 minutes late. A warning that would come after the start, or a start that would come after the end, is skipped and logged instead. An instant already past when the window is set, or when Home Assistant starts, gets no alert. Before 0.14.3 the timer callbacks ran in a worker thread and no window alert was sent at all. The operations and account alerts share the same event: see [Alerts](#alerts-pge_energy_alert).
 
 ### Bill PDF REST download (shipped v0.7.0; parsing removed in v0.13.0)
 
@@ -368,6 +368,76 @@ The `tod` block in `pge_energy/accounts` is enriched with:
 - `override_rates` — only valid configured period overrides (positive values)
 - `override_scope` — `"entire_range"` when all four overrides (three periods and Basic) are set, else null
 - `tariff_status` was removed in 0.14 (fork issue 50)
+
+## Alerts (`pge_energy_alert`)
+
+Fork issue 202. `alerts.async_fire_pge_alert` fires the bus event `pge_energy_alert` with `alert_type` plus the payload. When the payload has an `entry_id`, the same alert goes to that entry's **Alerts** event entity through the dispatcher signal `pge_energy_alert_<entry_id>`; the entity shows `event_type` and the payload without `entry_id` and `alert_type`. Its `event_types` are the 14 types in `const.ALERT_TYPES`. A type outside that list still reaches the bus but not the entity (`EventEntity._trigger_event` raises, and the entity drops it at DEBUG).
+
+**No identifiers or server text.** Every payload carries `alert_type`, `entry_id`, `account_key` (the opaque key, not the account number) and `source`, then type-specific fields: fixed categories, dates, amounts, kWh and flags. Never the login email, the account number, a token, an encrypted PGE id, or message text from PGE (`billing_last_error`, `Last API error` and `Sync last error` keep that text; no alert copies it). Alert log lines name only the alert type, a bill date and the first 8 characters of the entry id.
+
+Formats: `since`, `last_success` and the stored `last_alert_at` are UTC ISO timestamps (`2026-07-22T19:04:00.123456+00:00`). Dates are `YYYY-MM-DD`: a `billDetails` date (Pacific midnight on the wire) is its Pacific date, and a date-only portal value (`billInfo.dueDate` `07/30/2026`, which `billing_api._parse_date` reads as midnight UTC) keeps its calendar date (`alert_lifecycle.portal_date`). Amounts are USD, compared and sent as whole cents (`to_cents`, half away from zero), so `150.25`, never `150.2500001`.
+
+| `alert_type` | `source` | Fields | Sent by |
+| --- | --- | --- | --- |
+| `auth_failed` | `login` | `reason` (`password_rejected`, `auth`, `mfa_unsupported`), `since` | `PGECoordinator._request_reauth` (every reauth request, including each poll while the password stays rejected) and the two MFA branches; once per streak |
+| `auth_recovered` | `login` | `since` | The poll-start login succeeded and `auth_manager.password_rejected` is False, after `auth_failed` |
+| `sync_failed` | `poll` | `reason`, `failed_polls`, `since`, `last_success` (`freshness.last_successful_update`, or null) | `note_poll_failed` at the `SYNC_FAILURE_ALERT_POLLS` (3) failed poll in a row; once per streak |
+| `sync_recovered` | `poll` | `since`, `failed_polls` (the streak's final count) | `note_poll_succeeded` at the final `return` of a poll that ran (partial polls included), after `sync_failed` |
+| `billing_sync_failed` | `billing` | `reason`, `failed_syncs`, `since`, `last_success` (`billing_freshness.last_success`, or null) | The billing sync's `except`, at the `BILLING_FAILURE_ALERT_SYNCS` (3) failed sync in a row |
+| `billing_sync_recovered` | `billing` | `since`, `failed_syncs` | After the success block's Store save, after `billing_sync_failed` |
+| `new_bill` | `billing` | `bill_date` (the bill's key: `bill_date`, else `period_end`), `period_start`, `period_end`, `amount` (`bill.amount_due`), `kwh`, `due_date` (`bill.due_date`, else `billInfo.dueDate`) | `note_account_snapshot` |
+| `amount_due_changed` | `billing` | `amount_due`, `previous_amount_due`, `due_date`, `previous_due_date`, `cause` | `note_account_snapshot` |
+| `autopay_changed` | `billing` | `enrolled`, `previous` | `note_account_snapshot` |
+| `program_enrollment_changed` | `billing` | `program` (a name in `const.ALERT_PROGRAMS`), `enrolled`, `previous` | `note_programs`, one alert per program |
+| `ptr_event_detected` | `graphql` | `event_date`, `event_earned_credit` | PTR detection ([Programs](#programs)) |
+| `ptr_event_starting`, `ptr_event_active`, `ptr_event_ended` | `manual` | `label`, `start`, `end` | The manual window timers ([Programs](#programs)) |
+
+**Reason categories** (`const.ALERT_REASONS`), from the exception class (`alert_manager.alert_reason`), never its text: `password_rejected` (`PGEPasswordRejectedError`), `mfa_unsupported`, `login_challenge` (CAPTCHA), `token_rejected` (the login budget refused a new token), `rate_limited`, `auth` (any other authentication error, or a poll that asked for reauthentication), `connection` (`PGEConnectionError`, aiohttp errors, timeouts), `api` (any other `PGEError`, a 403 included; also a poll whose every correction day failed), `import` (a statistics import that failed or did not run) and `other`. `auth_failed` uses only the first three of its own list (`ALERT_AUTH_REASONS`); anything else counts as `auth`.
+
+**`cause`** of `amount_due_changed`: `new_bill` when the bill moved forward in the same snapshot, also when `new_bill` itself was not sent because the bill is older than 7 days; else `payment` when the last payment date moved forward; else `other`.
+
+Rules (`alert_lifecycle.py`, `alert_manager.py`):
+
+- **Baseline.** With no stored baseline, the first live account snapshot and the first live programs snapshot become the baselines and nothing is sent. A snapshot rehydrated from the Store is never compared. So installing, or upgrading from a version without `alert_state`, announces nothing already on the account.
+- **`None` never fires** and never replaces a known value (PGE drops fields at times). A value that appears where the baseline had `None` is stored with no alert.
+- **Bills.** The baseline keeps the bill's `bill_date` and its `period_end` as two members. A bill is compared on `bill_date` when both sides have one, else on `period_end` when both have one, else not at all. When the compared member is newer, both members are replaced by the snapshot's; otherwise each only moves forward. `new_bill` is sent when the bill moved forward and its key is at most `NEW_BILL_MAX_AGE_DAYS` (7) days old; an older one moves the baseline with one INFO line. A key more than `NEW_BILL_MAX_FUTURE_DAYS` (2) days after today (Pacific) is ignored, with no alert and no baseline move, so one bad date cannot block later bills.
+- **Amount due and due date** compare in whole cents and as dates; either changing sends one `amount_due_changed`. An older last payment date never moves the baseline back.
+- **Auto Pay** has one source (`getAccountDetailList`), so a flip is sent at once.
+- **Programs.** `*_enrolled` comes from the program list and is corrected only when a best-effort detail request succeeds, so one sync can show a flip that is not real. The first sync that shows a flip stores it in `program_candidates`; the next sync sends it when it shows the same value, drops it when it shows the baseline value, and leaves it when the value is `None`. Eligibility and paperless are not compared.
+- **Streaks.** Each failed poll or billing sync adds one; a poll that returns normally, or a billing sync that succeeds, ends its streak. The auth count grows at most once per asyncio task, so the two reauth requests one poll can make count once (every Home Assistant poll runs in its own task). A CAPTCHA counts as a failed poll with `reason: login_challenge`. MFA counts both an auth failure and a failed poll. A poll that did no network work (retired coordinator, refresh deferred by the reload breaker, dead backfill released) counts as neither.
+- **Billing import off** drops both baselines, the program candidates and the billing streak with no alert, at setup and at the billing sync's early return, so turning it back on starts from a new baseline.
+- **Persist before fire.** `AlertManager.async_flush` saves the Store first and then fires: an alert is sent at most once. See `docs/ARCHITECTURE.md`, Alerts.
+
+Known limits:
+
+- One poll can send `auth_recovered` and then `auth_failed`: the poll-start login works and a later renewal in the same poll fails.
+- An exception that escapes the poll outside its soft-fail paths counts no usage failure.
+- The Failed days sensor updates at the next listener update, not at the moment a backfill completes a day.
+- A baseline holding only a bill's `period_end`, followed by a new bill with only a `bill_date`, has nothing to compare: the new values are stored without an alert.
+- A crash between the Store save and the fire loses that one alert (the same at-most-once trade-off as PTR detection). When the save times out on a stalled write, the alert is sent while the write is still queued, so a restart before it lands sends the alert again.
+
+### Import Store field `alert_state`
+
+`ImportStoreData.alert_state` (`alert_state.AlertState`); only `alert_manager.AlertManager` changes it, and entities, repairs and diagnostics read it.
+
+- `usage`, `billing`, `auth`: a failure streak each, `{count, since, reason, alerted}`. `alerted` means the `*_failed` alert was sent for this streak; `auth.count` is the Reauthentication required attribute `consecutive_auth_failures`.
+- `account_baseline`: `{bill_date, bill_period_end, amount_due_cents, due_date, last_payment_date, autopay}`, or null before the first live snapshot.
+- `programs_baseline`: program name to enrollment bool, or null before the first live snapshot.
+- `program_candidates`: program name to an unconfirmed enrollment value.
+- `last_alert_type`, `last_alert_at`: the newest alert queued.
+
+Load rules (`AlertState.from_dict`): a Store without the key, or a value that is not an object, loads the default (no baseline, no streak). A wrongly typed or malformed member loads its default: a count that is not a non-negative integer is 0, a `since` that is not an aware ISO timestamp and a `reason` outside the categories are null, `alerted` that is not a bool is false, a date is stored as `YYYY-MM-DD` or null, cents must be an integer, and program maps keep only known names with a bool. Unknown keys are dropped. The change is additive, with no schema bump.
+
+A checkpoint reset (`reset_import_checkpoint`) keeps the field: it is not in `IMPORT_PROGRESS_FIELDS`, because a reset must not send `new_bill` again or reopen a streak. Entry removal deletes it with the rest of the import Store. Download diagnostics show an `alerts` block with the streaks, the open problems, the stored dates and flags and the last alert, but no amounts.
+
+### Repairs
+
+Two warnings in Home Assistant's issue registry, `is_fixable=False`, `is_persistent=False`, one per entry and cause (`issues.py`, texts in `translations/en.json` under `issues`; the only placeholder is the entry title):
+
+- `sync_stalled_<entry_id>`: `sync_failed` was sent, the streak began at least `SYNC_STALLED_REPAIR_HOURS` (72) ago, and its latest reason is neither an auth reason (Home Assistant's reauth repair covers those) nor `login_challenge`.
+- `login_challenge_<entry_id>`: the latest failed poll met a CAPTCHA (`usage.count > 0` and `usage.reason == "login_challenge"`). Home Assistant opens no reauth for a CAPTCHA, and a new password would not help.
+
+Both are re-evaluated after every flush that changed the alert state, created again by `async_load_store` (Home Assistant forgets a non-persistent issue at restart), and deleted by a successful unload and by entry removal.
 
 ## Panel websocket API (`/pge`)
 
