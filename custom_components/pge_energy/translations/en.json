@@ -195,7 +195,8 @@
       "next_ptr_event_date": { "name": "Next PTR event date" },
       "ptr_event_start": { "name": "PTR event start" },
       "ptr_event_end": { "name": "PTR event end" },
-      "net_metering": { "name": "Net metering" }
+      "net_metering": { "name": "Net metering" },
+      "failed_days": { "name": "Failed days" }
     },
     "binary_sensor": {
       "autopay": { "name": "Auto Pay" },
@@ -208,7 +209,34 @@
       "program_smart_charging": { "name": "EV Smart Charging" },
       "program_smart_battery": { "name": "Smart Battery Pilot" },
       "ptr_event_active": { "name": "PTR event active" },
-      "ptr_event_detected": { "name": "PTR event detected" }
+      "ptr_event_detected": { "name": "PTR event detected" },
+      "sync_problem": { "name": "Sync problem" },
+      "reauth_required": { "name": "Reauthentication required" }
+    },
+    "event": {
+      "alerts": {
+        "name": "Alerts",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "auth_failed": "Authentication failed",
+              "auth_recovered": "Authentication recovered",
+              "sync_failed": "Sync failed",
+              "sync_recovered": "Sync recovered",
+              "billing_sync_failed": "Billing sync failed",
+              "billing_sync_recovered": "Billing sync recovered",
+              "new_bill": "New bill",
+              "amount_due_changed": "Amount due changed",
+              "autopay_changed": "Auto Pay changed",
+              "program_enrollment_changed": "Program enrollment changed",
+              "ptr_event_detected": "PTR event detected",
+              "ptr_event_starting": "PTR event starting",
+              "ptr_event_active": "PTR event active",
+              "ptr_event_ended": "PTR event ended"
+            }
+          }
+        }
+      }
     }
   }
 }

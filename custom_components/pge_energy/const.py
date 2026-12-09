@@ -3,7 +3,7 @@ from enum import StrEnum
 
 DOMAIN = "pge_energy"
 VERSION = "0.14.4"
-PLATFORMS = ["sensor", "binary_sensor"]
+PLATFORMS = ["sensor", "binary_sensor", "event"]
 
 # Custom panel (registered once per HA instance, not per entry).
 # Default title/icon; Configure → Panel can hide the sidebar link or change chrome.
@@ -283,6 +283,10 @@ ENTITY_UNIQUE_PTR_EVENT_DETECTED = "ptr_event_detected"
 ENTITY_UNIQUE_PTR_EVENT_START = "ptr_event_start"
 ENTITY_UNIQUE_PTR_EVENT_END = "ptr_event_end"
 
+# Alert summary entities (fork issue 202): created whatever the options.
+ENTITY_UNIQUE_FAILED_DAYS = "failed_days"
+ENTITY_UNIQUE_ALERTS = "alerts"
+
 # Billing / programs binary sensor entity unique-id suffixes.
 BINARY_UNIQUE_AUTOPAY = "autopay"
 BINARY_UNIQUE_PAPERLESS_BILL = "paperless_bill"
@@ -293,6 +297,8 @@ BINARY_UNIQUE_PROGRAM_SMART_THERMOSTAT = "program_smart_thermostat"
 BINARY_UNIQUE_PROGRAM_HABITAT_SUPPORT = "program_habitat_support"
 BINARY_UNIQUE_PROGRAM_SMART_CHARGING = "program_smart_charging"
 BINARY_UNIQUE_PROGRAM_SMART_BATTERY = "program_smart_battery"
+BINARY_UNIQUE_SYNC_PROBLEM = "sync_problem"
+BINARY_UNIQUE_REAUTH_REQUIRED = "reauth_required"
 
 SYNC_STATUS_IDLE = "idle"
 SYNC_STATUS_REFRESHING = "refreshing"

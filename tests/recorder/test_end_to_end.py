@@ -71,6 +71,7 @@ from pytest_homeassistant_custom_component.components.recorder.common import (
 )
 
 import custom_components.pge_energy as pge_init
+from custom_components.pge_energy import alerts as pge_alerts
 from custom_components.pge_energy import api_host, backfill
 from custom_components.pge_energy import store as store_module
 from custom_components.pge_energy.auth import generate_stable_account_key
@@ -553,10 +554,61 @@ async def test_entities_show_the_synced_values(e2e: EndToEnd) -> None:
     # current statement, then the one before it, from the payment history.
     assert _panel_statements(e2e.hass)[:2] == FIXTURE_LAST_TWO_STATEMENTS
 
+    # The alert summary entities (fork issue 202): healthy after a clean sync.
+    assert e2e.state("binary_sensor", "sync_problem").state == "off"
+    assert e2e.state("binary_sensor", "reauth_required").state == "off"
+    assert e2e.state("binary_sensor", "reauth_required").attributes["consecutive_auth_failures"] == 0
+    failed_days = e2e.state("sensor", "failed_days")
+    assert failed_days.state == "0"
+    assert failed_days.attributes["dates"] == []
+    assert "state_class" not in failed_days.attributes
+    assert e2e.state("event", "alerts").state == "unknown"
+
     store = e2e.coordinator.import_store
     assert sorted(store.completed_local_dates) == [d.isoformat() for d in DAILY_DAYS + HOURLY_DAYS]
     assert store.failed_local_dates == []
     assert store.target_start is None
+
+
+async def test_alert_entities_follow_the_alert_state_and_alerts(e2e: EndToEnd) -> None:
+    hass = e2e.hass
+    alert_state = e2e.coordinator.import_store.alert_state
+    alert_state.billing.count = 3
+    alert_state.billing.since = "2026-07-22T10:00:00+00:00"
+    alert_state.billing.reason = "api"
+    alert_state.billing.alerted = True
+    e2e.coordinator.import_store.failed_local_dates.append("2026-07-21")
+    e2e.coordinator.async_update_listeners()
+    await hass.async_block_till_done()
+
+    problem = e2e.state("binary_sensor", "sync_problem")
+    assert problem.state == "on"
+    assert problem.attributes["reasons"] == ["billing_sync"]
+    assert problem.attributes["billing_failed_syncs"] == 3
+    assert e2e.state("binary_sensor", "reauth_required").state == "off"
+    failed_days = e2e.state("sensor", "failed_days")
+    assert failed_days.state == "1"
+    assert failed_days.attributes["newest"] == "2026-07-21"
+
+    # Another entry's alert does not reach this entry's entity; its own does.
+    pge_alerts.async_fire_pge_alert(hass, "new_bill", entry_id="another-entry", source="billing", amount=1)
+    await hass.async_block_till_done()
+    assert e2e.state("event", "alerts").state == "unknown"
+    pge_alerts.async_fire_pge_alert(
+        hass, "new_bill", entry_id=e2e.entry.entry_id, account_key=ACCOUNT_KEY, source="billing", amount=300.13
+    )
+    await hass.async_block_till_done()
+    alert = e2e.state("event", "alerts")
+    assert alert.attributes["event_type"] == "new_bill"
+    assert alert.attributes["amount"] == 300.13
+    assert "entry_id" not in alert.attributes
+
+    alert_state.billing.count = 0
+    alert_state.billing.alerted = False
+    e2e.coordinator.import_store.failed_local_dates.remove("2026-07-21")
+    e2e.coordinator.async_update_listeners()
+    await hass.async_block_till_done()
+    assert e2e.state("binary_sensor", "sync_problem").state == "off"
 
 
 async def test_statistics_are_imported_on_external_ids_only(e2e: EndToEnd) -> None:

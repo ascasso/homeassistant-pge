@@ -55,6 +55,7 @@ from .const import (
     ENTITY_UNIQUE_EST_CURRENT_CHARGES,
     ENTITY_UNIQUE_EST_NEXT_BILL_MAX,
     ENTITY_UNIQUE_EST_NEXT_BILL_MIN,
+    ENTITY_UNIQUE_FAILED_DAYS,
     ENTITY_UNIQUE_HOURLY_COMPENSATION,
     ENTITY_UNIQUE_HOURLY_COST,
     ENTITY_UNIQUE_HOURLY_ENERGY,
@@ -214,6 +215,7 @@ async def async_setup_entry(
         PGESyncEtaSensor(coordinator, account_key),
         PGESyncDetailSensor(coordinator, account_key),
         PGESyncErrorSensor(coordinator, account_key),
+        PGEFailedDaysSensor(coordinator, account_key),
     ]
     if bool(get_entry_option(entry, CONF_INCLUDE_DIAGNOSTICS, DEFAULT_INCLUDE_DIAGNOSTICS)):
         entities.extend(
@@ -883,6 +885,49 @@ class PGESyncErrorSensor(PGEBaseEntity, SensorEntity):
     @property
     def native_value(self) -> str | None:
         return self.coordinator.sync_progress.error
+
+
+# Newest failed dates listed in the Failed days attributes.
+FAILED_DAYS_LISTED = 31
+
+
+class PGEFailedDaysSensor(PGEBaseEntity, SensorEntity):
+    """How many Pacific days are on the failed list (fork issue 202).
+
+    No device class and no state class, so it records no statistics. The
+    list is the import Store's ``failed_local_dates``, a short list of ISO
+    dates, so reading it on every state write is cheap. Publication lag puts
+    recent days on it for a while; an automation that wants only a long
+    outage reads ``oldest``.
+    """
+
+    _attr_translation_key = "failed_days"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_unique_id: str
+
+    def __init__(self, coordinator: PGECoordinator, account_key: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{account_key}_{ENTITY_UNIQUE_FAILED_DAYS}"
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    def _dates(self) -> list[str]:
+        return sorted({iso for iso in self.coordinator.import_store.failed_local_dates if isinstance(iso, str)})
+
+    @property
+    def native_value(self) -> int:
+        return len(self._dates())
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        dates = self._dates()
+        return {
+            "dates": dates[-FAILED_DAYS_LISTED:],
+            "oldest": dates[0] if dates else None,
+            "newest": dates[-1] if dates else None,
+        }
 
 
 # ---------------------------------------------------------------------------
