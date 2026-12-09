@@ -3,11 +3,22 @@
 Runs after a successful usage import on every poll and during Manual sync. It
 never re-raises: any failure is recorded as ``billing_last_error`` so a billing
 hiccup can never fail the usage poll.
+
+Alerts (fork issue 202): the sync reports to ``coordinator.alerts`` only what
+it fetched live in this run (never a snapshot rehydrated from the Store),
+flushes right after the account and programs notes because the run saves the
+Store again before it ends, and flushes once more in a ``finally`` for its run
+at the end of a backfill job, which is not inside a poll. Every alert call
+goes through ``_note_alert`` or ``_async_flush_alerts``, so nothing the alert
+code raises can reach the sync's ``except`` (``billing_last_error``) or the
+poll.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -60,6 +71,29 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 
+def _note_alert(name: str, note: Callable[[], None]) -> None:
+    """Run one ``coordinator.alerts`` note; nothing it raises reaches the sync.
+
+    The notes never raise by contract. This guard keeps an alert failure out
+    of the sync's ``except`` (which would record it as ``billing_last_error``)
+    even if that ever changes.
+    """
+    try:
+        note()
+    except Exception as err:  # noqa: BLE001 - alerts must never change the billing outcome
+        _LOGGER.debug("PGE alert %s failed in the billing sync: %s", name, type(err).__name__)
+
+
+async def _async_flush_alerts(coordinator: PGECoordinator) -> None:
+    """Save and send the queued alerts; only a cancellation leaves this."""
+    try:
+        await coordinator.alerts.async_flush()
+    except asyncio.CancelledError:
+        raise
+    except Exception as err:  # noqa: BLE001 - alerts must never change the billing outcome
+        _LOGGER.debug("PGE alert flush failed in the billing sync: %s", type(err).__name__)
+
+
 def _set_phase(coordinator: PGECoordinator, phase: str, message: str) -> None:
     """Update the live sync snapshot phase/message when a job is tracked."""
     if not coordinator.sync_job_in_progress:
@@ -77,6 +111,10 @@ async def async_run_billing_sync(
     """Fetch account snapshot, ledger history, and programs; dual-publish stats."""
     entry = coordinator.entry
     if not bool(get_entry_option(entry, CONF_INCLUDE_BILLING, DEFAULT_INCLUDE_BILLING)):
+        # Billing import is off: forget the lifecycle baselines, so turning it
+        # back on starts from a new baseline instead of months of changes.
+        _note_alert("drop_lifecycle_baseline", lambda: coordinator.alerts.drop_lifecycle_baseline())
+        await _async_flush_alerts(coordinator)
         return
 
     account_key = coordinator.account_key
@@ -100,6 +138,10 @@ async def async_run_billing_sync(
         )
         coordinator.persist_auth_to_entry()
         coordinator.account_snapshot = snapshot
+        # Live snapshot only. Flush before anything below saves the Store, so
+        # a moved baseline never reaches the disk with its alert unsent.
+        _note_alert("note_account_snapshot", lambda: coordinator.alerts.note_account_snapshot(snapshot))
+        await _async_flush_alerts(coordinator)
         index_bill_from_snapshot(store, snapshot)
         # Statement dates for the panel's Last cycle preset (fork issue 189).
         record_statement_from_snapshot(store, snapshot)
@@ -147,6 +189,9 @@ async def async_run_billing_sync(
                 encrypted_sa_id,
             )
             coordinator.programs_snapshot = programs
+            # Live snapshot only; flushed before PTR detection saves the Store.
+            _note_alert("note_programs", lambda: coordinator.alerts.note_programs(programs))
+            await _async_flush_alerts(coordinator)
             await async_import_programs_metrics(hass, account_key, account_id, programs, datetime.now(UTC))
             await _async_check_ptr_detection(coordinator, programs)
         else:
@@ -190,6 +235,9 @@ async def async_run_billing_sync(
         # Persist account/programs/tracker so cold-boot soft-fail keeps sensors warm.
         _persist_warm_snapshots(coordinator, store)
         await coordinator.async_save_store()
+        # After the save: a TimeoutError from it lands in the ``except``, which
+        # notes the failure, so one run never notes a success and a failure.
+        _note_alert("note_billing_succeeded", lambda: coordinator.alerts.note_billing_succeeded())
     except Exception as exc:  # noqa: BLE001 - billing is soft-fail by design
         message = str(exc)
         _LOGGER.warning("Billing sync soft-failed for %s: %s", account_key[:8], message)
@@ -205,6 +253,15 @@ async def async_run_billing_sync(
             await coordinator.async_save_store()
         except Exception:  # pragma: no cover - store failure is non-fatal
             _LOGGER.debug("Failed to persist billing_last_error", exc_info=True)
+        # After this save, so no Store write sits between the note and the
+        # flush below. The exception class gives the category; the message
+        # (``billing_last_error``) never goes into an alert.
+        failure = exc
+        _note_alert("note_billing_failed", lambda: coordinator.alerts.note_billing_failed(failure))
+    finally:
+        # Sends what this run queued; its run at the end of a backfill job is
+        # not inside a poll, whose own ``finally`` would flush.
+        await _async_flush_alerts(coordinator)
 
 
 async def _async_check_ptr_detection(coordinator: PGECoordinator, programs: Any) -> None:
