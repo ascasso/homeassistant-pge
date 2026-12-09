@@ -1054,11 +1054,23 @@ async def test_pge_api_429_at_login_names_the_pge_api(hosts: Any, caplog: pytest
     _retain(coord)
 
     cognito = AsyncMock(return_value={"IdToken": ID_TOKEN, "RefreshToken": "synthetic-refresh"})
-    with patch.object(portal_auth, "_cognito_password_auth", cognito):
+    # A polling interval shorter than the 60-second cooldown, so the poll is
+    # always deferred and its log line is always checked. With the real sync
+    # clock the line appeared only in the minute before a slot, and the test
+    # failed only then (fork issue 204).
+    with (
+        patch.object(portal_auth, "_cognito_password_auth", cognito),
+        patch(
+            "custom_components.pge_energy.coordinator.resolve_polling_timedelta",
+            return_value=timedelta(seconds=30),
+        ),
+    ):
         await _poll(coord)
 
     assert (coord._last_api_error or "").startswith("PGE API rate limited:")
     assert "after a PGE API rate limit" in caplog.text
+    assert "Deferring next PGE poll for the login cooldown" in caplog.text
+    assert coord.update_interval is not None and coord.update_interval > timedelta(seconds=30)
     assert "Cognito" not in caplog.text
     assert EMAIL not in caplog.text
 

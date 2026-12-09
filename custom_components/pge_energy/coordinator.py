@@ -300,7 +300,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.tod = TodPricingCoordinator(hass, entry, self)
         # Peak Time Rebate event coordinator (manual schedule + detection).
         self.ptr = PtrEventCoordinator(hass, entry, self)
-        # Keep a Cognito cooldown in the Store so a restart inside it does not
+        # Keep a login cooldown in the Store so a restart inside it does not
         # try another password login.
         auth_manager.on_cognito_rate_limited = self.note_cognito_rate_limited
         # Write a password reject to the entry as soon as it is known. The
@@ -1078,7 +1078,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.hass.config_entries.async_update_entry(self.entry, data=merged)
 
     def note_cognito_rate_limited(self, until: datetime) -> None:
-        """Record a Cognito cooldown in the Store; the save runs in the background.
+        """Record a login cooldown (Cognito or PGE API) in the Store; the save runs in the background.
 
         Called from inside the login path, so it never raises and never waits.
         """
@@ -1094,7 +1094,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         except Exception as exc:  # noqa: BLE001 - e.g. Home Assistant shutting down
             save.close()
-            _LOGGER.debug("PGE Cognito cooldown save not scheduled: %s", exc)
+            _LOGGER.debug("PGE login cooldown save not scheduled: %s", exc)
 
     async def _async_save_cognito_rate_limit(self) -> None:
         if self._retired:
@@ -1102,16 +1102,16 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             await self.async_save_store(critical=False)
         except Exception as exc:  # noqa: BLE001 - losing it costs at most one login after a restart
-            _LOGGER.debug("PGE Cognito cooldown save failed: %s", exc)
+            _LOGGER.debug("PGE login cooldown save failed: %s", exc)
 
     def restore_cognito_rate_limit(self) -> None:
-        """Re-apply a Cognito cooldown saved before a restart, when it is still running."""
+        """Re-apply a login cooldown saved before a restart, when it is still running."""
         until = _parse_store_dt(self._import_store.cognito_rate_limit_until)
         if until is None or until.tzinfo is None:
             self._import_store.cognito_rate_limit_until = None
             return
         if self.auth_manager.restore_cognito_rate_limit_until(until):
-            _LOGGER.info("PGE Cognito cooldown restored until %s", until.isoformat())
+            _LOGGER.info("PGE login cooldown restored until %s", until.isoformat())
             return
         self._import_store.cognito_rate_limit_until = None
 
@@ -1313,7 +1313,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
     def _apply_post_poll_update_interval(self) -> None:
-        """Prefer configured schedule, catch-up, or Cognito cooldown — whichever is later."""
+        """Prefer configured schedule, catch-up, or login cooldown — whichever is later."""
         cognito_remaining = self.auth_manager.cognito_rate_limit_remaining_seconds()
         if self._catchup_retry and not self._refresh_job_active:
             base = timedelta(hours=CATCHUP_RETRY_HOURS)
@@ -1329,8 +1329,12 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if cooldown > base:
                 self.update_interval = cooldown
                 base = cooldown
+                # A login cooldown, set by Cognito or by the PGE API (fork
+                # issues 113 and 125). The stored cooldown does not keep which
+                # one, so this line names neither; the WARNING that started it
+                # did (fork issue 204).
                 _LOGGER.info(
-                    "Deferring next PGE poll for Cognito cooldown (%.0fs)",
+                    "Deferring next PGE poll for the login cooldown (%.0fs)",
                     cognito_remaining,
                 )
         elif self._catchup_retry and not self._refresh_job_active:
