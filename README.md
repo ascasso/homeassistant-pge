@@ -702,14 +702,92 @@ Binary sensors show enrollment in Auto Pay, Paperless bill, Peak Time Rebates, G
 
 The estimate sensors are PGE's projection (`getEnergyTrackerData`) and will not tie out against sums of imported hourly intervals; they stay `unknown` until PGE reports `detailsAvailable`.
 
-### Peak Time Rebate windows and alerts
+### Alerts for automations
 
-PGE has no API for upcoming Peak Time Rebate events, so a window is entered by hand with `pge_energy.set_ptr_event` (a start and end 1 to 8 hours apart, and an optional label). **PTR event start** and **PTR event end** show the window and **PTR event active** is on during it; these three exist even with billing import off. The integration fires `pge_energy_alert` events that automations can trigger on, each with an `alert_type`, `entry_id` and `account_key`:
+Each alert is a `pge_energy_alert` event on the Home Assistant event bus. The same alert also shows on the account's **Alerts** event entity (`event.pge_<account_number>_alerts`), so it lands in the logbook and in history, where bus events never appear. Every alert carries `alert_type`, `entry_id`, `account_key` and `source`. The Alerts entity shows the type as `event_type` and the rest of the payload as attributes, without `entry_id`. No alert carries the account number, the login email, a token, an encrypted PGE id, or text from PGE's servers: a failure is described by a fixed `reason` category. The integration sends no notifications itself; automations decide what to do with the alerts.
 
-- `ptr_event_starting` 15 minutes before the window, `ptr_event_active` at its start, and `ptr_event_ended` at its end, each once per window, with `source: manual`, `label`, `start` and `end`. An alert whose time has already passed when the window is set or Home Assistant starts is not sent.
-- `ptr_event_detected` when PGE lists a new event date (billing import on), with `source: graphql`, `event_date` and `event_earned_credit`.
+| `alert_type` | Sent when | Payload besides `entry_id`, `account_key`, `source` |
+| --- | --- | --- |
+| `auth_failed` | The integration asks for new credentials: PGE rejected the stored password (polls go on with the refresh credential), a poll failed with an authentication error, or MFA blocks the login. At once, then not again until `auth_recovered`. `source: login` | `reason` (`password_rejected`, `auth` or `mfa_unsupported`), `since` |
+| `auth_recovered` | A poll's login works again, with PGE no longer rejecting the stored password, after `auth_failed` was sent. `source: login` | `since` (start of the failure run) |
+| `sync_failed` | The third usage poll in a row failed. Once per failure run. `source: poll` | `reason`, `failed_polls`, `since` (first failed poll), `last_success` (last clean poll) |
+| `sync_recovered` | A poll that ran returns normally after `sync_failed` was sent; a poll with some failed days counts. `source: poll` | `since`, `failed_polls` |
+| `billing_sync_failed` | The third billing sync in a row failed. Once per failure run. `source: billing` | `reason`, `failed_syncs`, `since`, `last_success` |
+| `billing_sync_recovered` | A billing sync succeeds after `billing_sync_failed` was sent. `source: billing` | `since`, `failed_syncs` |
+| `new_bill` | PGE shows a newer bill than the last one seen, dated no more than 7 days ago. `source: billing` | `bill_date`, `period_start`, `period_end`, `amount`, `kwh`, `due_date` |
+| `amount_due_changed` | The amount due (to the cent) or the due date changed. `source: billing` | `amount_due`, `previous_amount_due`, `due_date`, `previous_due_date`, `cause` (`new_bill`, `payment` or `other`) |
+| `autopay_changed` | Auto Pay enrollment flipped. `source: billing` | `enrolled`, `previous` |
+| `program_enrollment_changed` | A program's enrollment flipped and the next billing sync showed the same. One alert per program. `source: billing` | `program` (`peak_time_rebates`, `time_of_day`, `green_future`, `smart_thermostat`, `habitat_support`, `smart_charging` or `smart_battery`), `enrolled`, `previous` |
+| `ptr_event_detected` | PGE lists a new Peak Time Rebate event date. `source: graphql` | `event_date`, `event_earned_credit` |
+| `ptr_event_starting`, `ptr_event_active`, `ptr_event_ended` | 15 minutes before, at the start of, and at the end of a Peak Time Rebate window set by hand, each once per window. `source: manual` | `label`, `start`, `end` |
 
-The integration sends no notifications itself; automations decide what to do with these events.
+Rules:
+
+- **Nothing that is already there is announced.** The first billing sync after installing, or after upgrading from a version without these alerts, records the current bill, amount due, Auto Pay and program enrollment as the baseline and sends nothing. Turning **Import billing & programs** off forgets that baseline, so turning it back on starts from a new one instead of sending months of changes at once.
+- **Thresholds.** `sync_failed` comes with the third failed usage poll in a row and `billing_sync_failed` with the third failed billing sync in a row, so a single failed poll sends nothing. At the default 4-hour polling that is 8 hours after the first failed poll; a manual refresh counts as a poll. `auth_failed` comes at once, together with Home Assistant's own reauthentication prompt. One authentication outage can send both `auth_failed` and, at the third poll, `sync_failed` with `reason: auth`; filter on `reason` to keep one.
+- **Recovery.** `auth_recovered`, `sync_recovered` and `billing_sync_recovered` come only after their failure alert was sent, so an automation can dismiss the notification it raised.
+- **Each alert once.** The integration saves the alert state before it sends an alert, so a restart or reload does not repeat one. A reload also takes back a change that was noted but not sent yet, and the next sync sends it. Two rare cases remain: a crash between that save and the send loses the alert, and when the storage write stalls the alert is sent while the write is still queued, so a restart before the write lands sends it again.
+- **Billing alerts need billing import.** `new_bill`, `amount_due_changed`, `autopay_changed`, `program_enrollment_changed`, `ptr_event_detected` and the billing sync alerts come only with **Import billing & programs** on. Program alerts also need the premise and service ids PGE returns with the account.
+- **`new_bill`.** Bills are compared by bill date, or by period end when PGE leaves the bill date out. A bill first seen more than 7 days after its date (for example after Home Assistant was off for a week) is recorded without an alert; `amount_due_changed` still says `cause: new_bill`. A bill dated more than 2 days ahead is ignored until that date comes closer.
+- **`cause`** of `amount_due_changed` is `new_bill` when the bill moved forward in the same sync, `payment` when the last payment date moved forward, and `other` otherwise.
+- **Failure reasons** are `auth`, `password_rejected`, `mfa_unsupported`, `login_challenge` (a CAPTCHA), `rate_limited`, `token_rejected`, `connection`, `api`, `import` and `other`.
+- **Peak Time Rebate.** PGE has no API for upcoming events, so a window is entered by hand with `pge_energy.set_ptr_event` (a start and end 1 to 8 hours apart, and an optional label). **PTR event start** and **PTR event end** show the window and **PTR event active** is on during it; these three exist even with billing import off. A window alert whose time has already passed when the window is set or Home Assistant starts is not sent.
+
+There is no due-soon alert. A Home Assistant time trigger on the Due date sensor can do that, but until [fork issue 207](https://github.com/ascasso/homeassistant-pge/issues/207) is fixed that sensor shows the day before the real due date.
+
+The full payload contract and the known limits are in [`docs/DATA_CONTRACT.md`](docs/DATA_CONTRACT.md#alerts-pge_energy_alert).
+
+An automation on the bus event, for a new bill:
+
+```yaml
+triggers:
+  - trigger: event
+    event_type: pge_energy_alert
+    event_data:
+      alert_type: new_bill
+actions:
+  - action: persistent_notification.create
+    data:
+      title: New PGE bill
+      message: >-
+        {{ trigger.event.data.amount }} USD for {{ trigger.event.data.kwh }} kWh,
+        due {{ trigger.event.data.due_date }}
+```
+
+An automation on the Alerts entity, for any failure (replace `<account_number>`):
+
+```yaml
+triggers:
+  - trigger: state
+    entity_id: event.pge_<account_number>_alerts
+    not_from:
+      - unavailable
+      - unknown
+    not_to:
+      - unavailable
+      - unknown
+conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger.to_state.attributes.event_type in
+         ['auth_failed', 'sync_failed', 'billing_sync_failed'] }}
+actions:
+  - action: persistent_notification.create
+    data:
+      title: PGE sync problem
+      message: >-
+        {{ trigger.to_state.attributes.event_type }}:
+        {{ trigger.to_state.attributes.reason }}
+```
+
+The `not_from` and `not_to` lines skip the state changes of a restart or reload, which restore the last alert without sending it again.
+
+Four entities summarize the state for conditions and dashboards; they exist whatever the options, stay available when polls fail, and are listed under [Sensors & statistics](#sensors--statistics): **Alerts**, **Sync problem**, **Reauthentication required** and **Failed days**.
+
+Two repairs (Settings, System, Repairs), both warnings:
+
+- **PGE has not synced for three days**: `sync_failed` was sent, the failures began at least 72 hours ago, and the latest reason is not an authentication one (Home Assistant's own reauthentication repair covers those) and not a CAPTCHA. It lists what to check and goes away when a sync succeeds.
+- **PGE is asking for a CAPTCHA**: the latest failed poll met a CAPTCHA, which the integration cannot answer. It appears at the first such poll and goes away when a sync succeeds or a later failure has another reason.
 
 ### Bill PDFs (opt-in)
 
@@ -773,7 +851,11 @@ Every usage series is available in **both** forms:
 | Latest available interval                  | Newest PGE interval end                                   |
 | Time of Day period / rate                  | Current E-TOU period (`off_peak`/`mid_peak`/`on_peak`) and its rate in USD/kWh. Attributes: `next_transition_at`, `rate_source`, `rate_effective_from`, each period's rate, and the Basic comparison rate |
 | TOD vs Basic savings                       | PGE's own TOD vs Basic savings from `getRateCompare`, in USD; `unknown` until PGE returns it |
-| PTR event start / end, PTR event active (binary) | The manual Peak Time Rebate window; see [Peak Time Rebate windows and alerts](#peak-time-rebate-windows-and-alerts) |
+| PTR event start / end, PTR event active (binary) | The manual Peak Time Rebate window; see [Alerts for automations](#alerts-for-automations) |
+| Alerts (event)                             | The last alert, `event_type` plus its payload as attributes; see [Alerts for automations](#alerts-for-automations) |
+| Sync problem (binary, diagnostic)          | On while `sync_failed`, `billing_sync_failed` or `auth_failed` is open. Attributes: `reasons` (`auth`, `usage_sync`, `billing_sync`), `usage_failed_polls`, `usage_failing_since`, `usage_reason`, `billing_failed_syncs`, `billing_failing_since`, `billing_reason` (the counts grow from the first failure) |
+| Reauthentication required (binary, diagnostic) | On while `auth_failed` is open. Attributes: `reason`, `since`, `consecutive_auth_failures` (at most one per poll), `login_cooldown_until` |
+| Failed days (diagnostic)                   | How many Pacific days are on the failed list. Attributes: `dates` (the newest 31), `oldest`, `newest`. Overnight publication lag puts recent days on it for a while, and a day leaves it when a later download completes it; no statistics |
 | Sync status / Sync progress                | Diagnostic: the state of the current or last sync and its progress |
 | Sync phase / ETA / detail / last error     | Diagnostic, disabled by default                           |
 | Authentication expiration / Last API error | Diagnostic, created when **Include diagnostic sensors** is on, disabled by default |

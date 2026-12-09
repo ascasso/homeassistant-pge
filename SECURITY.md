@@ -57,6 +57,8 @@ The integration cannot answer an MFA or CAPTCHA challenge, so the PGE account mu
 
 `diagnostics.py` redacts tokens, person IDs, account IDs, email, password, refresh credentials, encrypted billing identifiers, and full `encrypted_bill_id` values via `async_redact_data`. Bill PDF diagnostics expose only whether downloads are on, the number of indexed bills, and the last success time and error code; never file contents.
 
+Alerts carry no identifiers (fork issue 202): the `pge_energy_alert` payloads, the attributes of the Alerts, Sync problem, Reauthentication required and Failed days entities, and the `alerts` diagnostics block hold no account number, login email, token, encrypted PGE id, or message text from PGE's servers. A failure is described by a fixed reason category, and the error text stays in `billing_last_error` and the disabled Last API error and Sync last error sensors.
+
 ## Bill PDF files
 
 A bill PDF holds the customer name, service address, account number, usage, and amounts. When **Download bill PDFs** is enabled, statement PDFs are written under `<config>/pge_energy/<account_key>/bills/`, inside the Home Assistant config directory. Home Assistant does not serve that folder over HTTP. Like the rest of the config directory, it is part of Home Assistant backups.

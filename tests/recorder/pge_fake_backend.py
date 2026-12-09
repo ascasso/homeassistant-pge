@@ -21,6 +21,13 @@ synthetic, because ``scripts/scan_secrets.py`` scans this file.
 Usage is generated, not stored: ``hourly_kwh``/``hourly_amount``/``hourly_temp``
 give one value per Pacific hour, and DAILY/MONTHLY rows are sums of those
 hours, so a test can compute every expected number from the same functions.
+
+Switches a test can flip between polls (fork issue 202, the alert test):
+``account_detail`` is the ``getAccountDetailList`` answer (``issue_bill``
+replaces its bill, ``autopay_enrolled`` its Auto Pay flag),
+``time_of_day_enrolled`` sets Time of Day enrollment in the program list and
+in its detail answer, and ``usage_error_status`` makes every
+``GetUsageCompare`` answer that HTTP status.
 """
 
 from __future__ import annotations
@@ -120,6 +127,11 @@ def _utc_z(moment: datetime) -> str:
     return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
+def _pacific_midnight_z(day: date) -> str:
+    """A portal ``billDetails`` date: Pacific midnight as UTC (``2026-07-13T07:00:00.000Z``)."""
+    return _utc_z(datetime(day.year, day.month, day.day, tzinfo=PACIFIC))
+
+
 def _parse_params_time(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
 
@@ -202,8 +214,50 @@ class FakePgeBackend:
             {"eventDate": "2026-07-08", "eventEarnedCredit": 1.85},
         ]
     )
+    # The ``billInfo`` form of ``getAccountDetailList``; mutable between polls.
+    account_detail: dict[str, Any] = field(
+        default_factory=lambda: copy.deepcopy(_load_fixture("billing/get_account_detail_list.json"))
+    )
+    autopay_enrolled: bool = True
+    # Time of Day enrollment, in the status list and in the detail answer
+    # (the detail answer corrects the list, so both must agree).
+    time_of_day_enrolled: bool = False
+    # Set to answer every GetUsageCompare with this HTTP status and a JSON
+    # error body. JSON makes it an application failure, not a dead host, so
+    # the integration does not fail over to apix (which the fake does not serve).
+    usage_error_status: int | None = None
     _issued_id_tokens: set[str] = field(default_factory=set)
     _issued_access_tokens: set[str] = field(default_factory=set)
+
+    # -- switches -------------------------------------------------------------
+
+    def issue_bill(
+        self,
+        *,
+        bill_date: date,
+        period_start: date,
+        period_end: date,
+        amount_due: float,
+        due_date: date,
+        kwh: int,
+    ) -> None:
+        """Replace the current bill and the amount due, as PGE does when a statement closes."""
+        bill_info = self.account_detail["getAccountDetailList"]["accounts"][0]["billInfo"]
+        bill_info["amountDue"] = amount_due
+        # billInfo dates are date-only; billDetails dates are Pacific midnight.
+        bill_info["dueDate"] = due_date.strftime("%m/%d/%Y")
+        details = bill_info["billDetails"]
+        details.update(
+            {
+                "amountDue": amount_due,
+                "totalCurrentCharges": amount_due,
+                "kwh": kwh,
+                "billDate": _pacific_midnight_z(bill_date),
+                "dueDate": _pacific_midnight_z(due_date),
+                "billingPeriodStartDate": _pacific_midnight_z(period_start),
+                "billingPeriodEndDate": _pacific_midnight_z(period_end),
+            }
+        )
 
     # -- installation -------------------------------------------------------
 
@@ -319,6 +373,8 @@ class FakePgeBackend:
         token = auth.removeprefix("Bearer ").strip()
         if token not in self._issued_access_tokens:
             return _text(req, "Unauthorized", status=401)
+        if req.operation == "GetUsageCompare" and self.usage_error_status is not None:
+            return _json(req, {"errors": [{"message": "Internal server error"}]}, status=self.usage_error_status)
         handler = self._graphql_handlers().get(req.operation or "")
         if handler is None:
             return None
@@ -334,14 +390,14 @@ class FakePgeBackend:
             "getAccountDetailList": self._account_detail_list,
             "GetUsageCompare": self._usage,
             "getEnergyTrackerData": lambda _q, _v: {"data": {"getEnergyTrackerData": ENERGY_TRACKER}},
-            "GetProgramsEnrollmentStatusDetails": lambda _q, _v: {
-                "data": _load_fixture("billing/programs_enrollment.json")
-            },
+            "GetProgramsEnrollmentStatusDetails": lambda _q, _v: {"data": self._programs_status()},
             "getPeakTimeRebateEnrollmentDetails": lambda _q, _v: {
                 "data": {"getPeakTimeRebateEnrollmentDetails": {**PTR_DETAIL, "peakTimeEvents": list(self.ptr_events)}}
             },
             "getRenewablesEnrollmentDetails": lambda _q, _v: {"data": {"getRenewablesEnrollmentDetails": RENEWABLES}},
-            "getTimeOfDayEnrollmentDetails": lambda _q, _v: {"data": {"getTimeOfDayEnrollmentDetails": TOD_DETAIL}},
+            "getTimeOfDayEnrollmentDetails": lambda _q, _v: {
+                "data": {"getTimeOfDayEnrollmentDetails": {**TOD_DETAIL, "isEnrolled": self.time_of_day_enrolled}}
+            },
             "getSmartThermostatEnrollmentDetails": lambda _q, _v: {
                 "data": {"getSmartThermostatEnrollmentDetails": {"isEnrolled": False, "cardType": "smart_thermostat"}}
             },
@@ -369,7 +425,9 @@ class FakePgeBackend:
             account["encryptedAccountNumber"] = "<REDACTED>"
             return {"data": page}
         if "billInfo" in query:
-            return {"data": _load_fixture("billing/get_account_detail_list.json")}
+            data = copy.deepcopy(self.account_detail)
+            data["getAccountDetailList"]["accounts"][0]["autoPay"] = {"isEnrolled": self.autopay_enrolled}
+            return {"data": data}
         # Minimal account-switcher form used during discovery.
         return {
             "data": {
@@ -379,6 +437,13 @@ class FakePgeBackend:
                 }
             }
         }
+
+    def _programs_status(self) -> dict[str, Any]:
+        status = copy.deepcopy(_load_fixture("billing/programs_enrollment.json"))
+        for program in status["getProgramsEnrollmentStatusDetails"]["energyShifting"]:
+            if program["programName"] == "TIME_OF_DAY":
+                program["isEnrolled"] = self.time_of_day_enrolled
+        return status
 
     def _usage(self, _query: str, variables: dict[str, Any]) -> dict[str, Any] | None:
         params = variables.get("params") or {}
