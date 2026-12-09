@@ -50,7 +50,7 @@ A new release shows up at the top of the Settings page and under Settings → Sy
 2. Enter PGE **email**, **password**, and **account number** (one entry per account).
 3. The same login can own multiple entries with different account numbers; each login's password is stored in that entry.
 4. **MFA-enabled PGE accounts are not supported** — if PGE requires MFA or CAPTCHA, setup fails closed.
-5. After setup, the first sync downloads history in the background: hourly for the last 365 days, then daily and monthly back to 2019 by default (Configure → Sync settings). The panel's Sync status shows the progress; it can take a while.
+5. After setup, the first sync downloads history in the background: hourly for the last 365 days, then daily and monthly back to 2019 by default (Configure → Sync settings). The panel's sync pill shows the progress (open it for the full Sync and diagnostics view); it can take a while.
 
 The PGE email, password and refresh token are stored unencrypted in Home Assistant's config entry file (`.storage/core.config_entries`), which is part of every Home Assistant backup. Keep backups encrypted and use a PGE password you use nowhere else. The integration cannot answer MFA, so the PGE account must have MFA off, and the password alone opens it. Details: [SECURITY.md](SECURITY.md#credentials-at-rest).
 
@@ -71,7 +71,7 @@ _Usage — hourly kWh bars with a cost series, grid flow for solar accounts, plu
 <p align="center">
   <img src="./assets/readme/panel-analytics.png" width="49%" alt="PGE panel Analytics — weather vs usage scatter and cost intelligence (values redacted)">
   <img src="./assets/readme/panel-billing.png" width="49%" alt="PGE panel Billing — balance, statement, lifetime totals, bill PDF link, programs (values redacted)">
-  <br><em>Analytics — weather vs usage and cost intelligence · Billing — balance, statements, bill PDFs, programs.</em>
+  <br><em>Analytics — weather vs usage and cost intelligence · Billing — balance, statements, billed vs paid, bill PDFs.</em>
 </p>
 
 ---
@@ -86,15 +86,15 @@ _Usage — hourly kWh bars with a cost series, grid flow for solar accounts, plu
 
 ![Time of Day pricing hub — period KPIs, schedule grid, usage by period, TOD vs Basic estimate](./assets/readme/tod-hub.svg)
 
-- **Billing & programs** sensors — balance, amount due, statements, lifetime totals, autopay/paperless/PTR/Green Future/Time-of-Day enrollment, and PGE's open-cycle estimates.
+- **Billing & programs** sensors — balance, amount due, statements, lifetime totals, Auto Pay, Paperless and program enrollment (Peak Time Rebates, Green Future, Time of Day, and more), and PGE's open-cycle estimates.
 
 ![Billing and programs — balance, amount due, current bill, program enrollments, lifetime totals](./assets/readme/billing-programs.svg)
 
 - **Bill PDFs (opt-in)** — download statement PDFs, keep them in the Home Assistant config folder, and open them from the panel with an admin login.
 
-- **Multi-account discovery** — one PGE login automatically discovers all active accounts; each gets its own config entry, device, and statistics.
+- **Multiple accounts** — one PGE login can hold several accounts. Add one entry per account number; setup checks that the login can see that account, and each entry gets its own device and statistics.
 
-![Multi-account discovery — one login, multiple independent account entries](./assets/readme/multi-account.svg)
+![Multiple accounts — one login, one independent entry per account number](./assets/readme/multi-account.svg)
 
 - **Solar / net-metering** — signed HOURLY grid import/export split into `_consumption` / `_return` (and `_cost` / `_compensation`) for the Energy dashboard and panel.
 - **Unattended login** — PGE email/password (Cognito → Apigee), stored locally with automatic token renewal; rate limits soft-fail instead of locking your account.
@@ -119,10 +119,11 @@ sequenceDiagram
     C-->>A: access token + encrypted IDs
     A-->>U: Bearer token
 
-    loop Every 4h (Pacific clock)
+    loop Each poll (Pacific sync clock, default every 4h)
         U->>A: ensure_valid_token()
         alt token expired
-            A->>C: REFRESH_TOKEN_AUTH
+            A->>C: USER_PASSWORD_AUTH again
+            Note over A,C: REFRESH_TOKEN_AUTH only when Cognito refuses the password
             C-->>A: new token
         end
         A->>G: Bearer + headers
@@ -140,16 +141,17 @@ flowchart LR
     subgraph PGE["PGE Portal API"]
         direction TB
         GH["GetUsageCompare<br/>(HOURLY / DAILY / MONTHLY)"]
-        BD["getAccountDetailList<br/>(balance, bills, programs)"]
+        AI["getAccountInfo<br/>(account discovery at login)"]
+        BD["getAccountDetailList<br/>(balance, bills, payment history)"]
         ET["getEnergyTrackerData<br/>(open-cycle estimates)"]
-        PR["8× program detail ops<br/>(PTR, TOD, battery, etc.)"]
+        PR["getProgramsEnrollmentStatusDetails<br/>+ 6 program detail ops<br/>(PTR, TOD, battery, etc.)"]
         RC["getRateCompare<br/>(TOD vs Basic)"]
         NM["getNetMeteringDetails<br/>(solar credits)"]
     end
 
     subgraph INT["Integration"]
         direction TB
-        COORD["PGECoordinator<br/>(polls every 4h Pacific)"]
+        COORD["PGECoordinator<br/>(polls on the Pacific sync clock,<br/>default every 4h)"]
         USAGE["PGEApiClient<br/>(usage API)"]
         BILL["PGEBillingApiClient<br/>(billing/programs API)"]
         AUTH["PGEAuthManager<br/>(Cognito → Apigee)"]
@@ -167,6 +169,7 @@ flowchart LR
         WEB["WebSocket API"]
     end
 
+    AI --> AUTH
     GH --> USAGE
     BD --> BILL
     ET --> BILL
@@ -217,9 +220,25 @@ flowchart TD
         U1L --- U1LF1 & U1LF2 & U1LF3 & U1LF4
     end
 
+    subgraph ACCOUNTS["Account discovery — at each login"]
+        direction TB
+        A1["<b>getAccountInfo</b><br/>params: null"]
+        A1F1["encryptedPersonId"]
+        A1F2["accountMeta → totalAccounts · hasInactiveAccounts"]
+        A1G["<b>groups</b>"]
+        A1GF1["groupId · numberOfAccounts · isDefault"]
+        A1GF2["defaultAccount → accountNumber · encryptedAccountNumber · encryptedPersonId"]
+        A2["<b>getAccountDetailList</b> (short form)<br/>only when totalAccounts is unknown<br/>or larger than the group defaults"]
+        A2F["totalCount · accounts → accountNumber · encryptedPersonId"]
+        A1 --- A1F1 & A1F2 & A1G
+        A1G --- A1GF1 & A1GF2
+        A2 --- A2F
+    end
+
     subgraph BILLING["Billing API — getAccountDetailList"]
         direction TB
         B1["<b>getAccountDetailList</b><br/>params: accountStatus, groupId,<br/>paging, sort, filter"]
+        B1F0["totalCount"]
         B1F1["accountNumber · encryptedAccountNumber"]
         B1F2["encryptedPersonId"]
         B1B["<b>billInfo</b>"]
@@ -237,14 +256,26 @@ flowchart TD
         B1SA["saDetails → encryptedSAId"]
         B1TMP["<b>viewBillAverageTemperature</b>"]
         B1TMF["averageTemperature · date"]
-        B1TMF2["totalCost · totalKwh"]
-        B1 --- B1F1 & B1F2
+        B1TMF2["totalCost · totalKwh · temperatureSource"]
+        B1 --- B1F0 & B1F1 & B1F2
         B1 --- B1B
         B1B --- B1BF1 & B1BF2
         B1B --- B1BD
         B1BD --- B1BDF1 & B1BDF2 & B1BDF3 & B1BDF4 & B1BDF5
         B1 --- B1AP & B1PP & B1PR & B1SA & B1TMP
         B1TMP --- B1TMF & B1TMF2
+    end
+
+    subgraph PAYMENTS["Payment history — getAccountDetailList"]
+        direction TB
+        H1["<b>getAccountDetailList</b> → <b>paymentHistory</b><br/>params: as the billing call, plus php:<br/>paging limit and offset, sortDirection DESC"]
+        H1F1["accountNumber · encryptedAccountNumber"]
+        H1F2["totalDetailsRecords"]
+        H1D["<b>paymentHistoryDetails[]</b>"]
+        H1DF1["date · amountPaid · type · amountDue · kwh"]
+        H1DF2["billingPeriodStartDate · billingPeriodEndDate · encryptedBillId"]
+        H1 --- H1F1 & H1F2 & H1D
+        H1D --- H1DF1 & H1DF2
     end
 
     subgraph ESTIMATES["Open-Cycle Estimates — getEnergyTrackerData"]
@@ -280,27 +311,34 @@ flowchart TD
         direction TB
         D1["<b>getPeakTimeRebateEnrollmentDetails</b><br/>encryptedAccountNumber, ptrMockServerDate"]
         D1F["enrollmentStatus · cardType · totalEarnedCredit"]
-        D1E["peakTimeEvents[] · seasonalDates"]
+        D1S["activePTRSeason · lastPTRSeason · nextPTRSeason"]
+        D1E["peakTimeEvents[] → eventDate · eventEarnedCredit"]
+        D1D["seasonalDates → summer, winter → start · end"]
         D2["<b>getRenewablesEnrollmentDetails</b><br/>encryptedServiceAgreementId"]
-        D2F["greenFutureProgramDetails → isEnrolled, consumptionPercentage"]
+        D2F["greenFutureProgramDetails → cardType, consumptionPercentage,<br/>isEnrolled, totalConsumption"]
         D2H["habitatSupport → isEnrolled"]
         D3["<b>getTimeOfDayEnrollmentDetails</b><br/>encryptedAccountNumber, encryptedServiceAgreementId"]
-        D3F["isEnrolled · cardType · offPeakCharges · midPeakCharges · onPeakCharges · planSavings"]
+        D3F["isEnrolled · cardType · annualLookBackEarnedCredit"]
+        D3C["offPeakCharges · midPeakCharges · onPeakCharges · planSavings"]
         D4["<b>getSmartThermostatEnrollmentDetails</b><br/>encryptedAccountNumber"]
         D4F["isEnrolled · cardType"]
         D5["<b>getSmartChargingEnrollmentDetails</b><br/>encryptedAccountNumber"]
-        D5F["enrollmentStatus · cardType · activeSeason"]
+        D5F["enrollmentStatus · cardType · lastSeasonEarnedCredit"]
+        D5S["activeSeason → name · start · end"]
         D6["<b>getSmartBatteryDetails</b><br/>encryptedServiceAgreementId"]
-        D6F["isEnrolled · currentBillCreditAmount · ytdCreditAmount · ytdKwh"]
+        D6F["isEnrolled · cardType · currentBillCreditAmount · currentBillKwh"]
+        D6Y["ytdCreditAmount · ytdKwh"]
+        D6S["peakTimeSeason → seasonCategory · season · startDate · endDate"]
         D7["<b>getNetMeteringDetails</b><br/>encryptedAccountId, encryptedPremiseId"]
-        D7F["isEnrolled · currentBalance · lastStatementCredit · yearToDateGeneration · yearToDateExport"]
-        D1 --- D1F & D1E
+        D7F["isEnrolled · cardType · currentBalance · lastStatementCredit"]
+        D7Y["annualTrueUpDate · yearToDateGeneration · yearToDateExport"]
+        D1 --- D1F & D1S & D1E & D1D
         D2 --- D2F & D2H
-        D3 --- D3F
+        D3 --- D3F & D3C
         D4 --- D4F
-        D5 --- D5F
-        D6 --- D6F
-        D7 --- D7F
+        D5 --- D5F & D5S
+        D6 --- D6F & D6Y & D6S
+        D7 --- D7F & D7Y
     end
 
     subgraph COMPARE["Rate Compare — getRateCompare"]
@@ -310,12 +348,16 @@ flowchart TD
         R1 --- R1F
     end
 
-    USAGE ~~~ BILLING
-    BILLING ~~~ ESTIMATES
+    USAGE ~~~ ACCOUNTS
+    ACCOUNTS ~~~ BILLING
+    BILLING ~~~ PAYMENTS
+    PAYMENTS ~~~ ESTIMATES
     ESTIMATES ~~~ PROGRAMS
     PROGRAMS ~~~ DETAIL
     DETAIL ~~~ COMPARE
 ```
+
+With **Enable diagnostic capture** on (Configure → Sync settings, default off), the integration also sends one schema introspection query, `PGEAlphaGridIntrospection`, per integration load.
 
 ---
 
@@ -347,34 +389,35 @@ If the dashboard shows a huge negative kWh spike, the grid source is on the life
 The integration registers `/pge` and (for admin users, by default) a sidebar item **PGE**. Use it for usage, cost, temperature, billing, programs, Time of Day pricing, and live sync progress:
 
 - **At a glance** — yesterday and week (Pacific Sunday → yesterday) kWh/cost, statement cycle, usage cycle vs statement, since-statement sums, PGE estimate cards with day of cycle, amount due, and last payment. Click any KPI tile to copy its label, value, and note to the clipboard. Below the tiles, a Usage combo chart shows the last complete published 24 hours (hourly, no range toolbar).
-- **Sync status** — collapsible import progress and PGE publication gaps, placed immediately above Diagnostics.
-- **Usage** — combined multi-series chart. For generating accounts, **grid flow** bars go above zero for import and below zero for export (Opower/HA Energy style); the money line is **import cost**, or **net interval amount** (`cost − compensation`) when export credits are present in the range — an interval estimate, not PGE's statement credit bank. Ranges end at Pacific midnight of the current day. Fast-select: **24h / 3 days / 7 days / Month / This cycle / Last cycle**, with **More…** for `6h`/`12h`/`3mo`/`6mo`/`12mo`/YTD. **Range accounting** uses the same signed projection.
-- **Analytics** — weather vs usage (daily kWh vs outdoor °F) and cost intelligence (monthly average rate, billed vs payments).
-- **Billing** — balance, statements, lifetime totals, and programs; when bill PDFs are enabled and a file is stored, **View bill PDF** with the statement date.
-- **Time of Day** — current E-TOU period/rate KPIs with a next-transition countdown, an enrollment badge, and the week schedule grid (Sun–Sat × 24h Pacific) highlighting the current hour. Usage is bucketed by period (energy, imported cost, TOD-priced, share, avg billed ¢/kWh). The local comparison **hero** is TOD-priced kWh vs **billed imported energy** for a window chosen **in the Time of Day section** (24h / 3 days / 7 days / Month / This cycle / Last cycle / More… / custom; default Last cycle; independent of the Usage chart range). A collapsed **How this was calculated** table also shows the **rate-card** TOD vs Basic model (kWh × the PGE ¢ bundled with this version — not billed). A collapsed **Rates used** list shows each bundled rate row: effective date, off-, mid- and on-peak ¢/kWh, the Basic ¢/kWh in effect that day, and the PGE source. Rates ship with integration releases; if PGE changes prices before an update, set them under Configure → **Sync settings**. Official PGE `getRateCompare` savings stay a separate card when the portal returns them. Holiday/off-peak days for the current year are listed in a collapsed note.
-- Configure → **Panel** customizes the sidebar link (show/hide, title, icon), the admin gate, and the default landing section (including **Time of Day**). Hiding the link does **not** unregister `/pge` — it stays reachable by URL.
+- **Usage** — combined multi-series chart with a **kWh / Dollars** switch. For generating accounts, **grid flow** bars go above zero for import and below zero for export (Opower/HA Energy style); the money line is **import cost**, or **net interval amount** (`cost − compensation`) when export credits are present in the range — an interval estimate, not PGE's statement credit bank. Ranges end at Pacific midnight of the current day. Fast-select: **24h / 3 days / 7 days / Month / This cycle / Last cycle** (default 24h), with **More…** for `6h`/`12h`/`3mo`/`6mo`/`12mo`/YTD; a preset with no data is shown but disabled. The toolbar also has older/newer arrows that move the window by whole days, an **Hour / Day / Month** switch, and a **Custom** range (calendar icon) whose dates are Pacific time in any browser. **This cycle** is the latest statement (statement start to statement end, up to yesterday). **Last cycle** is the statement before it, with its own dates; until the integration has read those dates, it is the current statement's length counted back from its start and is marked "(approximate)". **Range accounting** uses the same signed projection, sums only exact recorder values inside the range, and shows no total when it could not read them. Below the chart, **When you use energy** shows one load-shape chart at a time, picked with its chips.
+- **Analytics** — weather vs usage (daily kWh vs outdoor °F, last 12 months), weather insights, cost intelligence (monthly average rate), the kWh and temperature calendars, and **Explore more** charts.
+- **Billing** — balance and amount due, the current statement, lifetime totals, the billed-vs-paid and billed-kWh charts, and the **Why this bill changed** charts; when bill PDFs are enabled and a file is stored, **View bill PDF** with the statement date.
+- **Time of Day** — current E-TOU period/rate KPIs with a next-transition countdown, an enrollment badge, and the week schedule grid (Sun–Sat × 24h Pacific) highlighting the current hour. Usage is bucketed by period (energy, PGE usage estimate, share, average portal ¢/kWh). The local comparison **hero** prices each imported hour of the window twice with the rates bundled with this version, once at the Time of Day rate and once at the Basic rate. When the account is not enrolled it says what Time of Day would save or cost more; when it is enrolled, whether Time of Day is saving or costing more than Basic. Neither figure is a bill. When PGE returns its own rate comparison (`getRateCompare`), a badge says whether the local estimate matches it, and PGE's savings stay a separate card. The window is chosen **in the Time of Day section** (24h / 3 days / 7 days / Month / This cycle / Last cycle / More… / custom; default Last cycle; independent of the Usage chart range). The hourly analysis covers at most 60 days: longer presets are disabled and a longer custom range is cut to its newest 60 days. A collapsed **How this was calculated** table shows the TOD and Basic lines with the rate-card ¢. A collapsed **Rates used** list shows each bundled rate row: effective date, off-, mid- and on-peak ¢/kWh, the Basic ¢/kWh in effect that day, and the PGE source. Rates ship with integration releases; if PGE changes prices before an update, set them under Configure → **Sync settings**. Holiday/off-peak days for the current year are listed in a collapsed note.
+- **Programs** — each PGE program as Enrolled, Eligible, or Not enrolled, the next Peak Time Rebate event date when PGE reports one, and a Peak Time Rebate window entered with `pge_energy.set_ptr_event` (scheduled or active).
+- **Sync and diagnostics** — the sync pill at the right of the tab row. Hovering it (or tapping it on a touch screen) shows a summary of the last sync; clicking it (or **Open diagnostics** in that summary) opens the **Sync and diagnostics** drawer with import progress, PGE publication gaps, Diagnostics, and **Refresh** and **Backfill** (the last 30 days) buttons.
+- Configure → **Panel** customizes the sidebar link (show/hide, title, icon), the admin gate, and the default landing section (default **At a glance**, the Overview tab; a `#tab` in the URL wins). Hiding the link does **not** unregister `/pge` — it stays reachable by URL. Turning off the admin gate lets non-admins open `/pge`, but the panel's account and sync data stay admin-only, so a non-admin sees no data.
 
 ## Panel
 
-`/pge` opens on a sticky tab row: the account when more than one is configured, six icon tabs (Overview, Usage, Analytics, Billing, Time of Day, Programs), and a sync pill that opens Sync status, publication gaps, and Diagnostics. The range bar sits in the Usage chart card. Overview plots the last complete published 24 hours with no range toolbar, then groups Yesterday, the current cycle, and the account. Time of Day keeps its own range picker with the same primary chips as Usage, on one row with the calendar and More… controls.
+`/pge` opens on a sticky tab row: the account when more than one is configured, six icon tabs (Overview, Usage, Analytics, Billing, Time of Day, Programs), and a sync pill that shows a summary of the last sync and opens the Sync and diagnostics drawer. The range bar sits in the Usage chart card. Overview shows the At a glance tiles in groups (Yesterday, This week, Statement, Since statement, Account), then plots the last complete published 24 hours with no range toolbar. Time of Day keeps its own range picker with the same primary chips as Usage, on one row with the calendar and More… controls.
 
 ## Panel charts
 
-Every chart on `/pge` ends at published data (Pacific yesterday). Gallery charts do not follow the Usage range chip. A chart with fewer than two finite points is omitted. Portal `_cost` is the PGE usage estimate. Catalog prices are the local TOD imported-energy estimate.
+Every usage, cost and temperature chart on `/pge` ends at published data (Pacific yesterday). Billing series run later: the ledger charts through the current month, and program savings and balance through today. Gallery charts do not follow the Usage range chip. A chart with fewer than two finite points is omitted. Portal `_cost` is the PGE usage estimate. Catalog prices are the local TOD imported-energy estimate.
 
 #### Usage combo
 
-- Where: `#chart-usage` in Usage.
+- Where: `#chart-usage` in Usage, and `#chart-overview-usage` on Overview.
 - Represents: Grid import above zero, grid export below zero, the PGE usage estimate, and outdoor °F.
 - Data: `consumption`, `return`, `cost`, `compensation`, and `temperature` through `fetchStatisticSeries` and `projectDirectionalUsage`. The money line is `cost`, or `cost` minus `compensation` when that range has a positive compensation credit.
-- Window: The selected Usage range, ending at `publishedDataEnd`.
+- Window: In Usage, the selected Usage range, ending at `publishedDataEnd`. On Overview, the last 24 published hours, in kWh, with no range toolbar.
 
 #### Weather vs usage
 
 - Where: `#scatter` in Analytics.
 - Represents: One point per closed day: daily kWh against that day's mean outdoor °F.
 - Data: Daily `consumption` values and `temperature` means. Days need both samples and kWh above 0.
-- Window: The selected Usage range.
+- Window: The `12mo` preset (the last 365 published days). Independent of the Usage range chip. Hidden with fewer than five days.
 
 #### Monthly average rate
 
@@ -389,36 +432,36 @@ Ledger dollars in Billing is the billed-versus-paid chart. Cost intelligence kee
 
 - Where: `#heatmap-kwh` in Analytics.
 - Represents: One cell per day of imported kWh. A gray cell is a day with no imported sample.
-- Data: Daily `consumption`. Every retained year is a row inside this one chart.
-- Window: The chip above the calendars: the last 12 months (default), one year, or All years, always through published end. There is a chip for every year with stored consumption history. Independent of the Usage range chip. No downsampling.
+- Data: Daily `consumption`. A window of 400 days or more (All years) draws each year as its own row inside this one chart.
+- Window: The chips above the calendars: 12 months (default), the two latest years, and All years; older years are in a **More years…** menu. Every year with stored consumption history is offered. Always through published end. Independent of the Usage range chip. No downsampling. Fewer than seven days show a message instead.
 
 #### Temperature calendar
 
 - Where: `#heatmap-temp` in Analytics.
 - Represents: One cell per day of mean outdoor °F. A gray cell is a day with no temperature sample.
-- Data: Daily `temperature` means. Every retained year is a row inside this one chart.
-- Window: The chip above the calendars: the last 12 months (default), one year, or All years, always through published end. There is a chip for every year with stored consumption history. Independent of the Usage range chip. No downsampling.
+- Data: Daily `temperature` means. A window of 400 days or more (All years) draws each year as its own row inside this one chart.
+- Window: The same chips as the kWh calendar. Always through published end. Independent of the Usage range chip. No downsampling.
 
 #### Ledger dollars
 
 - Where: `#ledger-bill` inside Billing.
 - Represents: Billed amount and payments.
 - Data: `bill_amount` and `payment_amount`, `period: "month"`.
-- Window: The `12mo` preset.
+- Window: 12 whole Pacific calendar months, ending with the current month.
 
 #### Ledger kWh
 
 - Where: `#ledger-kwh` inside Billing.
 - Represents: Billed kWh.
 - Data: `bill_kwh`, `period: "month"`.
-- Window: The `12mo` preset.
+- Window: 12 whole Pacific calendar months, ending with the current month.
 
 #### Glance sparklines
 
-- Where: KPI tiles in `#kpis`.
+- Where: The Yesterday and This week import and cost tiles in `#kpis`.
 - Represents: A short recent trend beside the glance numbers.
-- Data: The same recorder series those KPI sums already use. SVG, not ECharts.
-- Window: The short window each glance tile already uses.
+- Data: Daily `consumption` and `cost`. SVG, not ECharts.
+- Window: The last 30 closed Pacific days on the Yesterday tiles, the days of the current week on the This week tiles.
 
 #### Week schedule
 
@@ -432,137 +475,137 @@ Ledger dollars in Billing is the billed-versus-paid chart. Cost intelligence kee
 - Where: `#tod` `.tod-share-bar`.
 - Represents: Share of imported kWh in off-peak, mid-peak, and on-peak.
 - Data: Hourly `consumption` classified by `todPeriodForPacific`.
-- Window: The Time of Day range.
+- Window: The Time of Day range, cut to its newest 60 days when longer.
 
 #### Typical day
 
-- Where: Load shape details in Usage, `#chart-typical-day`.
+- Where: Usage, **When you use energy** chapter (always shown), `#chart-typical-day`.
 - Represents: Weekday and weekend mean kWh by Pacific hour.
 - Data: `typicalDayProfiles` on hourly `consumption`.
 - Window: Last 28 published days. Hidden with fewer than two finite points.
 
 #### Hour by weekday heatmap
 
-- Where: Load shape details, `#chart-hour-weekday`.
+- Where: Usage, **When you use energy** chapter, chip **Weekly rhythm**, `#chart-hour-weekday`.
 - Represents: Mean kWh on a Sunday-first grid of weekday by hour.
 - Data: `hourWeekdayMatrix` on hourly `consumption`.
 - Window: Last 28 published days. Hidden with fewer than two finite points.
 
 #### Monthly ridgelines
 
-- Where: Load shape details, `#chart-ridgelines`.
+- Where: Analytics, **Explore more**, `#chart-ridgelines`.
 - Represents: Mean hourly shape for each Pacific month, drawn as separate ridges.
 - Data: `monthRidges` on hourly `consumption`.
 - Window: Last 12 published months. A month with no hourly samples is omitted.
 
 #### 24-hour polar clock
 
-- Where: Load shape details, `#chart-polar`.
+- Where: Analytics, **Explore more**, `#chart-polar`.
 - Represents: Weekday mean kWh by Pacific hour.
 - Data: `typicalDayProfiles` on hourly `consumption`.
 - Window: Last 28 published days. Hidden with fewer than two finite points.
 
 #### Daily kWh histogram
 
-- Where: Load shape details, `#chart-histogram`.
+- Where: Usage, **When you use energy** chapter, chip **How big is a normal day?**, `#chart-histogram`.
 - Represents: How many closed days fall in each daily kWh bin.
 - Data: `histogramBins` on daily `consumption`.
 - Window: Last 5 published years. Hidden with fewer than two finite points.
 
 #### Year over year
 
-- Where: Load shape details, `#chart-yoy`.
+- Where: Usage, **When you use energy** chapter, chip **This year vs past years**, `#chart-yoy`.
 - Represents: Daily kWh summed by month, one series per year present.
-- Data: `monthlyByYear` on daily `consumption`.
+- Data: `monthlyByYear` on daily `consumption`. A month counts only when every one of its days is present.
 - Window: Last 5 published years. Hidden with fewer than two finite points.
 
 #### Billing-cycle race
 
-- Where: Load shape details, `#chart-cycle-race`.
-- Represents: Cumulative imported kWh by day of the statement, current window against the previous window of the same length.
-- Data: `cycleCumulative` on hourly `consumption`. Bounds come from `current_bill_start` and `current_bill_end`.
-- Window: Previous statement start through `publishedDataEnd`. Hidden when bounds are missing or fewer than two points remain.
+- Where: Usage, **When you use energy** chapter, chip **This bill vs last bill**, `#chart-cycle-race`.
+- Represents: Cumulative imported kWh by day of the statement: the open cycle since the last statement ended, against that whole last statement.
+- Data: `cycleCumulative` on daily `consumption`. Bounds come from `current_bill_start` and `current_bill_end`.
+- Window: Last statement start through `publishedDataEnd`. Hidden when bounds are missing, when the statement ends at or after `publishedDataEnd`, or when fewer than two points remain.
 
 #### Baseload band
 
-- Where: Load shape details, `#chart-baseload`.
+- Where: Analytics, **Explore more**, `#chart-baseload`.
 - Represents: Weekday hourly mean, with a line at the minimum of Pacific hours 0 through 5.
 - Data: `typicalDayProfiles` and `baseloadFloor` on hourly `consumption`.
 - Window: Last 28 published days. Hidden with fewer than two finite points.
 
 #### Daily spread band
 
-- Where: Load shape details, `#chart-spread`.
+- Where: Usage, **When you use energy** chapter, chip **Unusual days**, `#chart-spread`.
 - Represents: Daily kWh, the mean, and the mean plus or minus two sample standard deviations.
 - Data: `spreadBand` on daily `consumption`.
 - Window: Last 5 published years. Hidden with fewer than two finite points.
 
 #### Published week
 
-- Where: Load shape details, `#chart-published-week`.
+- Where: Analytics, **Explore more**, `#chart-published-week`.
 - Represents: Hourly kWh for the latest fully closed Pacific Sunday-through-Saturday week.
 - Data: `publishedWeekDays` on hourly `consumption`.
 - Window: That closed week, ending before `publishedDataEnd`. Hidden when any hour of the week is missing. The second 01:00 hour of the fall-back day is optional, because PGE sends that hour once.
 
 #### Day fingerprint
 
-- Where: Load shape details, `#chart-fingerprint`.
+- Where: Analytics, **Explore more**, `#chart-fingerprint`.
 - Represents: Each closed day as kWh, peak hour, mean °F, on-peak share, and portal cents per kWh.
 - Data: `dayFingerprints` on hourly `consumption`, `cost`, and `temperature`. Days without temperature are skipped.
 - Window: Last 28 published days. Hidden with fewer than two finite points.
 
 #### Duck curve
 
-- Where: Load shape details, `#chart-duck` and `#chart-duck-months`.
+- Where: Usage, **When you use energy** chapter, chips **Solar export** (`#chart-duck`) and **Solar by month** (`#chart-duck-months`).
 - Represents: Import and export by hour, and by month the import, export, PGE usage estimate, and export compensation.
-- Data: `duckHourProfiles` and `duckMonthBars` on hourly `consumption` and `return`, plus monthly `cost` and `compensation`.
+- Data: `duckHourProfiles` and `duckMonthBars` on hourly `consumption`, `return`, `cost`, and `compensation`; the month bars sum the hours by Pacific month.
 - Window: Last 28 published days for the hour profile, last 12 published months for the month bars. Hidden unless `hasExport` is true.
 
 #### Stacked area
 
-- Where: Time of Day Charts details, `#chart-tod-stacked`.
+- Where: Time of Day, **Your Time of Day** chapter, `#chart-tod-stacked`.
 - Represents: Hourly imported kWh stacked by off-peak, mid-peak, and on-peak.
 - Data: Hourly `consumption` classified with `todPeriodForPacific`.
 - Window: Last 28 published days. Hidden with fewer than two finite points.
 
 #### Monthly period mix
 
-- Where: Time of Day Charts details, `#chart-period-mix`.
+- Where: Time of Day, **Your Time of Day** chapter, `#chart-period-mix`.
 - Represents: Each Pacific month as a 100% stack of the three periods.
 - Data: `periodMixByMonth` on hourly `consumption`.
 - Window: Last 12 published months. Hidden with fewer than two finite points.
 
 #### Money-hours Pareto
 
-- Where: Time of Day Charts details, `#chart-money-pareto`.
+- Where: Time of Day, **Your Time of Day** chapter, `#chart-money-pareto`.
 - Represents: The hours that contribute the most local TOD imported-energy estimate, at most eight.
 - Data: `moneyHourPareto` on hourly `consumption` times the catalog rate from `estimatePlanCostSeries`.
 - Window: Last 28 published days. Hidden when catalog coverage is incomplete or fewer than two points remain.
 
 #### kWh by period
 
-- Where: Time of Day Charts details, `#chart-period-box`.
+- Where: Time of Day, **Your Time of Day** chapter, `#chart-period-box`.
 - Represents: The spread of hourly kWh inside off-peak, mid-peak, and on-peak.
 - Data: `periodBox` on hourly `consumption`.
 - Window: Last 28 published days. Hidden with fewer than two finite points.
 
 #### Local Basic minus local TOD
 
-- Where: Time of Day Charts details, `#chart-tod-delta`.
+- Where: Time of Day, **Your Time of Day** chapter, `#chart-tod-delta`.
 - Represents: Monthly local Basic minus monthly local TOD. Positive means the local TOD estimate is lower.
 - Data: `todMinusBasicByMonth` from `estimatePlanCostSeries`. Portal hourly amount is not used.
 - Window: Last 12 published months. Hidden when catalog coverage is incomplete.
 
 #### Forward 48-hour ribbon
 
-- Where: Time of Day Charts details, `#chart-forward-ribbon`.
+- Where: Time of Day, **Your Time of Day** chapter, `#chart-forward-ribbon`.
 - Represents: The next 48 Pacific hours of the offline schedule, starting at the current hour. Bar height is the historical mean kWh for that weekday and hour. No recorder point is plotted after `publishedDataEnd`.
 - Data: `forwardRibbon` using `todPeriodForPacific` and hourly `consumption` means.
 - Window: Schedule for the next 48 hours. History is the last 28 published days. Hidden with fewer than two finite points.
 
 #### Sankey
 
-- Where: Time of Day Charts details, `#chart-sankey`.
+- Where: Time of Day, **Your Time of Day** chapter, `#chart-sankey`.
 - Represents: Period kWh flowing into the local TOD imported-energy estimate. Link width is kWh. The target label includes the dollar total.
 - Data: `sankeyFlows` from hourly `consumption` and `estimatePlanCostSeries`. A period with 0 kWh is dropped.
 - Window: Last 12 published months. Hidden when catalog coverage is incomplete.
@@ -583,35 +626,35 @@ Ledger dollars in Billing is the billed-versus-paid chart. Cost intelligence kee
 
 #### Statement vs portal estimate
 
-- Where: Billing Charts details, `#chart-statement-portal`.
+- Where: Billing, **Why this bill changed** chapter, `#chart-statement-portal`.
 - Represents: Billed amount against the summed PGE usage estimate. The window is approximate.
 - Data: `statementWindows` and `statementGap` on `bill_amount` and hourly `cost`.
 - Window: Statement rows present in `bill_amount`. Hidden with fewer than two finite points.
 
 #### Bill kWh vs imported kWh
 
-- Where: Billing Charts details, `#chart-bill-imported`.
+- Where: Billing, **Why this bill changed** chapter, `#chart-bill-imported`.
 - Represents: Billed kWh against summed imported kWh over the same approximate statement windows.
 - Data: `statementWindows` and `billVsImported` on `bill_kwh` and hourly `consumption`.
 - Window: Statement rows present in `bill_amount`. Hidden with fewer than two finite points.
 
 #### Program savings
 
-- Where: Billing Charts details, `#chart-program-savings`.
+- Where: Analytics, **Explore more**, `#chart-program-savings`.
 - Represents: Year-to-date program savings. This is a mean series, not a cumulative sum.
 - Data: `ytd_program_savings` means.
-- Window: Last 5 published years of the mean series. Hidden with fewer than two finite points.
+- Window: Last 5 years of the mean series, through today. Hidden with fewer than two finite points.
 
 #### Balance and amount due
 
-- Where: Billing Charts details, `#chart-balance-due`.
+- Where: Billing, **Why this bill changed** chapter, `#chart-balance-due`.
 - Represents: Account balance and amount due. These are mean series, not cumulative sums. Today the two lines are equal, because the balance series records the amount due.
 - Data: `account_balance` and `amount_due` means.
-- Window: Last 5 published years of the mean series. Hidden with fewer than two finite points.
+- Window: Last 5 years of the mean series, through today. Hidden with fewer than two finite points.
 
 #### Why this bill changed
 
-- Where: Billing Charts details, first host, `#chart-bill-explainer`.
+- Where: Billing, **Why this bill changed** chapter, first chart, `#chart-bill-explainer`.
 - Represents: How much of the change between the last two bills came from days in the cycle, weather, rate, and usage. The bars sum to the change in amount due.
 - Data: `billExplainer` and `weatherModel` on the last two approximate statement windows, daily `consumption`, daily `temperature` means, and `bill_amount`. The model is fit on the trailing 365 days.
 - Window: Statement rows present in `bill_amount`. Hidden when the model is null or fewer than two windows have daily temperature.
@@ -625,37 +668,48 @@ Ledger dollars in Billing is the billed-versus-paid chart. Cost intelligence kee
 
 #### Always-on load history
 
-- Where: Load shape details, `#chart-baseload-history`.
+- Where: Usage, **When you use energy** chapter, chip **Always-on power**, `#chart-baseload-history`. It loads when that chip is picked.
 - Represents: The overnight minimum (Pacific hours 0 through 5) and the steps where that floor changed. Yearly dollars use the trailing 365-day PGE usage estimate.
-- Data: `baseloadSteps` on hourly `consumption`, and `centsPerKwh` on trailing daily `cost` and `consumption`.
-- Window: All available hourly history. Hidden when the weather model is null or fewer than two points remain.
+- Data: `overnightFloorDays` and `baseloadSteps` on hourly `consumption`, and `centsPerKwh` on trailing daily `cost` and `consumption`.
+- Window: Hourly history from 2019-01-01 through `publishedDataEnd`. Hidden when no night is complete or fewer than two points remain.
 
 #### Load-shift simulator
 
-- Where: Time of Day Charts details, first host, `#chart-shift-sim`, with preset, kW, hours, and runs-per-month inputs.
+- Where: Time of Day, **Your Time of Day** chapter, first chart, `#chart-shift-sim`, with preset, kW, hours, and runs-per-month inputs.
 - Represents: What a weekday load costs per month at each start hour. Local TOD imported-energy estimate versus Schedule 7 base plus Schedule 125. That comparison line is not a full Basic bill. Weekends are all off-peak.
 - Data: `shiftCostByStartHour` using the catalog row `estimatePlanCostSeries` would use at `publishedDataEnd`.
 - Window: A single weekday rate card, not a recorder range. Hidden when the catalog does not cover `publishedDataEnd`.
 
 #### Daypart stream
 
-- Where: Load shape details, `#chart-daypart-stream`.
+- Where: Analytics, **Explore more**, `#chart-daypart-stream`.
 - Represents: How usage shifts among overnight (0-5), morning (6-11), afternoon (12-16), and evening (17-23).
 - Data: `daypartDays` on hourly `consumption`.
-- Window: Last 12 published months. Hidden when the weather model is null or fewer than two points remain.
+- Window: Last 366 published days. Hidden when the weather model is null or fewer than two points remain.
 
 #### Price of a degree
 
 - Where: `#insights-weather`, `#kpi-degree-price`. Text, not a chart.
 - Represents: What each 1 °F colder day and each 1 °F hotter day costs, in dollars per degree-day.
 - Data: `degreePrice` from `weatherModel` heating and cooling slopes times trailing 365-day portal cents per kWh. Labeled as the PGE usage estimate.
-- Window: Trailing 365 published days. Hidden when the model is null.
+- Window: The last 365 published days that have both kWh and temperature. Hidden when the model or the cents per kWh is null.
 
 ### Billing & programs
 
-When **Import billing & programs** is on (default), the same device (`PGE <accountnum>`) gains balance (today the same value as amount due: the integration reads no separate balance field yet), amount due, due date, last payment, current bill amount/kWh/period, previous balance/current charges, bill-period average temperature, YTD program savings, lifetime payments/billed, estimated current charges and next-bill (low/high) from PGE's own open-cycle projection, billing-cycle day/length, and binary sensors for Auto Pay, Paperless, Peak Time Rebates, Green Future, Time of Day, Smart Thermostat, and Habitat Support.
+When **Import billing & programs** is on (default), the same device (`PGE <accountnum>`) gains these sensors: Account balance (today the same value as Amount due: the integration reads no separate balance field yet), Amount due, Due date, Last payment amount and date, Current bill amount, energy, and period start and end, Previous balance, Current charges, Bill period avg temperature, YTD program savings, Lifetime payments, Lifetime billed, Estimated current charges and Estimated next bill (low and high) from PGE's own open-cycle projection, and Billing cycle day and length. Diagnostic sensors add Billing last sync, Next PTR event date, and Net metering (enrollment, with PGE's net-metering fields as attributes).
 
-The estimate sensors are PGE's projection (`getEnergyTrackerData`) and will not tie out against sums of imported hourly intervals; they stay unavailable until PGE reports `detailsAvailable`.
+Binary sensors show enrollment in Auto Pay, Paperless bill, Peak Time Rebates, Green Future, Time of Day, Smart thermostat, Habitat Support, EV Smart Charging, and Smart Battery Pilot; each program sensor has an `is_eligible` attribute, so an eligible but not enrolled program can be told apart. **PTR event detected** turns on when PGE lists a new Peak Time Rebate event date, until `pge_energy.acknowledge_ptr_event`.
+
+The estimate sensors are PGE's projection (`getEnergyTrackerData`) and will not tie out against sums of imported hourly intervals; they stay `unknown` until PGE reports `detailsAvailable`.
+
+### Peak Time Rebate windows and alerts
+
+PGE has no API for upcoming Peak Time Rebate events, so a window is entered by hand with `pge_energy.set_ptr_event` (a start and end 1 to 8 hours apart, and an optional label). **PTR event start** and **PTR event end** show the window and **PTR event active** is on during it; these three exist even with billing import off. The integration fires `pge_energy_alert` events that automations can trigger on, each with an `alert_type`, `entry_id` and `account_key`:
+
+- `ptr_event_starting` 15 minutes before the window, `ptr_event_active` at its start, and `ptr_event_ended` at its end, each once per window, with `source: manual`, `label`, `start` and `end`. An alert whose time has already passed when the window is set or Home Assistant starts is not sent.
+- `ptr_event_detected` when PGE lists a new event date (billing import on), with `source: graphql`, `event_date` and `event_earned_credit`.
+
+The integration sends no notifications itself; automations decide what to do with these events.
 
 ### Bill PDFs (opt-in)
 
@@ -676,9 +730,9 @@ All long-running services require `entry_id`. Every service is **admin only**: a
 | `pge_energy.retry_failed_ranges`     | Retry previously failed import ranges                                    |
 | `pge_energy.reset_import_checkpoint` | Forget usage import progress (keeps history, bill PDFs, PTR, billing)    |
 | `pge_energy.download_bill_pdf`       | Download a specific statement PDF (`bill_date`; optional `force`)        |
-| `pge_energy.set_ptr_event`           | Schedule a manual Peak Time Rebate window (`start_date`, `end_date`)     |
+| `pge_energy.set_ptr_event`           | Schedule a manual Peak Time Rebate window (`start_date`, `end_date`; optional `label`) |
 | `pge_energy.clear_ptr_event`         | Remove the scheduled Peak Time Rebate window                             |
-| `pge_energy.acknowledge_ptr_event`   | Acknowledge a detected Peak Time Rebate event                            |
+| `pge_energy.acknowledge_ptr_event`   | Acknowledge a detected Peak Time Rebate event (turns off PTR event detected) |
 
 ---
 
@@ -686,8 +740,8 @@ All long-running services require `entry_id`. Every service is **admin only**: a
 
 Settings → Devices & Services → PGE Energy → **Configure** (from any account entry):
 
-- **Sync settings** — polling (value + minutes/hours/days unit, default **every 4 hours**), **Sync clock** (Pacific, default **12:00 AM**), correction window, history mode/start, hourly history days, auto backfill, cost/diagnostics, **Import billing & programs** (default on), **Download bill PDFs** (default off), **Time of Day rates** (optional overrides for the rates shipped with the release), concurrency, and the default-off diagnostic capture below.
-- **Panel** — integration-wide chrome for `/pge`: show in sidebar (default on), sidebar title (default `PGE`), icon (default `mdi:transmission-tower`), admin-only (default on), default landing section. Sidebar _order_ stays with Home Assistant's sidebar editor / [Browser Mod](https://github.com/thomasloven/hass-browser_mod).
+- **Sync settings** — polling (value + minutes/hours/days unit, default **every 4 hours**), **Sync clock** (Pacific, default **12:00 AM**), correction window (default 7 days), history mode/start, hourly history days (default 365), auto backfill (default on), **Import cost statistics** and **Include diagnostic sensors** (both default on), **Import billing & programs** (default on), **Download bill PDFs** (default off) with the PDF form (detailed or simplified) and file retention (latest by default, all imported bills, or a rolling count of 12 by default), **Time of Day rates** (optional overrides for the rates shipped with the release, in USD/kWh), backfill concurrency, **API host** (see [Troubleshooting](#troubleshooting)), and the default-off diagnostic capture below.
+- **Panel** — integration-wide chrome for `/pge`: show in sidebar (default on), sidebar title (default `PGE`), icon (default `mdi:transmission-tower`), admin-only (default on), default landing section (default At a glance). Sidebar _order_ stays with Home Assistant's sidebar editor / [Browser Mod](https://github.com/thomasloven/hass-browser_mod).
 - **Update credentials** — email/password only; the account number is read-only and statistic IDs are unchanged.
 - **Manual sync** — force **Refresh now** or **Backfill missing history** (uses your Sync settings). Stays available when the sidebar link is hidden.
 
@@ -695,7 +749,7 @@ Details: [`docs/HA_SETTINGS_HISTORY.md`](docs/HA_SETTINGS_HISTORY.md).
 
 ### Grid import/export diagnostic capture
 
-Generating / net-metered accounts publish signed HOURLY usage: positive kWh is grid import, negative kWh is grid export ([#5](https://github.com/spencerthayer/homeassistant-pge/issues/5)). The integration splits those into non-negative `_consumption` / `_return` (and `_cost` / `_compensation`) statistics for the Energy dashboard and `/pge` panel. An off-by-default **Enable diagnostic capture** switch remains available for follow-up GraphQL captures (`PGE_ALPHA_GRID_CAPTURE`); it never logs credentials, tokens, or identifiers.
+Generating / net-metered accounts publish signed HOURLY usage: positive kWh is grid import, negative kWh is grid export ([#5](https://github.com/spencerthayer/homeassistant-pge/issues/5)). The integration splits those into non-negative `_consumption` / `_return` (and `_cost` / `_compensation`) statistics for the Energy dashboard and `/pge` panel. An off-by-default **Enable diagnostic capture** switch remains available for follow-up GraphQL captures: it logs bounded, sanitized GraphQL usage rows on lines that start with `PGE_ALPHA_GRID_CAPTURE` and sends one schema introspection request per integration load. It never logs credentials, tokens, or identifiers, but usage times and values are still private, so turn it off once the capture is done.
 
 ---
 
@@ -710,19 +764,21 @@ Every usage series is available in **both** forms:
 
 | Sensor                                     | Description                                               |
 | ------------------------------------------ | --------------------------------------------------------- |
-| Lifetime import / Lifetime cost            | Lifetime cumulative kWh / USD; hourly history is on the `pge_energy:*` statistic |
+| Lifetime import / export / cost / compensation | Lifetime cumulative kWh / USD; hourly history is on the `pge_energy:*` statistic. Lifetime compensation is disabled by default |
 | Outdoor temperature                        | Latest °F; hourly history is on `pge_energy:<account_key>_temperature` |
-| Hourly energy / cost                       | Latest closed interval values                             |
-| Current day / Yesterday energy & cost      | Pacific-local day totals; `last_reset` is that day's midnight |
+| Hourly energy / return / cost / compensation | Latest closed interval values. Hourly compensation is disabled by default |
+| Current day energy & cost                  | Pacific-local day totals; `last_reset` is that day's midnight |
+| Yesterday energy / return / cost / compensation | Pacific-local day totals; `last_reset` is that day's midnight. Yesterday compensation is disabled by default |
 | Last successful update / Data age          | Sync freshness                                            |
 | Latest available interval                  | Newest PGE interval end                                   |
-| Time of Day period / rate                  | Current E-TOU period (`off_peak`/`mid_peak`/`on_peak`) + ¢/kWh rate (v0.9.0+) |
-| TOD vs Basic savings                      | Cumulative $ saved vs basic rate (v0.9.0+)                |
-| Bundled rate catalog                      | Effective-dated TOD + Basic rates that ship with each release (no runtime fetch since 0.14) |
-| Local plan estimates                      | Dual-source TOD vs Basic cost estimates with official reconciliation (v0.10.0+) |
-| Authentication expiration / Last API error | Diagnostics (disabled by default)                         |
+| Time of Day period / rate                  | Current E-TOU period (`off_peak`/`mid_peak`/`on_peak`) and its rate in USD/kWh. Attributes: `next_transition_at`, `rate_source`, `rate_effective_from`, each period's rate, and the Basic comparison rate |
+| TOD vs Basic savings                       | PGE's own TOD vs Basic savings from `getRateCompare`, in USD; `unknown` until PGE returns it |
+| PTR event start / end, PTR event active (binary) | The manual Peak Time Rebate window; see [Peak Time Rebate windows and alerts](#peak-time-rebate-windows-and-alerts) |
+| Sync status / Sync progress                | Diagnostic: the state of the current or last sync and its progress |
+| Sync phase / ETA / detail / last error     | Diagnostic, disabled by default                           |
+| Authentication expiration / Last API error | Diagnostic, created when **Include diagnostic sensors** is on, disabled by default |
 
-Billing sensors expose `external_statistic_id` and `entity_statistic_id` for automations and custom cards. Full billing/programs sensor and PDF-statistics catalogs: [`docs/DATA_CONTRACT.md`](docs/DATA_CONTRACT.md).
+Billing sensors that have a long-term statistic (Account balance, Amount due, Last payment amount, Bill period avg temperature, YTD program savings, Lifetime payments, Lifetime billed) expose `external_statistic_id` and `entity_statistic_id` for automations and custom cards. Current bill amount exposes `external_statistic_id` (`_bill_amount`), and with bill PDFs on, it and Current bill energy carry `pdf_url`, `pdf_path` and `bill_pdf_form`. Full billing/programs sensor catalog: [`docs/DATA_CONTRACT.md`](docs/DATA_CONTRACT.md).
 
 Time of Day and Basic rates ship with integration releases, in an effective-dated catalog: each Pacific day uses the newest row effective on that date. The integration makes no request for rates (no portlandgeneral.com page-data, no PDF download). The TOD sensors resolve each period as manual override, then the catalog row for today; `rate_source` is `override` or `catalog` (`default` only when the clock is before the first row), and the attributes `rate_effective_from` and `basic_rate_effective_from` name the row in use. The Basic comparison rate is one flat rate (Schedule 7 base plus Schedule 125): override, then catalog. If PGE changes prices before a release carries them, set them under Configure → **Sync settings** → **Time of Day rates** (`tod_rate_off_peak` / `_mid_peak` / `_on_peak` / `_basic_service`). Each period override replaces only that period on the sensors; the panel estimate uses your rates only when all four are set.
 
@@ -744,15 +800,17 @@ Time of Day and Basic rates ship with integration releases, in an effective-date
 
 ## Troubleshooting
 
-If PGE moves their API host, set `PGE_API_HOST` to an `https://` origin on `portlandgeneral.com`, or enter that origin under Configure, Sync settings, API host. Any other host is ignored with a warning.
+If PGE moves their API host, set `PGE_API_HOST` to an `https://` origin on a subdomain of `portlandgeneral.com` (for example `https://api.portlandgeneral.com`, with no port or path), or enter that origin under Configure, Sync settings, API host. `PGE_API_HOST` wins when both are set. Any other host is ignored with a warning.
 
 Common issues, including quiet expected log warnings (caught soft-failures), `sqlite3.IntegrityError: UNIQUE constraint failed` on pre-0.7.4 installs, and the logger filters that keep Settings → System → Logs focused, are collected in [`docs/HA_TROUBLESHOOTING.md`](docs/HA_TROUBLESHOOTING.md).
 
 ## Development
 
+The pinned Home Assistant needs Python 3.14.2 or newer, and the frontend tests need Node.js 18.19+, 20.6+, or 21+. CI sets up the environment with [uv](https://docs.astral.sh/uv/):
+
 ```bash
-python3 -m venv .venv
-.venv/bin/pip install -r requirements_test.txt
+uv venv .venv --python 3.14
+uv pip install --python .venv/bin/python -r requirements_test.txt
 bash scripts/run_tests.sh
 ```
 
