@@ -3,11 +3,22 @@
 Runs after a successful usage import on every poll and during Manual sync. It
 never re-raises: any failure is recorded as ``billing_last_error`` so a billing
 hiccup can never fail the usage poll.
+
+Alerts (fork issue 202): the sync reports to ``coordinator.alerts`` only what
+it fetched live in this run (never a snapshot rehydrated from the Store),
+flushes right after the account and programs notes because the run saves the
+Store again before it ends, and flushes once more in a ``finally`` for its run
+at the end of a backfill job, which is not inside a poll. Every alert call
+goes through ``_note_alert`` or ``_async_flush_alerts``, so nothing the alert
+code raises can reach the sync's ``except`` (``billing_last_error``) or the
+poll.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -21,7 +32,6 @@ from .billing_models import (
     EnergyTrackerEstimates,
     LedgerEvent,
     NetMeteringSnapshot,
-    RateCompareSnapshot,
 )
 from .billing_statements import (
     PreviousStatementScan,
@@ -46,6 +56,7 @@ from .const import (
 from .exceptions import (
     PGEAuthorizationError,
     PGEConnectionError,
+    PGEDocumentRejectedError,
     PGEGraphQLError,
     PGERateLimitError,
     PGESchemaError,
@@ -58,6 +69,29 @@ if TYPE_CHECKING:
     from .store import ImportStoreData
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _note_alert(name: str, note: Callable[[], None]) -> None:
+    """Run one ``coordinator.alerts`` note; nothing it raises reaches the sync.
+
+    The notes never raise by contract. This guard keeps an alert failure out
+    of the sync's ``except`` (which would record it as ``billing_last_error``)
+    even if that ever changes.
+    """
+    try:
+        note()
+    except Exception as err:  # noqa: BLE001 - alerts must never change the billing outcome
+        _LOGGER.debug("PGE alert %s failed in the billing sync: %s", name, type(err).__name__)
+
+
+async def _async_flush_alerts(coordinator: PGECoordinator) -> None:
+    """Save and send the queued alerts; only a cancellation leaves this."""
+    try:
+        await coordinator.alerts.async_flush()
+    except asyncio.CancelledError:
+        raise
+    except Exception as err:  # noqa: BLE001 - alerts must never change the billing outcome
+        _LOGGER.debug("PGE alert flush failed in the billing sync: %s", type(err).__name__)
 
 
 def _set_phase(coordinator: PGECoordinator, phase: str, message: str) -> None:
@@ -77,6 +111,10 @@ async def async_run_billing_sync(
     """Fetch account snapshot, ledger history, and programs; dual-publish stats."""
     entry = coordinator.entry
     if not bool(get_entry_option(entry, CONF_INCLUDE_BILLING, DEFAULT_INCLUDE_BILLING)):
+        # Billing import is off: forget the lifecycle baselines, so turning it
+        # back on starts from a new baseline instead of months of changes.
+        _note_alert("drop_lifecycle_baseline", lambda: coordinator.alerts.drop_lifecycle_baseline())
+        await _async_flush_alerts(coordinator)
         return
 
     account_key = coordinator.account_key
@@ -100,6 +138,10 @@ async def async_run_billing_sync(
         )
         coordinator.persist_auth_to_entry()
         coordinator.account_snapshot = snapshot
+        # Live snapshot only. Flush before anything below saves the Store, so
+        # a moved baseline never reaches the disk with its alert unsent.
+        _note_alert("note_account_snapshot", lambda: coordinator.alerts.note_account_snapshot(snapshot))
+        await _async_flush_alerts(coordinator)
         index_bill_from_snapshot(store, snapshot)
         # Statement dates for the panel's Last cycle preset (fork issue 189).
         record_statement_from_snapshot(store, snapshot)
@@ -147,6 +189,9 @@ async def async_run_billing_sync(
                 encrypted_sa_id,
             )
             coordinator.programs_snapshot = programs
+            # Live snapshot only; flushed before PTR detection saves the Store.
+            _note_alert("note_programs", lambda: coordinator.alerts.note_programs(programs))
+            await _async_flush_alerts(coordinator)
             await async_import_programs_metrics(hass, account_key, account_id, programs, datetime.now(UTC))
             await _async_check_ptr_detection(coordinator, programs)
         else:
@@ -164,16 +209,8 @@ async def async_run_billing_sync(
                 coordinator.net_metering_snapshot = net_metering
                 store.net_metering_snapshot = net_metering.to_dict()
 
-        # 5b) Rate compare (TOD vs Basic aggregate diagnostic)
-        if account_id:
-            rate_compare = await _async_fetch_rate_compare(
-                client,
-                account_number=account_id,
-                previous=coordinator.rate_compare_snapshot,
-            )
-            if rate_compare is not None:
-                coordinator.rate_compare_snapshot = rate_compare
-                store.rate_compare_snapshot = rate_compare.to_dict()
+        # No rate compare call: PGE rejected ``getRateCompare`` and its portal
+        # no longer has such a query (fork issue 34).
 
         # 6) Lifetime totals + freshness ----------------------------------
         payments, billed = await async_refresh_billing_lifetime_totals(hass, account_key)
@@ -190,6 +227,9 @@ async def async_run_billing_sync(
         # Persist account/programs/tracker so cold-boot soft-fail keeps sensors warm.
         _persist_warm_snapshots(coordinator, store)
         await coordinator.async_save_store()
+        # After the save: a TimeoutError from it lands in the ``except``, which
+        # notes the failure, so one run never notes a success and a failure.
+        _note_alert("note_billing_succeeded", lambda: coordinator.alerts.note_billing_succeeded())
     except Exception as exc:  # noqa: BLE001 - billing is soft-fail by design
         message = str(exc)
         _LOGGER.warning("Billing sync soft-failed for %s: %s", account_key[:8], message)
@@ -205,6 +245,15 @@ async def async_run_billing_sync(
             await coordinator.async_save_store()
         except Exception:  # pragma: no cover - store failure is non-fatal
             _LOGGER.debug("Failed to persist billing_last_error", exc_info=True)
+        # After this save, so no Store write sits between the note and the
+        # flush below. The exception class gives the category; the message
+        # (``billing_last_error``) never goes into an alert.
+        failure = exc
+        _note_alert("note_billing_failed", lambda: coordinator.alerts.note_billing_failed(failure))
+    finally:
+        # Sends what this run queued; its run at the end of a backfill job is
+        # not inside a poll, whose own ``finally`` would flush.
+        await _async_flush_alerts(coordinator)
 
 
 async def _async_check_ptr_detection(coordinator: PGECoordinator, programs: Any) -> None:
@@ -228,7 +277,7 @@ def _persist_warm_snapshots(coordinator: PGECoordinator, store: ImportStoreData)
         store.tracker_estimates = coordinator.tracker_estimates.to_dict()
 
 
-def _snapshot_has_values(snapshot: NetMeteringSnapshot | RateCompareSnapshot) -> bool:
+def _snapshot_has_values(snapshot: NetMeteringSnapshot) -> bool:
     """True when a fetched snapshot carries at least one non-null field.
 
     GraphQL commonly returns requested keys with ``null`` values; such a payload
@@ -293,6 +342,22 @@ async def _async_fetch_net_metering(
     try:
         # GraphQL still uses encryptedAccountId; value is the encrypted account number.
         snapshot = await client.get_net_metering_details(encrypted_account_number, encrypted_premise_id)
+    except PGEDocumentRejectedError as exc:
+        if ends_billing_sync(client, exc):
+            raise
+        # The same document fails on every sync, so say so once at WARNING
+        # instead of leaving it a silent DEBUG line (fork issue 34). The
+        # WARNING carries no server text: a variable error can echo the
+        # encrypted account and premise ids, which SECURITY.md keeps out of
+        # logs above DEBUG.
+        if not coordinator.net_metering_rejection_logged:
+            coordinator.net_metering_rejection_logged = True
+            _LOGGER.warning(
+                "PGE rejected the net metering details request (HTTP 400); keeping the last-good values. "
+                "Details and further rejections are logged at debug level"
+            )
+        _LOGGER.debug("Net metering details rejected by PGE: %s", exc)
+        return coordinator.net_metering_snapshot
     except (
         PGEGraphQLError,
         PGESchemaError,
@@ -309,46 +374,13 @@ async def _async_fetch_net_metering(
             raise
         _LOGGER.debug("Net metering fetch failed: %s", exc)
         return coordinator.net_metering_snapshot
+    # PGE accepted the document, even with a null answer: a later rejection
+    # is news again and warns again.
+    coordinator.net_metering_rejection_logged = False
     if not snapshot.attributes or not _snapshot_has_values(snapshot):
         # A null/absent getNetMeteringDetails payload parses to an empty or
         # all-null snapshot; keep the last-good diagnostic data instead.
         return coordinator.net_metering_snapshot
-    return snapshot
-
-
-async def _async_fetch_rate_compare(
-    client: PGEBillingApiClient,
-    *,
-    account_number: str,
-    previous: RateCompareSnapshot | None,
-) -> RateCompareSnapshot | None:
-    """Best-effort rate comparison; diagnostic only.
-
-    Any failure keeps the last-good snapshot, except one that ends the
-    billing sync (``ends_billing_sync``).
-    """
-    try:
-        snapshot = await client.get_rate_compare(account_number)
-    except (
-        PGEGraphQLError,
-        PGESchemaError,
-        PGEConnectionError,
-        PGERateLimitError,
-        PGEAuthorizationError,
-    ) as exc:
-        if ends_billing_sync(client, exc):
-            raise
-        _LOGGER.debug("Rate compare unavailable: %s", exc)
-        return previous
-    except Exception as exc:  # noqa: BLE001
-        if ends_billing_sync(client, exc):
-            raise
-        _LOGGER.debug("Rate compare fetch failed: %s", exc)
-        return previous
-    if not snapshot.attributes or not _snapshot_has_values(snapshot):
-        # A null/absent getRateCompare payload parses to an empty or
-        # all-null snapshot; keep the last-good comparison instead.
-        return previous
     return snapshot
 
 

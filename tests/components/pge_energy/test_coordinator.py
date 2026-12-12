@@ -11,6 +11,7 @@ import pytest
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.pge_energy import store as store_mod
+from custom_components.pge_energy.alert_state import AlertState, FailureStreak
 from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
 from custom_components.pge_energy.exceptions import (
     PGEAuthenticationError,
@@ -51,6 +52,10 @@ def _full_day_intervals(day: date, account_key: str = "key") -> list[UsageInterv
 def _make_coordinator(*, auth_mode: str = "credential") -> PGECoordinator:
     hass = MagicMock()
     hass.config_entries.async_update_entry = MagicMock()
+    # Every poll now flushes the alert state (fork issue 202), so a poll whose
+    # test does not patch the Store makes an enqueued save. Close its debounce
+    # coroutine instead of leaving it unawaited on a mock.
+    hass.async_create_background_task = MagicMock(side_effect=lambda coro, **_kwargs: coro.close())
     entry = MagicMock()
     entry.entry_id = "entry1"
     entry.data = {
@@ -964,7 +969,6 @@ _KEPT_FIELDS = {
     "bill_pdf_last_error",
     "bill_pdf_parse_cleanup_done",
     "net_metering_snapshot",
-    "rate_compare_snapshot",
     "account_snapshot",
     "programs_snapshot",
     "tracker_estimates",
@@ -979,6 +983,7 @@ _KEPT_FIELDS = {
     "ptr_seen_event_dates",
     "ptr_detected_event",
     "ptr_detection_initialized",
+    "alert_state",
 }
 
 
@@ -988,6 +993,12 @@ def _field_default(f: dataclasses.Field):
 
 def _filled_value(f: dataclasses.Field):
     default = _field_default(f)
+    if isinstance(default, AlertState):
+        return AlertState(
+            usage=FailureStreak(count=7, since="2026-12-01T08:00:00+00:00", reason="connection", alerted=True),
+            account_baseline={"bill_date": "2026-12-01"},
+            programs_baseline={"time_of_day": True},
+        )
     if isinstance(default, bool):
         return not default
     if isinstance(default, int):
@@ -1686,7 +1697,12 @@ async def test_auth_failure_preserves_retained_snapshots():
     assert "PGE password reset required" in (coord.sync_progress.error or "")
     record_import.assert_not_awaited()
     record_clear.assert_not_called()
-    record_save.assert_not_awaited()
+    # The only Store writes are the alert flushes, one per poll (fork issue
+    # 202). The history fields above are unchanged.
+    assert record_save.await_count == 2
+    assert all(c.args[2] is coord.import_store for c in record_save.await_args_list)
+    assert coord.import_store.alert_state.usage.count == 2
+    assert coord.import_store.alert_state.auth.alerted is True
 
 
 @pytest.mark.asyncio
@@ -1714,3 +1730,18 @@ async def test_backfill_poll_does_not_force_credential_login():
     coord.auth_manager.force_renew = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
     await coord._async_update_data()
     assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is False
+
+
+@pytest.mark.asyncio
+async def test_retire_takes_back_unsent_alerts_before_marking_the_store():
+    """Fork issue 202: unload's final write must not carry an alert state whose event was never sent."""
+    coord = _make_coordinator()
+    store = coord.import_store
+    coord.alerts.note_auth_failed("password_rejected")
+    assert store.alert_state.auth.alerted is True
+    assert coord.alerts.pending_alert_types == ("auth_failed",)
+    coord.retire()
+    assert coord.alerts.pending_alert_types == ()
+    assert coord.import_store is store
+    assert store.retired is True
+    assert store.alert_state == AlertState()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -121,7 +122,8 @@ async def test_cooldown_survives_unload_of_the_last_entry():
 
 
 @pytest.mark.asyncio
-async def test_cooldown_restored_from_store_after_restart():
+async def test_cooldown_restored_from_store_after_restart(caplog: pytest.LogCaptureFixture):
+    caplog.set_level(logging.INFO)
     until = datetime.now(UTC) + timedelta(minutes=10)
     hass = _hass()  # a restart starts with empty hass.data
     auth = _manager(hass)
@@ -131,6 +133,10 @@ async def test_cooldown_restored_from_store_after_restart():
     coord.restore_cognito_rate_limit()
 
     assert auth.cognito_rate_limit_until() == until
+    # The Store does not keep which service set the cooldown: Cognito or the
+    # PGE API (fork issue 204).
+    assert f"PGE login cooldown restored until {until.isoformat()}" in caplog.text
+    assert "Cognito" not in caplog.text
     with patch(LOGIN, AsyncMock()) as login, pytest.raises(PGERateLimitError):
         await auth.ensure_valid_token(force=True)
     login.assert_not_awaited()

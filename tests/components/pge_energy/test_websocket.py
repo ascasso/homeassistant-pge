@@ -8,7 +8,7 @@ from freezegun import freeze_time
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 
-from custom_components.pge_energy.billing_models import ProgramsSnapshot, RateCompareSnapshot
+from custom_components.pge_energy.billing_models import ProgramsSnapshot
 from custom_components.pge_energy.const import (
     CONF_ACCOUNT_ID,
     CONF_ACCOUNT_KEY,
@@ -195,38 +195,14 @@ def test_websocket_lists_only_loaded_entries(state: ConfigEntryState):
     gone.async_add_listener.assert_not_called()
 
 
-def test_tod_payload_falls_back_to_rate_compare_savings():
+def test_tod_payload_has_no_rate_compare_since_fork_issue_34():
+    """PGE has no savings source since ``getRateCompare`` was removed; the keys stay inert."""
     hass = MagicMock()
     coord = _make_coordinator(hass)
-    coord.rate_compare_snapshot = RateCompareSnapshot(
-        fetched_at=datetime(2026, 8, 10, 16, tzinfo=UTC),
-        attributes={
-            "savings": 25.0,
-            "touTotal": 150.0,
-            "basicTotal": 175.0,
-            "comparisonPeriod": "2026-01 to 2026-07",
-        },
-    )
-    payload = _tod_payload(coord)
-    assert payload["savings_total"] == 25.0
-    assert payload["savings_source"] == "rate_compare"
-    assert payload["rate_compare"] == {
-        "savings": 25.0,
-        "tou_total": 150.0,
-        "basic_total": 175.0,
-        "comparison_period": "2026-01 to 2026-07",
-        "fetched_at": "2026-08-10T16:00:00+00:00",
-    }
-
-
-def test_tod_payload_empty_rate_compare_hidden():
-    hass = MagicMock()
-    coord = _make_coordinator(hass)
-    coord.rate_compare_snapshot = RateCompareSnapshot()
     payload = _tod_payload(coord)
     assert payload["savings_total"] is None
     assert payload["savings_source"] is None
-    assert payload["rate_compare"] is None
+    assert "rate_compare" not in payload
 
 
 def test_tod_enrolled_from_programs_snapshot_dataclass():

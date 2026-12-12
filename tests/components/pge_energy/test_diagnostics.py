@@ -7,6 +7,7 @@ import pytest
 from homeassistant.const import __version__ as ha_version
 from homeassistant.core import HomeAssistant
 
+from custom_components.pge_energy.alert_state import AlertState, FailureStreak
 from custom_components.pge_energy.const import (
     CONF_CAPTURE_GRAPHQL_DIAGNOSTICS,
     VERSION,
@@ -37,6 +38,16 @@ async def test_diagnostics_reports_safe_capture_status_and_current_version():
             bill_pdf_index={},
             bill_pdf_last_success=None,
             bill_pdf_last_error=None,
+            alert_state=AlertState(
+                usage=FailureStreak(count=4, since="2026-12-01T08:00:00+00:00", reason="connection", alerted=True),
+                account_baseline={
+                    "bill_date": "2026-11-20",
+                    "amount_due_cents": 31234,
+                    "due_date": "2026-12-08",
+                    "last_payment_date": None,
+                    "autopay": True,
+                },
+            ),
         ),
         bill_pdf_summary={},
     )
@@ -67,5 +78,17 @@ async def test_diagnostics_reports_safe_capture_status_and_current_version():
         "introspection_attempted": True,
         "captured_responses": 3,
     }
+    alert_block = diagnostics["alerts"]
+    assert alert_block["usage"] == {
+        "count": 4,
+        "since": "2026-12-01T08:00:00+00:00",
+        "reason": "connection",
+        "alerted": True,
+    }
+    assert alert_block["sync_problem_reasons"] == ["usage_sync"]
+    assert alert_block["baseline_bill_date"] == "2026-11-20"
+    # Amounts stay out of diagnostics, which users attach to public issues.
+    assert "31234" not in str(alert_block)
+    assert "312.34" not in str(alert_block)
     assert result["config_entry_data"]["email"] == "**REDACTED**"
     assert result["config_entry_data"]["bearer_token"] == "**REDACTED**"

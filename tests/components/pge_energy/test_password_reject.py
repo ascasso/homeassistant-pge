@@ -564,6 +564,63 @@ async def test_remembered_reject_after_restart_prompts_once_without_sending_pass
 
 
 @pytest.mark.asyncio
+async def test_reject_with_working_refresh_sends_one_auth_failed_alert_across_polls_and_reloads(monkeypatch):
+    """Fork issue 202: one ``auth_failed`` per reject, none after a reload; no usage failure.
+
+    Each poll runs in a task of its own, as Home Assistant's refreshes do, so
+    the auth streak counts one failure per poll.
+    """
+    from custom_components.pge_energy import alerts as alerts_mod
+    from custom_components.pge_energy.alert_state import FailureStreak
+
+    sent: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        alerts_mod, "async_fire_pge_alert", lambda _hass, alert_type, **payload: sent.append((alert_type, payload))
+    )
+
+    async def _poll_in_task(target: PGECoordinator) -> dict:
+        return await asyncio.get_running_loop().create_task(_poll(target))
+
+    portal = _Portal(password_error=_WRONG_PASSWORD)
+    coord = _coordinator(_manager())
+    with portal.patches():
+        results = [await _poll_in_task(coord) for _ in range(4)]
+
+    for data in results:
+        assert data.get("stale") is not True
+    assert [alert_type for alert_type, _payload in sent] == ["auth_failed"]
+    payload = sent[0][1]
+    assert payload["reason"] == "password_rejected"
+    assert payload["source"] == "login"
+    assert payload["entry_id"] == coord.entry.entry_id
+    for secret in SECRETS:
+        assert secret not in repr(payload)
+    state = coord.import_store.alert_state
+    assert (state.auth.count, state.auth.reason, state.auth.alerted) == (4, "password_rejected", True)
+    # Every poll got data on the refresh credential: no usage failure.
+    assert state.usage == FailureStreak()
+
+    # Reload: unload retires the coordinator, the new one loads the saved state.
+    coord.retire()
+    saved = ImportStoreData.from_dict(coord.import_store.to_dict())
+    reloaded = _coordinator(
+        _manager(password_rejected=True),
+        data={**_entry_data(**{CONF_PASSWORD_REJECTED: True}), "correction_window": 2},
+    )
+    reloaded._import_store = saved
+    with portal.patches():
+        for _ in range(2):
+            data = await _poll_in_task(reloaded)
+            assert data.get("stale") is not True
+
+    assert [alert_type for alert_type, _payload in sent] == ["auth_failed"]
+    assert reloaded.import_store.alert_state.auth.count == 6
+    assert reloaded.import_store.alert_state.usage == FailureStreak()
+    # The reload's own prompt is Home Assistant's business; the alert is not repeated.
+    reloaded.entry.async_start_reauth.assert_called_once_with(reloaded.hass)
+
+
+@pytest.mark.asyncio
 async def test_accepted_password_still_resets_the_reauth_latch():
     portal = _Portal()
     coord = _coordinator(_manager())

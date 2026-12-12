@@ -26,6 +26,7 @@ from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 
 import custom_components.pge_energy as pge
+from custom_components.pge_energy.alert_manager import AlertManager
 from custom_components.pge_energy.const import DOMAIN
 from custom_components.pge_energy.coordinator import PGECoordinator, loaded_coordinators
 from custom_components.pge_energy.store import ImportStoreData
@@ -67,6 +68,8 @@ class FakeCoordinator(PGECoordinator):
         self.account_id = f"acct{entry_id[-4:]}"
         self._import_store = ImportStoreData(account_key=self.account_key)
         self._retired = False
+        # ``retire`` takes back unsent alerts first (fork issue 202).
+        self.alerts = AlertManager(self)
         self._refresh_job_active = False
         self._backfill_in_progress = False
         self._backfill_reserved = False

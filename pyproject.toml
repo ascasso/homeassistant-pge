@@ -5,7 +5,8 @@ build-backend = "setuptools.backends._legacy:_Backend"
 [project]
 name = "ha-pge-energy"
 description = "Home Assistant integration for Portland General Electric energy usage"
-requires-python = ">=3.12"
+# The Home Assistant pinned in requirements_test.txt needs Python 3.14.2 or newer (fork issue 198).
+requires-python = ">=3.14.2"
 license = {text = "MIT"}
 
 [tool.pytest.ini_options]

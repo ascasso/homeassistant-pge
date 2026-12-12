@@ -12,6 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .alert_manager import AlertManager, alert_reason
 from .api import PGEApiClient
 from .api_host import resolver_from_client
 from .auth import PGEAuthManager
@@ -22,11 +23,15 @@ from .billing_models import (
     EnergyTrackerEstimates,
     NetMeteringSnapshot,
     ProgramsSnapshot,
-    RateCompareSnapshot,
 )
 from .billing_statistics import async_refresh_billing_lifetime_totals
 from .billing_sync import async_run_billing_sync
 from .const import (
+    ALERT_REASON_API,
+    ALERT_REASON_AUTH,
+    ALERT_REASON_IMPORT,
+    ALERT_REASON_MFA_UNSUPPORTED,
+    ALERT_REASON_PASSWORD_REJECTED,
     BACKFILL_CANCEL_GRACE,
     CATCHUP_RETRY_HOURS,
     CONF_ACCOUNT_ID,
@@ -58,6 +63,7 @@ from .exceptions import (
     PGETokenRejectedError,
 )
 from .import_transaction import ImportOutcome, async_import_locked
+from .issues import async_update_issues
 from .models import (
     DataFreshness,
     ImportCheckpoint,
@@ -273,7 +279,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.lifetime_billed_usd: float | None = None
         self.bill_pdf_summary: dict[str, Any] = {}
         self.net_metering_snapshot: NetMeteringSnapshot | None = None
-        self.rate_compare_snapshot: RateCompareSnapshot | None = None
+        # One WARNING per coordinator when PGE rejects the net metering
+        # document (HTTP 400); later rejections log at DEBUG (fork issue 34).
+        self.net_metering_rejection_logged = False
         # Set for the whole unload, including the gap before a replacement is registered.
         self._retired = False
         self._post_setup_task: asyncio.Task | None = None
@@ -300,7 +308,10 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.tod = TodPricingCoordinator(hass, entry, self)
         # Peak Time Rebate event coordinator (manual schedule + detection).
         self.ptr = PtrEventCoordinator(hass, entry, self)
-        # Keep a Cognito cooldown in the Store so a restart inside it does not
+        # Operations and account-lifecycle alerts (fork issue 202); the only
+        # owner of ``import_store.alert_state`` changes.
+        self.alerts = AlertManager(self)
+        # Keep a login cooldown in the Store so a restart inside it does not
         # try another password login.
         auth_manager.on_cognito_rate_limited = self.note_cognito_rate_limited
         # Write a password reject to the entry as soon as it is known. The
@@ -407,7 +418,14 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         Called at the start of unload, before any await, so a task that is
         still between cancellation points cannot update the live entry.
+
+        Alerts noted but not sent yet are taken back first: their state goes
+        back to what it was before the notes, so unload's final flush does
+        not write a moved baseline or an ``alerted`` flag whose event was
+        never sent. The replacement coordinator sees the change again and
+        sends it once (fork issue 202).
         """
+        self.alerts.discard_unsent()
         self._retired = True
         self._import_store.retired = True
 
@@ -634,7 +652,6 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self._import_store.account_key:
             self._import_store.account_key = self.account_key
         self.net_metering_snapshot = NetMeteringSnapshot.from_dict(self._import_store.net_metering_snapshot)
-        self.rate_compare_snapshot = RateCompareSnapshot.from_dict(self._import_store.rate_compare_snapshot)
         self._hydrate_sensor_snapshots_from_store()
         # The panel's PDF button and the bill sensors' ``pdf_url`` read this;
         # without it they stay empty until the first billing sync after a start.
@@ -664,6 +681,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ):
             self.data = self._retained_poll_payload()
             self.data["stale"] = False
+        # Home Assistant forgets a non-persistent repair at restart: put back the
+        # alert repairs the stored state still calls for (fork issue 202).
+        async_update_issues(self)
 
     def _hydrate_sensor_snapshots_from_store(self) -> None:
         """Restore tip/billing/program fields sensors need after cold boot."""
@@ -1078,7 +1098,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.hass.config_entries.async_update_entry(self.entry, data=merged)
 
     def note_cognito_rate_limited(self, until: datetime) -> None:
-        """Record a Cognito cooldown in the Store; the save runs in the background.
+        """Record a login cooldown (Cognito or PGE API) in the Store; the save runs in the background.
 
         Called from inside the login path, so it never raises and never waits.
         """
@@ -1094,7 +1114,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         except Exception as exc:  # noqa: BLE001 - e.g. Home Assistant shutting down
             save.close()
-            _LOGGER.debug("PGE Cognito cooldown save not scheduled: %s", exc)
+            _LOGGER.debug("PGE login cooldown save not scheduled: %s", exc)
 
     async def _async_save_cognito_rate_limit(self) -> None:
         if self._retired:
@@ -1102,16 +1122,16 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             await self.async_save_store(critical=False)
         except Exception as exc:  # noqa: BLE001 - losing it costs at most one login after a restart
-            _LOGGER.debug("PGE Cognito cooldown save failed: %s", exc)
+            _LOGGER.debug("PGE login cooldown save failed: %s", exc)
 
     def restore_cognito_rate_limit(self) -> None:
-        """Re-apply a Cognito cooldown saved before a restart, when it is still running."""
+        """Re-apply a login cooldown saved before a restart, when it is still running."""
         until = _parse_store_dt(self._import_store.cognito_rate_limit_until)
         if until is None or until.tzinfo is None:
             self._import_store.cognito_rate_limit_until = None
             return
         if self.auth_manager.restore_cognito_rate_limit_until(until):
-            _LOGGER.info("PGE Cognito cooldown restored until %s", until.isoformat())
+            _LOGGER.info("PGE login cooldown restored until %s", until.isoformat())
             return
         self._import_store.cognito_rate_limit_until = None
 
@@ -1185,8 +1205,15 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "stale": True,
         }
 
-    def _request_reauth(self) -> None:
-        """Ask HA to show Update credentials once; never wipe downloaded history."""
+    def _request_reauth(self, reason: str = ALERT_REASON_AUTH) -> None:
+        """Ask HA to show Update credentials once; never wipe downloaded history.
+
+        Every call counts for the auth alert streak, before the latch: the
+        latch stays set while the password is rejected, and the streak counts
+        each poll that still needs new credentials (once per poll; fork issue
+        202, ``alert_manager``).
+        """
+        self.alerts.note_auth_failed(reason)
         if self._reauth_requested:
             return
         self._reauth_requested = True
@@ -1201,6 +1228,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         tracking: bool,
         auth_failed: bool = False,
         hard_exc: BaseException | None = None,
+        reason: str | None = None,
     ) -> dict[str, Any]:
         """Record a poll error without destroying already-downloaded state.
 
@@ -1211,7 +1239,13 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         CAPTCHA passes auth_failed=False. A device challenge stops this attempt
         but is not evidence the stored password is wrong, so it must not open
         a credential reauth flow or clear one that is already pending.
+
+        Every call counts one failed poll for the usage alert streak (fork
+        issue 202). ``reason`` is the alert category when there is no
+        exception to classify, or when the exception's class would name the
+        wrong one (a statistics error is ``import``); never the message text.
         """
+        self.alerts.note_poll_failed(hard_exc, auth_failed=auth_failed, reason=reason)
         self._last_api_error = message
         if tracking:
             self.fail_sync_job(message)
@@ -1227,7 +1261,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     message,
                 )
         if auth_failed:
-            self._request_reauth()
+            self._request_reauth(alert_reason(hard_exc, auth_failed=True))
         if self.has_retained_state:
             _LOGGER.error(
                 "PGE poll failed (%s) — keeping previously downloaded data; will retry",
@@ -1270,7 +1304,16 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "Update credentials",
                 str(self.entry.entry_id)[:8],
             )
-        self._request_reauth()
+        self._request_reauth(ALERT_REASON_PASSWORD_REJECTED)
+
+    def _note_mfa_unsupported(self, exc: PGEMfaUnsupportedError) -> None:
+        """Count an MFA block for both alert streaks; the caller then raises.
+
+        MFA never reaches ``_request_reauth`` or ``_async_soft_fail_poll``:
+        ``ConfigEntryAuthFailed`` makes Home Assistant open its reauth flow.
+        """
+        self.alerts.note_auth_failed(ALERT_REASON_MFA_UNSUPPORTED)
+        self.alerts.note_poll_failed(exc)
 
     async def _async_soft_fail_password_rejected(
         self,
@@ -1313,7 +1356,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
     def _apply_post_poll_update_interval(self) -> None:
-        """Prefer configured schedule, catch-up, or Cognito cooldown — whichever is later."""
+        """Prefer configured schedule, catch-up, or login cooldown — whichever is later."""
         cognito_remaining = self.auth_manager.cognito_rate_limit_remaining_seconds()
         if self._catchup_retry and not self._refresh_job_active:
             base = timedelta(hours=CATCHUP_RETRY_HOURS)
@@ -1329,8 +1372,12 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if cooldown > base:
                 self.update_interval = cooldown
                 base = cooldown
+                # A login cooldown, set by Cognito or by the PGE API (fork
+                # issues 113 and 125). The stored cooldown does not keep which
+                # one, so this line names neither; the WARNING that started it
+                # did (fork issue 204).
                 _LOGGER.info(
-                    "Deferring next PGE poll for Cognito cooldown (%.0fs)",
+                    "Deferring next PGE poll for the login cooldown (%.0fs)",
                     cognito_remaining,
                 )
         elif self._catchup_retry and not self._refresh_job_active:
@@ -1353,17 +1400,37 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             return await self._async_poll_usage()
         finally:
-            _backfill_run_generation.reset(run_token)
-            if self._refresh_suppressed:
-                # This poll was the deferred retry. Come back at the deadline
-                # instead of waiting out the full schedule. A successful poll
-                # below restores the longer interval, so this does not stick.
-                delay, _reload_blocked = self.network_refresh_delay()
-                if delay > 0:
-                    self.update_interval = timedelta(seconds=delay)
-                self._refresh_suppressed = False
-            else:
-                self._apply_post_poll_update_interval()
+            try:
+                _backfill_run_generation.reset(run_token)
+                if self._refresh_suppressed:
+                    # This poll was the deferred retry. Come back at the deadline
+                    # instead of waiting out the full schedule. A successful poll
+                    # below restores the longer interval, so this does not stick.
+                    delay, _reload_blocked = self.network_refresh_delay()
+                    if delay > 0:
+                        self.update_interval = timedelta(seconds=delay)
+                    self._refresh_suppressed = False
+                else:
+                    self._apply_post_poll_update_interval()
+            finally:
+                # Save, then send, what this poll noted for the alerts (fork
+                # issue 202). In a ``finally`` so it runs for every outcome, the
+                # ConfigEntryAuthFailed raise included; it cannot change the
+                # poll's result or exception.
+                await self._async_flush_alerts()
+
+    async def _async_flush_alerts(self) -> None:
+        """``alerts.async_flush`` for the poll's ``finally``; never raises but cancellation.
+
+        ``async_flush`` already contains its own failures. This guard keeps a
+        defect in it from replacing the poll's result or exception.
+        """
+        try:
+            await self.alerts.async_flush()
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 - alerts must never change a poll's outcome
+            _LOGGER.debug("PGE alert flush after poll failed: %s", type(err).__name__)
 
     async def _async_poll_usage(self) -> dict[str, Any]:
         if self._retired:
@@ -1406,8 +1473,10 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._note_password_rejected()
             else:
                 self._reauth_requested = False
+                self.alerts.note_auth_recovered()
         except PGEMfaUnsupportedError as exc:
             # MFA is unsupported permanently — surface reauth/setup failure.
+            self._note_mfa_unsupported(exc)
             if tracking:
                 self.fail_sync_job(str(exc))
                 await self.async_persist_sync_progress()
@@ -1481,6 +1550,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # A 401 renewal inside this loop never reaches the poll-start
                 # handler. MFA is permanent, so fail the same way it does there
                 # instead of soft-failing as an ordinary credential error.
+                self._note_mfa_unsupported(exc)
                 if tracking:
                     self.fail_sync_job(str(exc))
                     await self.async_persist_sync_progress()
@@ -1610,6 +1680,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     _format_statistics_import_error(self.hass, attempt.error),
                     tracking=tracking,
                     hard_exc=attempt.error,
+                    reason=ALERT_REASON_IMPORT,
                 )
             if attempt.result is None:
                 if attempt.outcome is ImportOutcome.RECOVERY_PENDING:
@@ -1618,7 +1689,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # merged above keeps the sensors current. The next poll retries.
                 err = _IMPORT_NOT_RUN_MESSAGES[attempt.outcome]
                 self._last_api_error = err
-                return await self._async_soft_fail_poll(err, tracking=tracking)
+                return await self._async_soft_fail_poll(err, tracking=tracking, reason=ALERT_REASON_IMPORT)
             for iso in attempt.result.cost_failed_days:
                 if iso not in failed_days:
                     failed_days.append(iso)
@@ -1632,6 +1703,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     err,
                     tracking=tracking,
                     hard_exc=exc,
+                    reason=ALERT_REASON_IMPORT,
                 )
             self.update_checkpoint(
                 min(iv.start for iv in all_intervals),
@@ -1648,6 +1720,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return await self._async_soft_fail_poll(
                 f"API error on {failed_days[0]}: {self._last_api_error}",
                 tracking=tracking,
+                reason=ALERT_REASON_API,
             )
 
         if failed_days:
@@ -1672,6 +1745,10 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             yesterday_iso in {d.isoformat() for d in days} and yesterday_iso not in verified_days
         )
 
+        # The only return of a poll that ran and was not a soft-fail, a
+        # partial one with failed days included: it ends the usage alert
+        # streak (fork issue 202).
+        self.alerts.note_poll_succeeded()
         return {
             "intervals": all_intervals,
             "total_kwh": total_kwh,

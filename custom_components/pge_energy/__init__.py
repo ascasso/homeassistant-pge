@@ -53,6 +53,7 @@ from .const import (
     CONF_ENCRYPTED_PERSON_ID,
     CONF_ENCRYPTED_PREMISE_ID,
     CONF_ENCRYPTED_SA_ID,
+    CONF_INCLUDE_BILLING,
     CONF_INCLUDE_COST,
     CONF_PASSWORD,
     CONF_PASSWORD_REJECTED,
@@ -60,6 +61,7 @@ from .const import (
     CONF_TOKEN_EXPIRES_AT,
     DEFAULT_AUTO_BACKFILL,
     DEFAULT_CAPTURE_GRAPHQL_DIAGNOSTICS,
+    DEFAULT_INCLUDE_BILLING,
     DEFAULT_INCLUDE_COST,
     DOMAIN,
     PLATFORMS,
@@ -76,6 +78,7 @@ from .coordinator import (
 from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
 from .device_lookup import async_device_for_entry
 from .import_transaction import ImportOutcome, async_import_locked
+from .issues import async_delete_issues
 from .options import (
     get_entry_option,
     history_incomplete,
@@ -301,6 +304,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
         raise ConfigEntryNotReady("PGE import state write still draining on slow storage") from exc
     # A restart inside a Cognito cooldown must not try another password login.
     coordinator.restore_cognito_rate_limit()
+    # Billing import off: drop the alert lifecycle baselines now (fork issue
+    # 202). The billing sync's early return does it too, but a poll whose
+    # every correction day fails never reaches the billing sync. The first
+    # flush (a poll's ``finally``) saves it; no event is queued.
+    if not bool(get_entry_option(entry, CONF_INCLUDE_BILLING, DEFAULT_INCLUDE_BILLING)):
+        coordinator.alerts.drop_lifecycle_baseline()
 
     # Bill PDFs used to sit under www/ (served at /local/ without login). Move
     # this account's files to the private folder before anything can read
@@ -895,6 +904,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool
     if coordinator is not None and not unload_ok:
         coordinator.unretire()
     if unload_ok:
+        # Home Assistant forgets these at restart anyway; the next load re-creates
+        # them from the alert state. A failed unload keeps them (the entry stays).
+        async_delete_issues(hass, entry.entry_id)
         with contextlib.suppress(Exception):
             # Land any coalesced write before the store cache is dropped. The
             # coordinator is already retired, so name its store object as the
@@ -947,6 +959,8 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     _cancel_post_setup_resume(entry.entry_id)
     clear_refresh_admission(entry.entry_id)
     _UPDATE_LISTENER_GENERATION.pop(entry.entry_id, None)
+    # An unloaded entry already dropped them; a failed one may still hold them.
+    async_delete_issues(hass, entry.entry_id)
     account_key = entry.data.get(CONF_ACCOUNT_KEY)
     if account_key:
         await async_clear_entry_statistics(hass, str(account_key))

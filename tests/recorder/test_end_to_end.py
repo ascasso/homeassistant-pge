@@ -56,11 +56,12 @@ from homeassistant.config_entries import (
 )
 from homeassistant.const import UnitOfTemperature
 from homeassistant.const import __version__ as ha_version
-from homeassistant.core import Context, HomeAssistant, State, callback
+from homeassistant.core import Context, Event, EventStateChangedData, HomeAssistant, State, callback
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.json import json_dumps
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import TemperatureConverter
@@ -71,6 +72,7 @@ from pytest_homeassistant_custom_component.components.recorder.common import (
 )
 
 import custom_components.pge_energy as pge_init
+from custom_components.pge_energy import alerts as pge_alerts
 from custom_components.pge_energy import api_host, backfill
 from custom_components.pge_energy import store as store_module
 from custom_components.pge_energy.auth import generate_stable_account_key
@@ -151,6 +153,8 @@ class EndToEnd:
     # Prefixes of the ERROR messages a test causes on purpose, one per record,
     # in order. Teardown fails on any other ERROR record.
     expected_errors: list[str] = field(default_factory=list)
+    # Every ``pge_energy_alert`` bus event since before the config flow.
+    alerts: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def coordinator(self) -> PGECoordinator:
@@ -296,6 +300,13 @@ async def e2e(
         if change is ConfigEntryChange.ADDED and entry.domain == DOMAIN:
             hass.config_entries.async_update_entry(entry, options=SHORT_HISTORY)
 
+    alerts: list[dict[str, Any]] = []
+
+    @callback
+    def _record_alert(event: Event) -> None:
+        alerts.append(dict(event.data))
+
+    unsub_alerts = hass.bus.async_listen(pge_alerts.ALERT_DOMAIN_EVENT, _record_alert)
     with backend.patch():
         unsub = async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, _short_history)
         try:
@@ -312,7 +323,7 @@ async def e2e(
         entry: ConfigEntry = result["result"]
         assert entry.state is ConfigEntryState.LOADED
 
-        setup = EndToEnd(hass, entry, backend, Context(user_id=hass_admin_user.id))
+        setup = EndToEnd(hass, entry, backend, Context(user_id=hass_admin_user.id), alerts=alerts)
         # Done when the history job is complete and the tip (today 00:00) is in.
         await _settle(
             hass,
@@ -340,6 +351,7 @@ async def e2e(
             assert len(errors) == len(setup.expected_errors), errors
             for message, prefix in zip(errors, setup.expected_errors, strict=True):
                 assert message.startswith(prefix), errors
+    unsub_alerts()
     _reset_process_state()
 
 
@@ -552,11 +564,76 @@ async def test_entities_show_the_synced_values(e2e: EndToEnd) -> None:
     # The statement dates for the panel's Last cycle (fork issue 189): the
     # current statement, then the one before it, from the payment history.
     assert _panel_statements(e2e.hass)[:2] == FIXTURE_LAST_TWO_STATEMENTS
+    # Net metering (fork issue 34): the portal's document, flattened, and no
+    # rate compare request (PGE rejected it and the portal no longer has one).
+    net_metering_requests = e2e.backend.operations("GetNetMeteringDetails")
+    assert net_metering_requests  # one per billing sync
+    for request in net_metering_requests:
+        assert "isFirstBillGenerated" in request.json["query"]
+        assert set(request.json["variables"]["params"]) == {"encryptedAccountId", "encryptedPremiseId"}
+    net_metering = e2e.state("sensor", "net_metering")
+    assert net_metering.state == "review_in_progress"
+    assert net_metering.attributes["application_submit_date"] == "2026-06-30"
+    assert net_metering.attributes["is_first_bill_generated"] is False
+    assert "excess_generation" not in net_metering.attributes
+    assert not [r for r in e2e.backend.requests if r.operation and r.operation.lower() == "getratecompare"]
+    assert e2e.state("sensor", "tod_vs_basic_savings").state == "unknown"
+
+    # The alert summary entities (fork issue 202): healthy after a clean sync.
+    assert e2e.state("binary_sensor", "sync_problem").state == "off"
+    assert e2e.state("binary_sensor", "reauth_required").state == "off"
+    assert e2e.state("binary_sensor", "reauth_required").attributes["consecutive_auth_failures"] == 0
+    failed_days = e2e.state("sensor", "failed_days")
+    assert failed_days.state == "0"
+    assert failed_days.attributes["dates"] == []
+    assert "state_class" not in failed_days.attributes
+    assert e2e.state("event", "alerts").state == "unknown"
 
     store = e2e.coordinator.import_store
     assert sorted(store.completed_local_dates) == [d.isoformat() for d in DAILY_DAYS + HOURLY_DAYS]
     assert store.failed_local_dates == []
     assert store.target_start is None
+
+
+async def test_alert_entities_follow_the_alert_state_and_alerts(e2e: EndToEnd) -> None:
+    hass = e2e.hass
+    alert_state = e2e.coordinator.import_store.alert_state
+    alert_state.billing.count = 3
+    alert_state.billing.since = "2026-07-22T10:00:00+00:00"
+    alert_state.billing.reason = "api"
+    alert_state.billing.alerted = True
+    e2e.coordinator.import_store.failed_local_dates.append("2026-07-21")
+    e2e.coordinator.async_update_listeners()
+    await hass.async_block_till_done()
+
+    problem = e2e.state("binary_sensor", "sync_problem")
+    assert problem.state == "on"
+    assert problem.attributes["reasons"] == ["billing_sync"]
+    assert problem.attributes["billing_failed_syncs"] == 3
+    assert e2e.state("binary_sensor", "reauth_required").state == "off"
+    failed_days = e2e.state("sensor", "failed_days")
+    assert failed_days.state == "1"
+    assert failed_days.attributes["newest"] == "2026-07-21"
+
+    # Another entry's alert does not reach this entry's entity; its own does.
+    pge_alerts.async_fire_pge_alert(hass, "new_bill", entry_id="another-entry", source="billing", amount=1)
+    await hass.async_block_till_done()
+    assert e2e.state("event", "alerts").state == "unknown"
+    pge_alerts.async_fire_pge_alert(
+        hass, "new_bill", entry_id=e2e.entry.entry_id, account_key=ACCOUNT_KEY, source="billing", amount=300.13
+    )
+    await hass.async_block_till_done()
+    alert = e2e.state("event", "alerts")
+    assert alert.attributes["event_type"] == "new_bill"
+    assert alert.attributes["amount"] == 300.13
+    assert "entry_id" not in alert.attributes
+
+    alert_state.billing.count = 0
+    alert_state.billing.alerted = False
+    e2e.coordinator.import_store.failed_local_dates.remove("2026-07-21")
+    e2e.coordinator.async_update_listeners()
+    await hass.async_block_till_done()
+    assert e2e.state("binary_sensor", "sync_problem").state == "off"
 
 
 async def test_statistics_are_imported_on_external_ids_only(e2e: EndToEnd) -> None:
@@ -994,3 +1071,221 @@ async def test_remove_entry_clears_its_statistics(e2e: EndToEnd, hass_storage: d
     assert import_state_key not in hass_storage
     assert panel_key not in hass_storage
     assert _pending_pge_tasks() == []
+
+
+# ---------------------------------------------------------------------------
+# Alerts for automations (fork issue 202)
+# ---------------------------------------------------------------------------
+
+
+class _AlertsEntityLog:
+    """Each alert the Alerts event entity shows, in order, as (event_type, attributes).
+
+    A state change is a new alert when its state (the time of the alert)
+    differs from every one seen before: a reload removes the entity and
+    restores its last alert, which is not a new one.
+    """
+
+    def __init__(self, e2e: EndToEnd) -> None:
+        self.alerts: list[tuple[str, dict[str, Any]]] = []
+        self._seen: set[str] = set()
+        self.unsub = async_track_state_change_event(e2e.hass, [e2e.entity_id("event", "alerts")], self._on_change)
+
+    @callback
+    def _on_change(self, event: Event[EventStateChangedData]) -> None:
+        state = event.data["new_state"]
+        if state is None or state.state in ("unknown", "unavailable") or state.state in self._seen:
+            return
+        self._seen.add(state.state)
+        attributes = dict(state.attributes)
+        self.alerts.append((attributes.pop("event_type"), attributes))
+
+    @property
+    def types(self) -> list[str]:
+        return [alert_type for alert_type, _attributes in self.alerts]
+
+
+def _alert_types(e2e: EndToEnd) -> list[str]:
+    return [alert["alert_type"] for alert in e2e.alerts]
+
+
+async def _open_refresh_breaker(e2e: EndToEnd, freezer: FrozenDateTimeFactory) -> None:
+    """Let the refresh the set-up sync asked for run, as ``test_services`` does."""
+    freezer.tick(timedelta(seconds=62))
+    await _settle(e2e.hass)
+
+
+async def _refresh(e2e: EndToEnd, freezer: FrozenDateTimeFactory) -> None:
+    """One manual refresh past the 60-second breaker; returns when its poll ended."""
+    freezer.tick(timedelta(seconds=62))
+    hourly_before = len(e2e.backend.usage_requests("HOURLY"))
+    await e2e.call("refresh", {"entry_id": e2e.entry.entry_id})
+    coordinator = e2e.coordinator
+    await _settle(
+        e2e.hass,
+        lambda: (
+            len(e2e.backend.usage_requests("HOURLY")) >= hourly_before + 3
+            and coordinator.sync_progress.status in ("complete", "failed")
+        ),
+        describe=lambda: coordinator.sync_progress,
+    )
+
+
+async def test_account_changes_send_one_alert_each(e2e: EndToEnd, freezer: FrozenDateTimeFactory) -> None:
+    """New bill, Auto Pay and program alerts: once each, none at install, none again after a reload."""
+    hass, backend, entry = e2e.hass, e2e.backend, e2e.entry
+    # The first sync took the baselines and sent nothing.
+    assert e2e.alerts == []
+    alert_state = e2e.coordinator.import_store.alert_state
+    assert alert_state.account_baseline is not None
+    assert alert_state.account_baseline["bill_date"] == "2026-07-13"
+    assert alert_state.programs_baseline is not None
+    assert alert_state.programs_baseline["time_of_day"] is False
+    entity = _AlertsEntityLog(e2e)
+    try:
+        await _open_refresh_breaker(e2e, freezer)
+        assert e2e.alerts == []
+
+        # PGE closes a statement: one new_bill, and the amount due moves with it.
+        backend.issue_bill(
+            bill_date=date(2026, 7, 21),
+            period_start=date(2026, 7, 6),
+            period_end=date(2026, 7, 20),
+            amount_due=150.25,
+            due_date=date(2026, 8, 7),
+            kwh=700,
+        )
+        await _refresh(e2e, freezer)
+        assert _alert_types(e2e) == ["new_bill", "amount_due_changed"]
+        new_bill, amount_due = e2e.alerts
+        assert new_bill == {
+            "alert_type": "new_bill",
+            "entry_id": entry.entry_id,
+            "account_key": ACCOUNT_KEY,
+            "source": "billing",
+            "bill_date": "2026-07-21",
+            "period_start": "2026-07-06",
+            "period_end": "2026-07-20",
+            "amount": 150.25,
+            "kwh": 700,
+            "due_date": "2026-08-07",
+        }
+        assert amount_due == {
+            "alert_type": "amount_due_changed",
+            "entry_id": entry.entry_id,
+            "account_key": ACCOUNT_KEY,
+            "source": "billing",
+            "amount_due": 150.25,
+            "previous_amount_due": 300.13,
+            "due_date": "2026-08-07",
+            "previous_due_date": "2026-07-30",
+            "cause": "new_bill",
+        }
+
+        # Auto Pay off and Time of Day on in the same sync: Auto Pay at once,
+        # the program flip only when the next sync shows it again.
+        backend.autopay_enrolled = False
+        backend.time_of_day_enrolled = True
+        await _refresh(e2e, freezer)
+        assert _alert_types(e2e)[2:] == ["autopay_changed"]
+        assert e2e.alerts[2]["enrolled"] is False
+        assert e2e.alerts[2]["previous"] is True
+        assert e2e.coordinator.import_store.alert_state.program_candidates == {"time_of_day": True}
+
+        await _refresh(e2e, freezer)
+        assert _alert_types(e2e)[3:] == ["program_enrollment_changed"]
+        assert {key: e2e.alerts[3][key] for key in ("program", "enrolled", "previous", "source")} == {
+            "program": "time_of_day",
+            "enrolled": True,
+            "previous": False,
+            "source": "billing",
+        }
+        # A sync with nothing new sends nothing.
+        await _refresh(e2e, freezer)
+        assert len(e2e.alerts) == 4
+
+        # The Alerts entity showed the same alerts, without entry_id.
+        assert entity.types == _alert_types(e2e)
+        for (_alert_type, attributes), payload in zip(entity.alerts, e2e.alerts, strict=True):
+            assert "entry_id" not in attributes
+            expected = {k: v for k, v in payload.items() if k not in ("entry_id", "alert_type")}
+            assert {k: attributes[k] for k in expected} == expected
+
+        # No identifier, email or server text in any payload.
+        text = json_dumps(e2e.alerts)
+        for secret in (ACCOUNT_ID, EMAIL, "<REDACTED>", "SYNTHETIC_"):
+            assert secret not in text, secret
+
+        # Reload, then refresh: the stored state holds, nothing is sent again.
+        stored = e2e.coordinator.import_store.alert_state.to_dict()
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await _settle(hass)
+        assert e2e.coordinator.import_store.alert_state.to_dict() == stored
+        await _refresh(e2e, freezer)
+        assert len(e2e.alerts) == 4
+        assert len(entity.alerts) == 4
+        assert e2e.state("event", "alerts").attributes["event_type"] == "program_enrollment_changed"
+    finally:
+        entity.unsub()
+    await async_wait_recording_done(hass)
+
+
+async def test_three_failed_polls_send_sync_failed_once(e2e: EndToEnd, freezer: FrozenDateTimeFactory) -> None:
+    """Usage answers HTTP 500: the third failed poll sends sync_failed, a good poll sync_recovered."""
+    hass, backend = e2e.hass, e2e.backend
+    entity = _AlertsEntityLog(e2e)
+    try:
+        await _open_refresh_breaker(e2e, freezer)
+        backend.usage_error_status = 500
+        for failed_polls in (1, 2):
+            await _refresh(e2e, freezer)
+            assert e2e.alerts == [], failed_polls
+            problem = e2e.state("binary_sensor", "sync_problem")
+            assert problem.state == "off"
+            assert problem.attributes["usage_failed_polls"] == failed_polls
+            assert problem.attributes["usage_reason"] == "api"
+
+        await _refresh(e2e, freezer)
+        assert _alert_types(e2e) == ["sync_failed"]
+        (failed,) = e2e.alerts
+        assert {key: failed[key] for key in ("entry_id", "account_key", "source", "reason", "failed_polls")} == {
+            "entry_id": e2e.entry.entry_id,
+            "account_key": ACCOUNT_KEY,
+            "source": "poll",
+            "reason": "api",
+            "failed_polls": 3,
+        }
+        # The streak began at the first failed poll; the set-up sync was the last success.
+        since = datetime.fromisoformat(failed["since"])
+        last_success = datetime.fromisoformat(failed["last_success"])
+        assert NOW <= last_success < since <= dt_util.utcnow()
+        problem = e2e.state("binary_sensor", "sync_problem")
+        assert problem.state == "on"
+        assert problem.attributes["reasons"] == ["usage_sync"]
+        assert problem.attributes["usage_failing_since"] == failed["since"]
+        assert e2e.state("binary_sensor", "reauth_required").state == "off"
+        # Every correction day failed.
+        assert e2e.state("sensor", "failed_days").attributes["dates"] == ["2026-07-20", "2026-07-21", "2026-07-22"]
+        # A fourth failed poll sends nothing more.
+        await _refresh(e2e, freezer)
+        assert _alert_types(e2e) == ["sync_failed"]
+
+        backend.usage_error_status = None
+        await _refresh(e2e, freezer)
+        assert _alert_types(e2e) == ["sync_failed", "sync_recovered"]
+        recovered = e2e.alerts[1]
+        assert recovered["since"] == failed["since"]
+        assert recovered["failed_polls"] == 4
+        assert recovered["source"] == "poll"
+        assert e2e.state("binary_sensor", "sync_problem").state == "off"
+        # The closed days completed again. Today, still being published, stays
+        # on the list from its failed fetch until a later poll completes it.
+        assert e2e.state("sensor", "failed_days").attributes["dates"] == ["2026-07-22"]
+        assert entity.types == _alert_types(e2e)
+    finally:
+        entity.unsub()
+    # Each failed poll logs the soft-fail ERROR (retained data kept).
+    e2e.expected_errors.extend(["PGE poll failed (API error on 2026-07-20: "] * 4)
+    await async_wait_recording_done(hass)

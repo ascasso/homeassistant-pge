@@ -262,6 +262,9 @@ def _make_coordinator(entry_id: str = "entry1") -> PGECoordinator:
     hass = MagicMock()
     hass.data = {}
     hass.config_entries.async_update_entry = MagicMock()
+    # A poll's alert flush (fork issue 202) can make an enqueued Store save;
+    # close its debounce coroutine instead of leaving it unawaited on a mock.
+    hass.async_create_background_task = MagicMock(side_effect=lambda coro, **_kwargs: coro.close())
     entry = MagicMock()
     entry.entry_id = entry_id
     entry.data = {

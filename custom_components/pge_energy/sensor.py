@@ -55,6 +55,7 @@ from .const import (
     ENTITY_UNIQUE_EST_CURRENT_CHARGES,
     ENTITY_UNIQUE_EST_NEXT_BILL_MAX,
     ENTITY_UNIQUE_EST_NEXT_BILL_MIN,
+    ENTITY_UNIQUE_FAILED_DAYS,
     ENTITY_UNIQUE_HOURLY_COMPENSATION,
     ENTITY_UNIQUE_HOURLY_COST,
     ENTITY_UNIQUE_HOURLY_ENERGY,
@@ -214,6 +215,7 @@ async def async_setup_entry(
         PGESyncEtaSensor(coordinator, account_key),
         PGESyncDetailSensor(coordinator, account_key),
         PGESyncErrorSensor(coordinator, account_key),
+        PGEFailedDaysSensor(coordinator, account_key),
     ]
     if bool(get_entry_option(entry, CONF_INCLUDE_DIAGNOSTICS, DEFAULT_INCLUDE_DIAGNOSTICS)):
         entities.extend(
@@ -885,6 +887,49 @@ class PGESyncErrorSensor(PGEBaseEntity, SensorEntity):
         return self.coordinator.sync_progress.error
 
 
+# Newest failed dates listed in the Failed days attributes.
+FAILED_DAYS_LISTED = 31
+
+
+class PGEFailedDaysSensor(PGEBaseEntity, SensorEntity):
+    """How many Pacific days are on the failed list (fork issue 202).
+
+    No device class and no state class, so it records no statistics. The
+    list is the import Store's ``failed_local_dates``, a short list of ISO
+    dates, so reading it on every state write is cheap. Publication lag puts
+    recent days on it for a while; an automation that wants only a long
+    outage reads ``oldest``.
+    """
+
+    _attr_translation_key = "failed_days"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_unique_id: str
+
+    def __init__(self, coordinator: PGECoordinator, account_key: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{account_key}_{ENTITY_UNIQUE_FAILED_DAYS}"
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    def _dates(self) -> list[str]:
+        return sorted({iso for iso in self.coordinator.import_store.failed_local_dates if isinstance(iso, str)})
+
+    @property
+    def native_value(self) -> int:
+        return len(self._dates())
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        dates = self._dates()
+        return {
+            "dates": dates[-FAILED_DAYS_LISTED:],
+            "oldest": dates[0] if dates else None,
+            "newest": dates[-1] if dates else None,
+        }
+
+
 # ---------------------------------------------------------------------------
 # Billing / programs sensors (gated on include_billing)
 # ---------------------------------------------------------------------------
@@ -1398,13 +1443,30 @@ class PGENetMeteringSensor(PGEBaseEntity, SensorEntity):
 
     @property
     def native_value(self) -> str | None:
+        """Mirror the portal's card: billing started, else the application step.
+
+        ``enrolled`` once PGE has generated the first net metering bill; before
+        that the application status in lower case (``application_received``,
+        ``review_in_progress``, ``approval``, ``meter_updates_and_inspection``,
+        ``solar_on``), or ``unknown`` when that application has no status;
+        ``not_enrolled`` when PGE says no bill and sends no application
+        (fork issue 34).
+        """
         snapshot = self.coordinator.net_metering_snapshot
         if snapshot is None:
             return None
-        enrolled = snapshot.attributes.get("isEnrolled")
-        if enrolled is True:
+        attrs = snapshot.attributes
+        first_bill = attrs.get("is_first_bill_generated")
+        if first_bill is True:
             return "enrolled"
-        if enrolled is False:
+        if "application_status" in attrs:
+            # PGE sent an application; with no status the portal shows
+            # "unknown" too. Capped at the 255 characters a state can hold.
+            status = attrs.get("application_status")
+            if isinstance(status, str) and status.strip():
+                return status.strip().lower()[:255]
+            return "unknown"
+        if first_bill is False:
             return "not_enrolled"
         return "unknown"
 
@@ -1512,11 +1574,11 @@ class PGETodPriceSensor(_TodSensor):
 
 
 class PGETodVsBasicSavingsSensor(_TodSensor):
-    """Portal-reported cumulative TOD vs Basic service savings (USD).
+    """Portal-reported TOD vs Basic service savings (USD).
 
-    ``None`` until the portal exposes a savings figure; the panel computes its
-    own local counterfactual from the rate card when this is unavailable.
-    Reads the confirmed ``getRateCompare`` savings aggregate.
+    Has no source today: its only one was ``getRateCompare``, which PGE
+    rejected and its portal no longer has (fork issue 34), so it stays
+    ``unknown``. The panel computes its own local estimate from the rate card.
     """
 
     _attr_translation_key = "tod_vs_basic_savings"
@@ -1529,20 +1591,8 @@ class PGETodVsBasicSavingsSensor(_TodSensor):
 
     @property
     def native_value(self) -> float | None:
-        rate_compare = self.coordinator.rate_compare_snapshot
-        if rate_compare is not None and rate_compare.has_data:
-            return rate_compare.savings
         return None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        attrs = self._tod_attrs()
-        rate_compare = self.coordinator.rate_compare_snapshot
-        if rate_compare is not None and rate_compare.has_data:
-            attrs["rate_compare_savings"] = rate_compare.savings
-            attrs["rate_compare_tou_total"] = rate_compare.tou_total
-            attrs["rate_compare_basic_total"] = rate_compare.basic_total
-            attrs["rate_compare_period"] = rate_compare.comparison_period
-            if rate_compare.fetched_at is not None:
-                attrs["rate_compare_fetched_at"] = rate_compare.fetched_at.isoformat()
-        return attrs
+        return self._tod_attrs()

@@ -72,7 +72,7 @@ import {
   todPeriodForPacific,
   todRateAt,
   todWeekDays,
-} from "./data.js?v=0.14.4";
+} from "./data.js?v=0.15.0";
 import {
   baseloadFloor,
   cycleCumulative,
@@ -109,8 +109,8 @@ import {
   duckHourProfiles,
   duckMonthBars,
   hasExport,
-} from "./chart-series.js?v=0.14.4";
-import { galleryDayWindow, galleryRecordCurrent, openChartDialog, renderBaseloadHistory, renderBillExplainer, renderBillingCharts, renderInsights, renderLoadShape, renderShiftSimulator, renderSolarCharts, renderTodCharts, renderWeatherMoney, rerenderFactoryHosts, runGalleryFactory, suspendChartDialog } from "./chart-gallery.js?v=0.14.4";
+} from "./chart-series.js?v=0.15.0";
+import { galleryDayWindow, galleryRecordCurrent, openChartDialog, renderBaseloadHistory, renderBillExplainer, renderBillingCharts, renderInsights, renderLoadShape, renderShiftSimulator, renderSolarCharts, renderTodCharts, renderWeatherMoney, rerenderFactoryHosts, runGalleryFactory, suspendChartDialog } from "./chart-gallery.js?v=0.15.0";
 import {
   createBarChart,
   createLineChart,
@@ -121,9 +121,9 @@ import {
   ensureEcharts,
   renderHeatmap,
   seriesColors,
-} from "./charts.js?v=0.14.4";
-import { sparklineSvg } from "./svg-helpers.js?v=0.14.4";
-import { applyPanelTheme, todColors } from "./theme.js?v=0.14.4";
+} from "./charts.js?v=0.15.0";
+import { sparklineSvg } from "./svg-helpers.js?v=0.15.0";
+import { applyPanelTheme, todColors } from "./theme.js?v=0.15.0";
 
 /** @type {Record<string, string>} */
 export const PANEL_SECTION_ANCHORS = {
@@ -6626,9 +6626,7 @@ class PgeEnergyPanel extends HTMLElement {
         ? "Cannot tell yet — rates missing."
         : "Cannot tell yet — rates missing.";
     } else if (Math.abs(localSavings) < 0.01) {
-      verdictText = enrolled
-        ? "About the same as the Basic rate card"
-        : "About the same as billed energy";
+      verdictText = "About the same as the Basic rate card";
     } else if ((enrolled && localSavings < 0) || (!enrolled && localSavings > 0)) {
       // Enrolled: negative savings = costing more. Not enrolled: positive savings = would save.
       verdictClass += enrolled ? " cost-more" : " save";
@@ -6702,9 +6700,9 @@ class PgeEnergyPanel extends HTMLElement {
       `;
     }
 
-    const mathNote = enrolled
-      ? `Versus the Basic rate card${windowLabel ? ` (${windowLabel})` : ""}, not a full bill.`
-      : `Versus billed energy${windowLabel ? ` (${windowLabel})` : ""}, not a full bill.`;
+    // Enrolled or not, the comparison is the local Basic estimate:
+    // localSavings is localBasicTotal - localTodTotal.
+    const mathNote = `Versus the Basic rate card${windowLabel ? ` (${windowLabel})` : ""}, not a full bill.`;
     const money = (n) => (n == null ? "—" : this._fmt(n, "", true));
     const line = (label, amount, rate, note) => `<tr>
       <td>${label}</td>

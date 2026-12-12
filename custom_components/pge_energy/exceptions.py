@@ -64,6 +64,17 @@ class PGERedirectError(PGEConnectionError):
     """
 
 
+class PGEDocumentRejectedError(PGEConnectionError):
+    """The GraphQL route answered HTTP 400 with a JSON body.
+
+    The server refused the document itself, for example a field or a variable
+    type its schema does not have, so the same request fails every time
+    (fork issue 34). It stays a ``PGEConnectionError`` so every existing
+    handler treats it as before; a caller that wants to report a rejected
+    document louder than an outage catches this class first.
+    """
+
+
 class PGEGraphQLError(PGEError):
     def __init__(self, message: str, errors: list[dict] | None = None) -> None:
         super().__init__(message)
