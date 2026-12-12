@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -425,6 +426,157 @@ class NetMeteringSnapshot:
             attributes=(
                 {k: v for k, v in attrs.items() if k in NET_METERING_FIELDS} if isinstance(attrs, dict) else {}
             ),
+        )
+
+
+def _finite_float(raw: object) -> float | None:
+    """A finite float from a number or numeric string, else ``None``."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int | float):
+        value = float(raw)
+    elif isinstance(raw, str):
+        try:
+            value = float(raw.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _whole_count(raw: object) -> int | None:
+    """A non-negative whole count from a finite number, else ``None``."""
+    value = _finite_float(raw)
+    if value is None or value < 0 or value != int(value):
+        return None
+    return int(value)
+
+
+# Bills the portal's Time of Day chart keeps, newest last (fork issue 214).
+TOD_SUMMARY_MAX_BILLS = 12
+
+
+@dataclass(frozen=True, slots=True)
+class TodBillComparisonRow:
+    """One bill of ``timeofDaySummaryDetails``: Basic and Time of Day cost (USD)."""
+
+    bill_date: str  # Pacific calendar date as PGE wrote it, ``YYYY-MM-DD``
+    basic_bill_amount: float | None = None
+    tod_bill_amount: float | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "bill_date": self.bill_date,
+            "basic_bill_amount": self.basic_bill_amount,
+            "tod_bill_amount": self.tod_bill_amount,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class TodSavingsSummary:
+    """PGE's ``timeOfDaySummaryInfo``: Time of Day vs Basic over its compared bills.
+
+    ``delta_basic_to_tod_amount`` is PGE's own figure in USD: positive means
+    Time of Day cost less than Basic over the compared bills (savings with
+    Time of Day), negative means Basic would have cost less. The portal shows
+    ``abs(delta)`` under "Your estimated savings" when it is >= 0 and under
+    "Your estimated savings on Basic service" when it is < 0. For an enrolled
+    account the Basic figures are PGE's estimate; for an account not enrolled
+    the Time of Day figures are.
+    """
+
+    basic_bill_amount: float | None = None
+    tod_bill_amount: float | None = None
+    delta_basic_to_tod_amount: float | None = None
+    number_of_calculated_bills: int | None = None
+    total_number_of_bills: int | None = None
+    bills: tuple[TodBillComparisonRow, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "basic_bill_amount": self.basic_bill_amount,
+            "tod_bill_amount": self.tod_bill_amount,
+            "delta_basic_to_tod_amount": self.delta_basic_to_tod_amount,
+            "number_of_calculated_bills": self.number_of_calculated_bills,
+            "total_number_of_bills": self.total_number_of_bills,
+            "bills": [row.to_dict() for row in self.bills],
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> TodSavingsSummary | None:
+        if not isinstance(data, dict):
+            return None
+        rows: list[TodBillComparisonRow] = []
+        raw_bills = data.get("bills")
+        if isinstance(raw_bills, list):
+            for raw in raw_bills:
+                if not isinstance(raw, dict):
+                    continue
+                bill_date = raw.get("bill_date")
+                if not isinstance(bill_date, str) or len(bill_date) != 10:
+                    continue
+                rows.append(
+                    TodBillComparisonRow(
+                        bill_date=bill_date,
+                        basic_bill_amount=_finite_float(raw.get("basic_bill_amount")),
+                        tod_bill_amount=_finite_float(raw.get("tod_bill_amount")),
+                    )
+                )
+        return cls(
+            basic_bill_amount=_finite_float(data.get("basic_bill_amount")),
+            tod_bill_amount=_finite_float(data.get("tod_bill_amount")),
+            delta_basic_to_tod_amount=_finite_float(data.get("delta_basic_to_tod_amount")),
+            number_of_calculated_bills=_whole_count(data.get("number_of_calculated_bills")),
+            total_number_of_bills=_whole_count(data.get("total_number_of_bills")),
+            bills=newest_bills(rows),
+        )
+
+
+def newest_bills(rows: list[TodBillComparisonRow]) -> tuple[TodBillComparisonRow, ...]:
+    """Sort by bill date (oldest first, as the portal plots) and keep the newest 12."""
+    ordered = sorted(rows, key=lambda row: row.bill_date)
+    return tuple(ordered[-TOD_SUMMARY_MAX_BILLS:])
+
+
+@dataclass(frozen=True, slots=True)
+class TodSummarySnapshot:
+    """Last answer to ``getAccountDetails`` ``timeOfDayInfo`` (fork issue 214).
+
+    ``summary`` is ``None`` when PGE answered with a null
+    ``timeOfDaySummaryInfo``: a valid answer meaning PGE has no comparison yet
+    (the portal asks to check back after the first full Time of Day bill).
+    No identifier is kept: ``accountId``, ``accountNumber``, and the premise
+    and service agreement ids of the answer are dropped.
+    """
+
+    fetched_at: datetime | None = None
+    enrollment_status: str | None = None
+    is_eligible: bool | None = None
+    ineligibility_type: str | None = None
+    summary: TodSavingsSummary | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "fetched_at": _dt_iso(self.fetched_at),
+            "enrollment_status": self.enrollment_status,
+            "is_eligible": self.is_eligible,
+            "ineligibility_type": self.ineligibility_type,
+            "summary": self.summary.to_dict() if self.summary is not None else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object] | None) -> TodSummarySnapshot | None:
+        if not data or not isinstance(data, dict):
+            return None
+        status = data.get("enrollment_status")
+        ineligibility = data.get("ineligibility_type")
+        return cls(
+            fetched_at=_parse_iso_dt(data.get("fetched_at")),
+            enrollment_status=status if isinstance(status, str) else None,
+            is_eligible=_bool_or_none(data.get("is_eligible")),
+            ineligibility_type=ineligibility if isinstance(ineligibility, str) else None,
+            summary=TodSavingsSummary.from_dict(data.get("summary")),
         )
 
 

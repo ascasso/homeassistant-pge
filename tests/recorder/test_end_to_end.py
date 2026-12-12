@@ -577,6 +577,18 @@ async def test_entities_show_the_synced_values(e2e: EndToEnd) -> None:
     assert net_metering.attributes["is_first_bill_generated"] is False
     assert "excess_generation" not in net_metering.attributes
     assert not [r for r in e2e.backend.requests if r.operation and r.operation.lower() == "getratecompare"]
+    # PGE's Time of Day vs Basic comparison (fork issue 214): the portal's
+    # variables, and a null summary leaves the sensor unknown.
+    summary_requests = e2e.backend.operations("getAccountDetails")
+    assert summary_requests  # one per billing sync
+    for request in summary_requests:
+        assert "timeOfDaySummaryInfo" in request.json["query"]
+        (entry,) = request.json["variables"]["params"]["accountNumberList"]
+        assert entry["accountNumber"] == e2e.backend.account_id
+        assert entry["encryptedPersonId"]
+    assert e2e.coordinator.tod_summary is not None
+    assert e2e.coordinator.tod_summary.summary is None
+    assert e2e.coordinator.import_store.tod_summary_snapshot["summary"] is None
     assert e2e.state("sensor", "tod_vs_basic_savings").state == "unknown"
 
     # The alert summary entities (fork issue 202): healthy after a clean sync.

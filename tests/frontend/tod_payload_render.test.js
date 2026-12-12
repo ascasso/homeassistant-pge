@@ -114,7 +114,7 @@ function newPayload() {
     basic_rate_source: "catalog",
     savings_total: null,
     savings_source: null,
-    rate_compare: null,
+    tod_summary: null,
     enrolled: false,
     catalogs: newCatalogs(),
     basic_comparison_rate: 0.16908,
@@ -265,6 +265,66 @@ for (const method of ["_renderTodBodyMain"]) {
       const html = await render(tod, method);
       assert.match(html, /<h2>Time of Day<\/h2>/);
       assert.ok(!html.includes("tod-rates-used"));
+    });
+
+    /** The PGE official comparison card, or "" when absent (fork issue 214). */
+    function officialCard(html) {
+      const start = html.indexOf('<div class="tod-counterfactual official"');
+      if (start < 0) return "";
+      return html.slice(start, html.indexOf("</div>\n        </div>", start));
+    }
+
+    function withSummary(delta, enrolled) {
+      return {
+        ...newPayload(),
+        enrolled,
+        savings_total: delta,
+        savings_source: "pge_tod_summary",
+        tod_summary: {
+          basic_bill_amount: 410.5,
+          tod_bill_amount: 398.25,
+          delta_basic_to_tod_amount: delta,
+          number_of_calculated_bills: 3,
+          total_number_of_bills: 3,
+          bills: [],
+        },
+      };
+    }
+
+    it("shows no official card while PGE has no comparison", async () => {
+      const html = await render(newPayload(), method);
+      assert.equal(officialCard(html), "");
+      assert.ok(!html.includes("PGE TOD vs Basic savings"));
+      // The local estimate hero stays, and says PGE has nothing to compare yet.
+      assert.ok(html.includes("How this was calculated"));
+      assert.ok(html.includes("PGE has no official comparison for this account yet"));
+    });
+
+    it("states a positive delta as Time of Day savings", async () => {
+      const html = await render(withSummary(12.25, true), method);
+      const card = officialCard(html);
+      assert.ok(card.includes("PGE TOD vs Basic savings"));
+      assert.ok(card.includes("Time of Day saved $12.25 vs Basic over 3 bills."), card);
+      assert.ok(card.includes("PGE's own figure, not a local estimate. The Basic cost is PGE's estimate."), card);
+      assert.ok(card.includes('data-tone="tod_cheaper"'));
+      // The local hero is still there below it, and does not pretend to match.
+      assert.ok(html.indexOf("PGE TOD vs Basic savings") < html.indexOf("How this was calculated"));
+      assert.ok(html.includes("covers 3 bills, not this window"));
+    });
+
+    it("states a negative delta as Basic being cheaper", async () => {
+      const html = await render(withSummary(-7.5, true), method);
+      const card = officialCard(html);
+      assert.ok(card.includes("Basic would have cost $7.50 less over 3 bills."), card);
+      assert.ok(card.includes('data-tone="basic_cheaper"'));
+      assert.ok(!card.includes("saved"));
+    });
+
+    it("words an account not enrolled as what Time of Day would have done", async () => {
+      const saved = officialCard(await render(withSummary(5, false), method));
+      assert.ok(saved.includes("Time of Day would have saved $5.00 vs Basic over 3 bills."), saved);
+      const cost = officialCard(await render(withSummary(-5, false), method));
+      assert.ok(cost.includes("Time of Day would have cost $5.00 more than Basic over 3 bills."), cost);
     });
   });
 }

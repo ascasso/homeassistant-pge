@@ -14,6 +14,9 @@ from custom_components.pge_energy.billing_models import (
     EnergyTrackerEstimates,
     NetMeteringSnapshot,
     ProgramsSnapshot,
+    TodBillComparisonRow,
+    TodSavingsSummary,
+    TodSummarySnapshot,
 )
 from custom_components.pge_energy.binary_sensor import (
     PGEAutopayBinarySensor,
@@ -74,6 +77,7 @@ def _coord() -> MagicMock:
         projected_min_amount=186.3,
         projected_max_amount=227.7,
     )
+    coord.tod_summary = None
     return coord
 
 
@@ -292,16 +296,64 @@ class TestPtrAndNetMeteringSensors:
         assert sensor.extra_state_attributes == {}
 
 
+def _tod_summary(delta: float | None) -> TodSummarySnapshot:
+    return TodSummarySnapshot(
+        fetched_at=datetime(2026, 12, 1, tzinfo=UTC),
+        enrollment_status="Enrolled",
+        summary=TodSavingsSummary(
+            basic_bill_amount=410.5,
+            tod_bill_amount=398.25,
+            delta_basic_to_tod_amount=delta,
+            number_of_calculated_bills=3,
+            total_number_of_bills=4,
+            bills=(
+                TodBillComparisonRow("2026-10-05", 140.0, 135.5),
+                TodBillComparisonRow("2026-11-04", 130.5, 128.75),
+            ),
+        ),
+    )
+
+
 class TestTodVsBasicSavingsSensor:
-    def test_has_no_source_since_rate_compare_was_removed(self):
-        """``getRateCompare`` is gone (fork issue 34): the sensor stays unknown."""
+    """PGE's own comparison, ``deltaBasicToTodAmount`` (fork issue 214)."""
+
+    def test_unknown_with_nothing_fetched(self):
         coord = _coord()
         sensor = PGETodVsBasicSavingsSensor(coord, "key")
         assert sensor.native_value is None
         attrs = sensor.extra_state_attributes
         assert not any(key.startswith("rate_compare") for key in attrs)
+        assert "bills" not in attrs
         assert sensor.native_unit_of_measurement == "USD"
+        assert sensor.device_class == "monetary"
         assert sensor.state_class is None
+
+    def test_unknown_when_pge_has_no_comparison_yet(self):
+        coord = _coord()
+        coord.tod_summary = TodSummarySnapshot(enrollment_status="Enrolled", summary=None)
+        sensor = PGETodVsBasicSavingsSensor(coord, "key")
+        assert sensor.native_value is None
+        assert "basic_bill_amount" not in sensor.extra_state_attributes
+
+    @pytest.mark.parametrize("delta", [12.25, -7.5, 0.0])
+    def test_state_is_the_signed_delta_with_its_bills(self, delta):
+        """Positive: Time of Day cost less than Basic. Negative: Basic would have."""
+        coord = _coord()
+        coord.tod_summary = _tod_summary(delta)
+        sensor = PGETodVsBasicSavingsSensor(coord, "key")
+        assert sensor.native_value == delta
+        attrs = sensor.extra_state_attributes
+        assert attrs["basic_bill_amount"] == 410.5
+        assert attrs["tod_bill_amount"] == 398.25
+        assert attrs["number_of_calculated_bills"] == 3
+        assert attrs["total_number_of_bills"] == 4
+        assert attrs["bills"] == [
+            {"bill_date": "2026-10-05", "basic_bill_amount": 140.0, "tod_bill_amount": 135.5},
+            {"bill_date": "2026-11-04", "basic_bill_amount": 130.5, "tod_bill_amount": 128.75},
+        ]
+        # The rate card attributes stay.
+        assert attrs["account_key"] == "key"
+        assert "basic_rate" in attrs
 
     def test_program_eligibility_attrs(self):
         coord = _coord()

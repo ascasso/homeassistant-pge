@@ -12,6 +12,7 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.pge_energy import store as store_mod
 from custom_components.pge_energy.alert_state import AlertState, FailureStreak
+from custom_components.pge_energy.billing_models import TodSavingsSummary, TodSummarySnapshot
 from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
 from custom_components.pge_energy.exceptions import (
     PGEAuthenticationError,
@@ -370,6 +371,36 @@ async def test_load_store_accepts_a_store_with_the_removed_tod_snapshot_key():
 
     assert not hasattr(coord, "tod_snapshot")
     assert "tod_snapshot" not in coord.import_store.to_dict()
+    # No PGE Time of Day comparison was stored either (fork issue 214).
+    assert coord.tod_summary is None
+
+
+@pytest.mark.asyncio
+async def test_load_store_rehydrates_the_pge_tod_summary():
+    """The last-good Time of Day vs Basic comparison is back before the first poll (fork issue 214)."""
+    snapshot = TodSummarySnapshot(
+        enrollment_status="Enrolled",
+        summary=TodSavingsSummary(delta_basic_to_tod_amount=-3.25, number_of_calculated_bills=2),
+    )
+    store = ImportStoreData(account_key="keykeykeykeykeyk", tod_summary_snapshot=snapshot.to_dict())
+    coord = _make_coordinator(auth_mode="credential")
+    with (
+        patch(
+            "custom_components.pge_energy.coordinator.async_load_import_state",
+            AsyncMock(return_value=store),
+        ),
+        patch(
+            "custom_components.pge_energy.coordinator.async_refresh_lifetime_totals",
+            AsyncMock(),
+        ),
+        patch(
+            "custom_components.pge_energy.coordinator.async_refresh_billing_lifetime_totals",
+            AsyncMock(return_value=(None, None)),
+        ),
+    ):
+        await coord.async_load_store()
+
+    assert coord.tod_summary == snapshot
 
 
 @pytest.mark.asyncio
@@ -969,6 +1000,7 @@ _KEPT_FIELDS = {
     "bill_pdf_last_error",
     "bill_pdf_parse_cleanup_done",
     "net_metering_snapshot",
+    "tod_summary_snapshot",
     "account_snapshot",
     "programs_snapshot",
     "tracker_estimates",

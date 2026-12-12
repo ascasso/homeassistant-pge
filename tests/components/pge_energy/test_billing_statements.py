@@ -264,6 +264,7 @@ def _fixture_client(
 
     client._post_graphql = AsyncMock(side_effect=_graphql)
     client.get_programs = AsyncMock(return_value=ProgramsSnapshot())
+    client.get_tod_summary = AsyncMock(return_value=None)
     client.get_energy_tracker_estimates = AsyncMock(return_value=EnergyTrackerEstimates())
     return client
 
