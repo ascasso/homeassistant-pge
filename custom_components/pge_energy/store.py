@@ -193,8 +193,8 @@ class ImportStoreData:
     bill_pdf_parse_cleanup_done: bool = False
     # Last-good net-metering statement fields (diagnostic strings until UAT).
     net_metering_snapshot: dict[str, Any] | None = None
-    # Last-good TOD vs Basic rate-compare aggregates (diagnostic).
-    rate_compare_snapshot: dict[str, Any] | None = None
+    # ``rate_compare_snapshot`` was removed with the ``getRateCompare`` call
+    # (fork issue 34); an older Store's key is ignored and dropped on the next save.
     # Last-good tip/billing sensor snapshots so cold-boot soft-fail does not
     # leave entities at ``unknown`` when history/checkpoints alone exist.
     account_snapshot: dict[str, Any] | None = None
@@ -297,7 +297,6 @@ class ImportStoreData:
             bill_pdf_last_error=data.get("bill_pdf_last_error"),
             bill_pdf_parse_cleanup_done=bool(data.get("bill_pdf_parse_cleanup_done", False)),
             net_metering_snapshot=_load_dict_snapshot(data, "net_metering_snapshot"),
-            rate_compare_snapshot=_load_dict_snapshot(data, "rate_compare_snapshot"),
             account_snapshot=_load_dict_snapshot(data, "account_snapshot"),
             programs_snapshot=_load_dict_snapshot(data, "programs_snapshot"),
             tracker_estimates=_load_dict_snapshot(data, "tracker_estimates"),

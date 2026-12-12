@@ -969,7 +969,6 @@ _KEPT_FIELDS = {
     "bill_pdf_last_error",
     "bill_pdf_parse_cleanup_done",
     "net_metering_snapshot",
-    "rate_compare_snapshot",
     "account_snapshot",
     "programs_snapshot",
     "tracker_estimates",

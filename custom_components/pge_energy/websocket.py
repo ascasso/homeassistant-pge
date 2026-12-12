@@ -323,21 +323,11 @@ def _tod_payload(coordinator: PGECoordinator) -> dict[str, Any]:
     """Effective E-TOU period/rates/sources + savings + the bundled rate catalog for the panel."""
     tod = coordinator.tod
     rate_card = tod.rate_card
+    # PGE has no savings source since ``getRateCompare`` was removed (fork
+    # issue 34); the panel shows its local estimate. Kept as keys so the panel's
+    # "official savings" branch stays inert until a confirmed source exists.
     savings_total: float | None = None
     savings_source: str | None = None
-    rate_compare = coordinator.rate_compare_snapshot
-    rate_compare_payload: dict[str, Any] | None = None
-    if rate_compare is not None and rate_compare.has_data:
-        rate_compare_payload = {
-            "savings": rate_compare.savings,
-            "tou_total": rate_compare.tou_total,
-            "basic_total": rate_compare.basic_total,
-            "comparison_period": rate_compare.comparison_period,
-            "fetched_at": rate_compare.fetched_at.isoformat() if rate_compare.fetched_at else None,
-        }
-        if rate_compare.savings is not None:
-            savings_total = rate_compare.savings
-            savings_source = "rate_compare"
 
     enrolled = _tod_enrolled_from_programs(coordinator.programs_snapshot)
 
@@ -364,7 +354,6 @@ def _tod_payload(coordinator: PGECoordinator) -> dict[str, Any]:
         "basic_rate_source": rate_card.basic_source,
         "savings_total": savings_total,
         "savings_source": savings_source,
-        "rate_compare": rate_compare_payload,
         # New fields for v0.10.0
         "enrolled": enrolled,
         "catalogs": catalogs_payload,

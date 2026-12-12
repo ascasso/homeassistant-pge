@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -356,12 +355,46 @@ class ProgramsSnapshot:
         )
 
 
+# ``getNetMeteringDetails`` fields, flattened: attribute key -> (group, field).
+# Field names are the portal's own document (fork issue 34). The portal shows
+# every ``monthlyBill`` value with a "kWh" label; a negative
+# ``energySavingBalance`` is shown as a deposit and any other value as a
+# withdrawal. Values stay raw until an account with solar export confirms them.
+NET_METERING_FIELDS: dict[str, tuple[str | None, str]] = {
+    "application_status": ("application", "status"),
+    "application_submit_date": ("application", "submitDate"),
+    "is_first_bill_generated": (None, "isFirstBillGenerated"),
+    "billed_energy_this_month": ("monthlyBill", "billedEnergyThisMonth"),
+    "consumption": ("monthlyBill", "consumption"),
+    "energy_saving_account_balance": ("monthlyBill", "energySavingAccountBalance"),
+    "energy_saving_balance": ("monthlyBill", "energySavingBalance"),
+    "excess_generation": ("monthlyBill", "excessGeneration"),
+}
+
+
+def flatten_net_metering(raw: dict[str, Any]) -> dict[str, object]:
+    """Flatten a ``getNetMeteringDetails`` payload into snapshot attributes.
+
+    Only the fields in ``NET_METERING_FIELDS`` are kept, so nothing the server
+    adds (or an identifier) reaches the Store, an entity, or diagnostics.
+    """
+    out: dict[str, object] = {}
+    for key, (group, name) in NET_METERING_FIELDS.items():
+        source: object = raw if group is None else raw.get(group)
+        if isinstance(source, dict):
+            value = source.get(name)
+            if isinstance(value, str | int | float | bool) or value is None:
+                out[key] = value
+    return out
+
+
 @dataclass(frozen=True, slots=True)
 class NetMeteringSnapshot:
     """Portal net-metering details (diagnostic, gated on solar return history).
 
-    All fields are raw strings until UAT validates units/types — prefer
-    diagnostic attributes over guessing device_class.
+    Attributes are the flattened ``NET_METERING_FIELDS``, raw as PGE sends
+    them, until an account with solar export confirms units and signs; prefer
+    diagnostic attributes over guessing a device class.
     """
 
     fetched_at: datetime | None = None
@@ -385,104 +418,13 @@ class NetMeteringSnapshot:
             except ValueError:
                 fetched_at = None
         attrs = data.get("attributes")
+        # Keys of the rejected pre-issue-34 document (isEnrolled, cardType, ...)
+        # never came back from PGE; drop anything that is not a known field.
         return cls(
             fetched_at=fetched_at,
-            attributes=dict(attrs) if isinstance(attrs, dict) else {},
-        )
-
-
-_RATE_COMPARE_REDACT_KEYS = frozenset(
-    {
-        "accountnumber",
-        "account_number",
-        "encryptedpersonid",
-        "encrypted_person_id",
-        "personid",
-        "person_id",
-        "encryptedserviceagreementid",
-        "encryptedaccountnumber",
-        "encryptedpremiseid",
-        "encryptedaccountid",
-    }
-)
-
-
-def sanitize_rate_compare_attrs(attrs: dict[str, object]) -> dict[str, object]:
-    """Drop identifier-shaped keys before Store/diagnostics persistence."""
-    out: dict[str, object] = {}
-    for key, value in attrs.items():
-        if str(key).lower().replace("-", "_") in _RATE_COMPARE_REDACT_KEYS:
-            continue
-        if "encrypted" in str(key).lower():
-            continue
-        out[key] = value
-    return out
-
-
-def _rate_compare_float(attrs: dict[str, object], *keys: str) -> float | None:
-    """First finite numeric value across alternate attribute spellings."""
-    for key in keys:
-        number = _float_or_none(attrs.get(key))
-        if number is not None and math.isfinite(number):
-            return number
-    return None
-
-
-@dataclass(frozen=True, slots=True)
-class RateCompareSnapshot:
-    """Portal rate-compare data (TOD vs Basic aggregate comparison).
-
-    Persisted last-good; used for diagnostic attributes, never for deriving
-    per-period rates (offline defaults handle that).
-    """
-
-    fetched_at: datetime | None = None
-    attributes: dict[str, object] = field(default_factory=dict)
-
-    @property
-    def savings(self) -> float | None:
-        return _rate_compare_float(self.attributes, "savings")
-
-    @property
-    def tou_total(self) -> float | None:
-        return _rate_compare_float(self.attributes, "touTotal", "tou_total")
-
-    @property
-    def basic_total(self) -> float | None:
-        return _rate_compare_float(self.attributes, "basicTotal", "basic_total")
-
-    @property
-    def comparison_period(self) -> str | None:
-        value = self.attributes.get("comparisonPeriod", self.attributes.get("comparison_period"))
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-        return None
-
-    @property
-    def has_data(self) -> bool:
-        return bool(self.attributes)
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "fetched_at": self.fetched_at.isoformat() if self.fetched_at else None,
-            "attributes": sanitize_rate_compare_attrs(dict(self.attributes)),
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, object] | None) -> RateCompareSnapshot | None:
-        if not data or not isinstance(data, dict):
-            return None
-        fetched_raw = data.get("fetched_at")
-        fetched_at: datetime | None = None
-        if isinstance(fetched_raw, str) and fetched_raw:
-            try:
-                fetched_at = datetime.fromisoformat(fetched_raw)
-            except ValueError:
-                fetched_at = None
-        attrs = data.get("attributes")
-        return cls(
-            fetched_at=fetched_at,
-            attributes=sanitize_rate_compare_attrs(dict(attrs)) if isinstance(attrs, dict) else {},
+            attributes=(
+                {k: v for k, v in attrs.items() if k in NET_METERING_FIELDS} if isinstance(attrs, dict) else {}
+            ),
         )
 
 

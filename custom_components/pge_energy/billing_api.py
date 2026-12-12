@@ -29,14 +29,14 @@ from .billing_models import (
     NetMeteringSnapshot,
     ProgramEnrollment,
     ProgramsSnapshot,
-    RateCompareSnapshot,
-    sanitize_rate_compare_attrs,
+    flatten_net_metering,
 )
 from .const import PGE_PORTAL_ORIGIN, PGE_PORTAL_REFERER
 from .exceptions import (
     PGEAuthenticationError,
     PGEAuthorizationError,
     PGEConnectionError,
+    PGEDocumentRejectedError,
     PGEGraphQLError,
     PGELoginConnectionError,
     PGERateLimitError,
@@ -281,27 +281,24 @@ query getSmartBatteryDetails($params: SmartBatteryDetailsParams!) {
 }
 """
 
+# The portal's own document, copied from its JavaScript bundle on 2026-12-11
+# (fork issue 34). The earlier field list (isEnrolled, cardType,
+# currentBalance, ...) was rejected by PGE with HTTP 400 on every call.
 GET_NET_METERING_DETAILS = """
-query getNetMeteringDetails($params: NetMeteringDetailsParams!) {
+query GetNetMeteringDetails($params: NetMeteringDetailsParams!) {
   getNetMeteringDetails(params: $params) {
-    isEnrolled
-    cardType
-    currentBalance
-    lastStatementCredit
-    annualTrueUpDate
-    yearToDateGeneration
-    yearToDateExport
-  }
-}
-"""
-
-GET_RATE_COMPARE = """
-query getRateCompare($params: RateCompareParams!) {
-  getRateCompare(params: $params) {
-    touTotal
-    basicTotal
-    savings
-    comparisonPeriod
+    application {
+      status
+      submitDate
+    }
+    isFirstBillGenerated
+    monthlyBill {
+      billedEnergyThisMonth
+      consumption
+      energySavingAccountBalance
+      energySavingBalance
+      excessGeneration
+    }
   }
 }
 """
@@ -578,7 +575,12 @@ class PGEBillingApiClient:
                                 host_detail(f"HTTP {resp.status}: {_sanitize_error_text(body)}", url)
                             )
                             continue
-                        raise PGEConnectionError(host_detail(f"HTTP {resp.status}: {_sanitize_error_text(body)}", url))
+                        detail = host_detail(f"HTTP {resp.status}: {_sanitize_error_text(body)}", url)
+                        if resp.status == 400 and kind is FailureClass.APPLICATION:
+                            # A live GraphQL route refusing the document itself
+                            # (fork issue 34); still a PGEConnectionError.
+                            raise PGEDocumentRejectedError(detail)
+                        raise PGEConnectionError(detail)
 
                     data = await resp.json()
 
@@ -844,7 +846,11 @@ class PGEBillingApiClient:
         encrypted_account_id: str,
         encrypted_premise_id: str,
     ) -> NetMeteringSnapshot:
-        """Best-effort net-metering detail; all fields kept as diagnostic strings."""
+        """Best-effort net-metering detail, kept as raw diagnostic values.
+
+        The portal sends the encrypted account number under the
+        ``encryptedAccountId`` key, and so does this call.
+        """
         data = await self._post_graphql(
             GET_NET_METERING_DETAILS,
             {
@@ -853,27 +859,11 @@ class PGEBillingApiClient:
                     "encryptedPremiseId": encrypted_premise_id,
                 }
             },
-            "getNetMeteringDetails",
+            "GetNetMeteringDetails",
         )
         raw = data.get("getNetMeteringDetails")
-        attrs = dict(raw) if isinstance(raw, dict) else {}
+        attrs = flatten_net_metering(raw) if isinstance(raw, dict) else {}
         return NetMeteringSnapshot(fetched_at=datetime.now(UTC), attributes=attrs)
-
-    # -- Rate compare (TOD vs Basic aggregates) -----------------------------
-
-    async def get_rate_compare(
-        self,
-        account_number: str,
-    ) -> RateCompareSnapshot:
-        """Best-effort rate comparison; diagnostic only — never derive period rates."""
-        data = await self._post_graphql(
-            GET_RATE_COMPARE,
-            {"params": {"accountNumber": account_number}},
-            "getRateCompare",
-        )
-        raw = data.get("getRateCompare")
-        attrs = sanitize_rate_compare_attrs(dict(raw)) if isinstance(raw, dict) else {}
-        return RateCompareSnapshot(fetched_at=datetime.now(UTC), attributes=attrs)
 
     # -- Programs -----------------------------------------------------------
 
@@ -1104,7 +1094,7 @@ def ends_billing_sync(client: PGEBillingApiClient, exc: BaseException) -> bool:
     An authentication error raised from a response is not a failed login:
     the "Token expired or invalid" after a renewal, or a GraphQL error whose
     message reads as auth (a substring match, so "Unexpected token" counts).
-    Net metering and rate compare keep soft-failing on those. The program
+    Net metering keeps soft-failing on those. The program
     detail ops and the open-cycle estimates never caught
     ``PGEAuthenticationError``, so any of them still ends the sync there.
     Everything else (GraphQL and schema errors, HTTP 403, a GraphQL HTTP 429,

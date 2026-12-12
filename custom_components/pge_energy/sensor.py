@@ -1443,13 +1443,25 @@ class PGENetMeteringSensor(PGEBaseEntity, SensorEntity):
 
     @property
     def native_value(self) -> str | None:
+        """Mirror the portal's card: billing started, else the application step.
+
+        ``enrolled`` once PGE has generated the first net metering bill; before
+        that the application status in lower case (``application_received``,
+        ``review_in_progress``, ``approval``, ``meter_updates_and_inspection``,
+        ``solar_on``); ``not_enrolled`` when PGE says no bill and sends no
+        application (fork issue 34).
+        """
         snapshot = self.coordinator.net_metering_snapshot
         if snapshot is None:
             return None
-        enrolled = snapshot.attributes.get("isEnrolled")
-        if enrolled is True:
+        attrs = snapshot.attributes
+        first_bill = attrs.get("is_first_bill_generated")
+        if first_bill is True:
             return "enrolled"
-        if enrolled is False:
+        status = attrs.get("application_status")
+        if isinstance(status, str) and status.strip():
+            return status.strip().lower()
+        if first_bill is False:
             return "not_enrolled"
         return "unknown"
 
@@ -1557,11 +1569,11 @@ class PGETodPriceSensor(_TodSensor):
 
 
 class PGETodVsBasicSavingsSensor(_TodSensor):
-    """Portal-reported cumulative TOD vs Basic service savings (USD).
+    """Portal-reported TOD vs Basic service savings (USD).
 
-    ``None`` until the portal exposes a savings figure; the panel computes its
-    own local counterfactual from the rate card when this is unavailable.
-    Reads the confirmed ``getRateCompare`` savings aggregate.
+    Has no source today: its only one was ``getRateCompare``, which PGE
+    rejected and its portal no longer has (fork issue 34), so it stays
+    ``unknown``. The panel computes its own local estimate from the rate card.
     """
 
     _attr_translation_key = "tod_vs_basic_savings"
@@ -1574,20 +1586,8 @@ class PGETodVsBasicSavingsSensor(_TodSensor):
 
     @property
     def native_value(self) -> float | None:
-        rate_compare = self.coordinator.rate_compare_snapshot
-        if rate_compare is not None and rate_compare.has_data:
-            return rate_compare.savings
         return None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        attrs = self._tod_attrs()
-        rate_compare = self.coordinator.rate_compare_snapshot
-        if rate_compare is not None and rate_compare.has_data:
-            attrs["rate_compare_savings"] = rate_compare.savings
-            attrs["rate_compare_tou_total"] = rate_compare.tou_total
-            attrs["rate_compare_basic_total"] = rate_compare.basic_total
-            attrs["rate_compare_period"] = rate_compare.comparison_period
-            if rate_compare.fetched_at is not None:
-                attrs["rate_compare_fetched_at"] = rate_compare.fetched_at.isoformat()
-        return attrs
+        return self._tod_attrs()

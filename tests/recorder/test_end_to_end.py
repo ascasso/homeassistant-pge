@@ -564,6 +564,20 @@ async def test_entities_show_the_synced_values(e2e: EndToEnd) -> None:
     # The statement dates for the panel's Last cycle (fork issue 189): the
     # current statement, then the one before it, from the payment history.
     assert _panel_statements(e2e.hass)[:2] == FIXTURE_LAST_TWO_STATEMENTS
+    # Net metering (fork issue 34): the portal's document, flattened, and no
+    # rate compare request (PGE rejected it and the portal no longer has one).
+    net_metering_requests = e2e.backend.operations("GetNetMeteringDetails")
+    assert net_metering_requests  # one per billing sync
+    for request in net_metering_requests:
+        assert "isFirstBillGenerated" in request.json["query"]
+        assert set(request.json["variables"]["params"]) == {"encryptedAccountId", "encryptedPremiseId"}
+    net_metering = e2e.state("sensor", "net_metering")
+    assert net_metering.state == "review_in_progress"
+    assert net_metering.attributes["application_submit_date"] == "2026-06-30"
+    assert net_metering.attributes["is_first_bill_generated"] is False
+    assert "excess_generation" not in net_metering.attributes
+    assert not [r for r in e2e.backend.requests if r.operation and r.operation.lower() == "getratecompare"]
+    assert e2e.state("sensor", "tod_vs_basic_savings").state == "unknown"
 
     # The alert summary entities (fork issue 202): healthy after a clean sync.
     assert e2e.state("binary_sensor", "sync_problem").state == "off"

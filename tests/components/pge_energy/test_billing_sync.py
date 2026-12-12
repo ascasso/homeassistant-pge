@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -17,7 +18,6 @@ from custom_components.pge_energy.billing_models import (
     LedgerEventType,
     NetMeteringSnapshot,
     ProgramsSnapshot,
-    RateCompareSnapshot,
 )
 from custom_components.pge_energy.billing_statistics import _floor_hour
 from custom_components.pge_energy.billing_sync import _async_page_ledger, async_run_billing_sync
@@ -26,6 +26,8 @@ from custom_components.pge_energy.exceptions import (
     RATE_LIMIT_COGNITO,
     RATE_LIMIT_PGE_API,
     PGEAuthenticationError,
+    PGEConnectionError,
+    PGEDocumentRejectedError,
     PGEGraphQLError,
     PGELoginConnectionError,
     PGERateLimitError,
@@ -61,7 +63,8 @@ def _coordinator(*, include_billing: bool = True) -> MagicMock:
     coord.programs_snapshot = None
     coord.tracker_estimates = None
     coord.net_metering_snapshot = None
-    coord.rate_compare_snapshot = None
+    # A bare MagicMock attribute is truthy; the real coordinator starts False.
+    coord.net_metering_rejection_logged = False
     coord.lifetime_return_kwh = None
     coord.lifetime_payments_usd = None
     coord.lifetime_billed_usd = None
@@ -118,7 +121,6 @@ async def test_happy_path_persists_ids_and_checkpoints():
     client.get_programs = AsyncMock(return_value=programs)
     client.get_energy_tracker_estimates = AsyncMock(return_value=estimates)
     client.get_net_metering_details = AsyncMock(side_effect=PGEGraphQLError("not applicable"))
-    client.get_rate_compare = AsyncMock(side_effect=PGEGraphQLError("not applicable"))
 
     with (
         patch(
@@ -183,7 +185,6 @@ async def test_tracker_failure_keeps_previous_and_continues():
     client.get_programs = AsyncMock(return_value=ProgramsSnapshot())
     client.get_energy_tracker_estimates = AsyncMock(side_effect=PGEGraphQLError("nope"))
     client.get_net_metering_details = AsyncMock(side_effect=PGEGraphQLError("nope"))
-    client.get_rate_compare = AsyncMock(side_effect=PGEGraphQLError("nope"))
 
     with (
         patch(
@@ -222,7 +223,7 @@ async def test_empty_net_metering_payload_keeps_previous_snapshot():
     coord.lifetime_return_kwh = 12.0  # gate: solar export evidence present
     previous = NetMeteringSnapshot(
         fetched_at=datetime(2026, 8, 1, tzinfo=UTC),
-        attributes={"creditBalance": "12.5"},
+        attributes={"excess_generation": 12.5},
     )
     coord.net_metering_snapshot = previous
     snap = AccountSnapshot(
@@ -240,7 +241,6 @@ async def test_empty_net_metering_payload_keeps_previous_snapshot():
     client.get_net_metering_details = AsyncMock(
         return_value=NetMeteringSnapshot(fetched_at=datetime(2026, 8, 10, tzinfo=UTC), attributes={})
     )
-    client.get_rate_compare = AsyncMock(side_effect=PGEGraphQLError("nope"))
 
     with (
         patch(
@@ -270,60 +270,6 @@ async def test_empty_net_metering_payload_keeps_previous_snapshot():
 
 
 @pytest.mark.asyncio
-async def test_empty_rate_compare_payload_keeps_previous_snapshot():
-    """A null getRateCompare payload must not blank the last-good comparison."""
-    coord = _coordinator()
-    hass = MagicMock()
-    previous = RateCompareSnapshot(
-        fetched_at=datetime(2026, 8, 1, tzinfo=UTC),
-        attributes={"savings": 25.0},
-    )
-    coord.rate_compare_snapshot = previous
-    snap = AccountSnapshot(
-        account_number="0000000000",
-        encrypted_account_number="enc-a",
-        encrypted_person_id="enc-p",
-        encrypted_premise_id="enc-prem",
-        encrypted_sa_id="enc-sa",
-    )
-    client = MagicMock()
-    client.get_account_detail = AsyncMock(return_value=snap)
-    client.fetch_payment_history_page = AsyncMock(return_value=PaymentHistoryPage([], 0, 0))
-    client.get_programs = AsyncMock(return_value=ProgramsSnapshot())
-    client.get_energy_tracker_estimates = AsyncMock(side_effect=PGEGraphQLError("nope"))
-    client.get_net_metering_details = AsyncMock(side_effect=PGEGraphQLError("nope"))
-    client.get_rate_compare = AsyncMock(
-        return_value=RateCompareSnapshot(fetched_at=datetime(2026, 8, 10, tzinfo=UTC), attributes={})
-    )
-
-    with (
-        patch(
-            "custom_components.pge_energy.billing_sync.aiohttp_client.async_get_clientsession",
-            return_value=MagicMock(),
-        ),
-        patch(
-            "custom_components.pge_energy.billing_sync.PGEBillingApiClient",
-            return_value=client,
-        ),
-        patch(
-            "custom_components.pge_energy.billing_sync.async_import_billing_snapshot",
-            new=AsyncMock(),
-        ),
-        patch(
-            "custom_components.pge_energy.billing_sync.async_import_programs_metrics",
-            new=AsyncMock(),
-        ),
-        patch(
-            "custom_components.pge_energy.billing_sync.async_refresh_billing_lifetime_totals",
-            new=AsyncMock(return_value=(1.0, 2.0)),
-        ),
-    ):
-        await async_run_billing_sync(hass, coord)
-
-    assert coord.rate_compare_snapshot is previous
-
-
-@pytest.mark.asyncio
 async def test_soft_fail_does_not_raise():
     coord = _coordinator()
     hass = MagicMock()
@@ -343,70 +289,13 @@ async def test_soft_fail_does_not_raise():
 
 
 @pytest.mark.asyncio
-async def test_all_null_rate_compare_payload_keeps_previous_snapshot():
-    """GraphQL often returns keys with null values — treat as blank."""
-    coord = _coordinator()
-    hass = MagicMock()
-    previous = RateCompareSnapshot(
-        fetched_at=datetime(2026, 8, 1, tzinfo=UTC),
-        attributes={"savings": 25.0},
-    )
-    coord.rate_compare_snapshot = previous
-    snap = AccountSnapshot(
-        account_number="0000000000",
-        encrypted_account_number="enc-a",
-        encrypted_person_id="enc-p",
-        encrypted_premise_id="enc-prem",
-        encrypted_sa_id="enc-sa",
-    )
-    client = MagicMock()
-    client.get_account_detail = AsyncMock(return_value=snap)
-    client.fetch_payment_history_page = AsyncMock(return_value=PaymentHistoryPage([], 0, 0))
-    client.get_programs = AsyncMock(return_value=ProgramsSnapshot())
-    client.get_energy_tracker_estimates = AsyncMock(side_effect=PGEGraphQLError("nope"))
-    client.get_net_metering_details = AsyncMock(side_effect=PGEGraphQLError("nope"))
-    client.get_rate_compare = AsyncMock(
-        return_value=RateCompareSnapshot(
-            fetched_at=datetime(2026, 8, 10, tzinfo=UTC),
-            attributes={"savings": None, "touTotal": None, "basicTotal": None, "comparisonPeriod": None},
-        )
-    )
-
-    with (
-        patch(
-            "custom_components.pge_energy.billing_sync.aiohttp_client.async_get_clientsession",
-            return_value=MagicMock(),
-        ),
-        patch(
-            "custom_components.pge_energy.billing_sync.PGEBillingApiClient",
-            return_value=client,
-        ),
-        patch(
-            "custom_components.pge_energy.billing_sync.async_import_billing_snapshot",
-            new=AsyncMock(),
-        ),
-        patch(
-            "custom_components.pge_energy.billing_sync.async_import_programs_metrics",
-            new=AsyncMock(),
-        ),
-        patch(
-            "custom_components.pge_energy.billing_sync.async_refresh_billing_lifetime_totals",
-            new=AsyncMock(return_value=(1.0, 2.0)),
-        ),
-    ):
-        await async_run_billing_sync(hass, coord)
-
-    assert coord.rate_compare_snapshot is previous
-
-
-@pytest.mark.asyncio
 async def test_all_null_net_metering_payload_keeps_previous_snapshot():
     coord = _coordinator()
     hass = MagicMock()
     coord.lifetime_return_kwh = 12.0
     previous = NetMeteringSnapshot(
         fetched_at=datetime(2026, 8, 1, tzinfo=UTC),
-        attributes={"creditBalance": "12.5"},
+        attributes={"excess_generation": 12.5},
     )
     coord.net_metering_snapshot = previous
     snap = AccountSnapshot(
@@ -424,10 +313,9 @@ async def test_all_null_net_metering_payload_keeps_previous_snapshot():
     client.get_net_metering_details = AsyncMock(
         return_value=NetMeteringSnapshot(
             fetched_at=datetime(2026, 8, 10, tzinfo=UTC),
-            attributes={"isEnrolled": None, "creditBalance": None},
+            attributes={"is_first_bill_generated": None, "excess_generation": None},
         )
     )
-    client.get_rate_compare = AsyncMock(side_effect=PGEGraphQLError("nope"))
 
     with (
         patch(
@@ -475,7 +363,6 @@ async def test_soft_fail_after_account_fetch_persists_warm_snapshots():
     client.get_programs = AsyncMock(side_effect=RuntimeError("programs boom"))
     client.get_energy_tracker_estimates = AsyncMock(side_effect=PGEGraphQLError("nope"))
     client.get_net_metering_details = AsyncMock(side_effect=PGEGraphQLError("nope"))
-    client.get_rate_compare = AsyncMock(side_effect=PGEGraphQLError("nope"))
 
     with (
         patch(
@@ -1100,7 +987,10 @@ _ORIGIN = "https://api.portlandgeneral.com"
 _PROGRAMS_STATUS = "GetProgramsEnrollmentStatusDetails"
 _PTR = "getPeakTimeRebateEnrollmentDetails"
 _SMART_BATTERY = "getSmartBatteryDetails"
-_NET_METERING = "getNetMeteringDetails"
+# The portal's operation name (fork issue 34); its root field is still getNetMeteringDetails.
+_NET_METERING = "GetNetMeteringDetails"
+_NET_METERING_FIELD = "getNetMeteringDetails"
+# Rejected by PGE and removed (fork issue 34): no sync may send it.
 _RATE_COMPARE = "getRateCompare"
 
 
@@ -1120,7 +1010,7 @@ class _FakeGraphQLResponse:
         return self._body
 
     async def text(self):
-        return "{}"
+        return json.dumps(self._body)
 
 
 class _FakeGraphQLServer:
@@ -1139,6 +1029,8 @@ class _FakeGraphQLServer:
             data = {"getProgramsEnrollmentStatusDetails": {"energyShifting": [], "renewables": []}}
         elif op == "getEnergyTrackerData":
             data = {op: {"detailsAvailable": True, "details": {"billingCycleDay": 9}}}
+        elif op == _NET_METERING:
+            data = {_NET_METERING_FIELD: {"isFirstBillGenerated": True, "monthlyBill": {"excessGeneration": 7.5}}}
         else:
             data = {op: {"isEnrolled": True, "fresh": "value"}}
         return _FakeGraphQLResponse(200, {"data": data})
@@ -1226,13 +1118,13 @@ def _coordinator_with_last_good() -> tuple[MagicMock, dict]:
     coord = _coordinator()
     previous = {
         "programs": ProgramsSnapshot(peak_time_rebates_enrolled=True, ytd_flex_load_earnings=3.7),
-        "net_metering": NetMeteringSnapshot(fetched_at=datetime(2026, 8, 1, tzinfo=UTC), attributes={"credit": "1"}),
-        "rate_compare": RateCompareSnapshot(fetched_at=datetime(2026, 8, 1, tzinfo=UTC), attributes={"savings": 25.0}),
+        "net_metering": NetMeteringSnapshot(
+            fetched_at=datetime(2026, 8, 1, tzinfo=UTC), attributes={"excess_generation": 1.0}
+        ),
         "last_success": datetime(2026, 8, 1, tzinfo=UTC),
     }
     coord.programs_snapshot = previous["programs"]
     coord.net_metering_snapshot = previous["net_metering"]
-    coord.rate_compare_snapshot = previous["rate_compare"]
     coord.billing_freshness = BillingFreshness(last_success=previous["last_success"])
     return coord, previous
 
@@ -1271,7 +1163,6 @@ async def test_failed_login_in_a_program_detail_op_ends_the_sync(error):
     # The last-good snapshots stay, in memory and in the Store.
     assert coord.programs_snapshot is previous["programs"]
     assert coord.net_metering_snapshot is previous["net_metering"]
-    assert coord.rate_compare_snapshot is previous["rate_compare"]
     assert coord.import_store.programs_snapshot == previous["programs"].to_dict()
     assert coord.import_store.billing_last_error == str(error)
     assert coord.billing_freshness.last_error == str(error)
@@ -1299,29 +1190,47 @@ async def test_failed_login_for_the_tracker_estimates_ends_the_sync(error):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("expire_after", "sent_last"),
-    [(_SMART_BATTERY, _SMART_BATTERY), (_NET_METERING, _NET_METERING)],
-    ids=["net-metering", "rate-compare"],
-)
-async def test_authentication_error_in_net_metering_or_rate_compare_ends_the_sync(expire_after, sent_last):
-    """These two wrappers also catch ``Exception``; an auth error must still get out."""
+async def test_authentication_error_in_net_metering_ends_the_sync():
+    """Its wrapper also catches ``Exception``; an auth error must still get out."""
     coord, previous = _coordinator_with_last_good()
     server = _FakeGraphQLServer()
     error = PGEAuthenticationError("PGE login not authorized")
-    auth = _ExpiringAuth(server, expire_after=expire_after, error=error)
+    # Expired once smart battery, the op before net metering, was sent.
+    auth = _ExpiringAuth(server, expire_after=_SMART_BATTERY, error=error)
 
     lifetime, _pdfs = await _run_sync_against(server, auth, coord)
 
     assert auth.logins == 1
-    assert server.sent[-1] == sent_last
-    assert _RATE_COMPARE not in server.sent
+    assert server.sent[-1] == _SMART_BATTERY
+    assert _NET_METERING not in server.sent
     lifetime.assert_not_awaited()
-    assert coord.rate_compare_snapshot is previous["rate_compare"]
-    if expire_after == _SMART_BATTERY:
-        assert coord.net_metering_snapshot is previous["net_metering"]
+    assert coord.net_metering_snapshot is previous["net_metering"]
     assert coord.import_store.billing_last_error == str(error)
     assert coord.billing_freshness.last_success == previous["last_success"]
+
+
+@pytest.mark.asyncio
+async def test_net_metering_is_the_last_graphql_op_and_no_rate_compare_is_sent():
+    """Rate compare is gone (fork issue 34): after net metering no op asks for a token."""
+    coord, previous = _coordinator_with_last_good()
+    server = _FakeGraphQLServer()
+    error = PGEAuthenticationError("PGE login not authorized")
+    auth = _ExpiringAuth(server, expire_after=_NET_METERING, error=error)
+
+    lifetime, pdfs = await _run_sync_against(server, auth, coord)
+
+    assert auth.logins == 0
+    assert server.sent[-1] == _NET_METERING
+    assert server.sent.count(_NET_METERING) == 1
+    assert _RATE_COMPARE not in server.sent
+    lifetime.assert_awaited_once()
+    pdfs.assert_awaited_once()
+    # The fresh answer replaced the last-good snapshot, flattened.
+    assert coord.net_metering_snapshot is not previous["net_metering"]
+    assert coord.net_metering_snapshot.attributes["is_first_bill_generated"] is True
+    assert coord.net_metering_snapshot.attributes["excess_generation"] == 7.5
+    assert coord.import_store.net_metering_snapshot == coord.net_metering_snapshot.to_dict()
+    assert coord.import_store.billing_last_error is None
 
 
 @pytest.mark.asyncio
@@ -1330,17 +1239,17 @@ async def test_authentication_error_in_net_metering_or_rate_compare_ends_the_syn
     [
         pytest.param((401, {}, {}), 2, 1, id="401-after-renewal"),
         pytest.param(
-            (200, {"errors": [{"message": "Syntax Error: Unexpected token", "path": [_RATE_COMPARE]}]}, {}),
+            (200, {"errors": [{"message": "Syntax Error: Unexpected token", "path": [_NET_METERING_FIELD]}]}, {}),
             1,
             0,
             id="graphql-error-reading-as-auth",
         ),
     ],
 )
-async def test_authentication_error_from_a_rate_compare_answer_soft_fails_that_op(answer, sent, logins):
+async def test_authentication_error_from_a_net_metering_answer_soft_fails_that_op(answer, sent, logins):
     """An auth error raised from an answer, not by the login, keeps the old soft-fail."""
     coord, previous = _coordinator_with_last_good()
-    server = _FakeGraphQLServer({_RATE_COMPARE: answer})
+    server = _FakeGraphQLServer({_NET_METERING: answer})
     auth = _ExpiringAuth(server, expire_after=None, error=PGEAuthenticationError("unused"))
 
     async def renew(rejected_token=None):
@@ -1352,9 +1261,9 @@ async def test_authentication_error_from_a_rate_compare_answer_soft_fails_that_o
     lifetime, pdfs = await _run_sync_against(server, auth, coord)
 
     # One renewal for the 401 at most, and no second login.
-    assert server.sent.count(_RATE_COMPARE) == sent
+    assert server.sent.count(_NET_METERING) == sent
     assert auth.logins == logins
-    assert coord.rate_compare_snapshot is previous["rate_compare"]
+    assert coord.net_metering_snapshot is previous["net_metering"]
     # The sync ran to the end.
     lifetime.assert_awaited_once()
     pdfs.assert_awaited_once()
@@ -1374,6 +1283,8 @@ async def test_authentication_error_from_a_rate_compare_answer_soft_fails_that_o
         ),
         pytest.param((403, {}, {}), id="forbidden"),
         pytest.param((503, {}, {}), id="api-host-503"),
+        # A rejected document of a program detail op is still that op's failure (fork issue 34).
+        pytest.param((400, {"errors": [{"message": "Cannot query field"}]}, {}), id="document-rejected"),
     ],
 )
 async def test_failure_of_one_detail_op_still_soft_fails_that_op(answer):
@@ -1388,7 +1299,7 @@ async def test_failure_of_one_detail_op_still_soft_fails_that_op(answer):
         # The client waits out the rate limit: later ops fail without a request.
         assert server.sent[-1] == _PTR
     else:
-        assert server.sent[-1] == _RATE_COMPARE
+        assert server.sent[-1] == _NET_METERING
         assert _SMART_BATTERY in server.sent
     # The sync ran to the end.
     lifetime.assert_awaited_once()
@@ -1396,3 +1307,183 @@ async def test_failure_of_one_detail_op_still_soft_fails_that_op(answer):
     assert coord.import_store.billing_last_error is None
     assert coord.billing_freshness.last_error is None
     assert coord.billing_freshness.last_success != previous["last_success"]
+
+
+# ---------------------------------------------------------------------------
+# A rejected net metering document (fork issue 34)
+# ---------------------------------------------------------------------------
+
+_REJECTED_DOCUMENT = (
+    400,
+    {
+        "errors": [
+            {
+                "message": 'Cannot query field "isEnrolled" on type "NetMeteringDetails". '
+                "user@example.com eyJmock.payload.signature",
+                "extensions": {"code": "GRAPHQL_VALIDATION_FAILED"},
+            }
+        ]
+    },
+    {},
+)
+
+
+def _net_metering_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        r
+        for r in caplog.records
+        if r.name == "custom_components.pge_energy.billing_sync" and "net metering" in r.getMessage().lower()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rejected_net_metering_document_warns_once_and_keeps_the_last_good_snapshot(caplog):
+    coord, previous = _coordinator_with_last_good()
+    server = _FakeGraphQLServer({_NET_METERING: _REJECTED_DOCUMENT})
+    auth = _ExpiringAuth(server, expire_after=None, error=PGEAuthenticationError("unused"))
+    successes = []
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.pge_energy.billing_sync"):
+        for _sync in range(2):
+            lifetime, pdfs = await _run_sync_against(server, auth, coord)
+            # The billing sync still succeeds.
+            lifetime.assert_awaited_once()
+            pdfs.assert_awaited_once()
+            assert coord.import_store.billing_last_error is None
+            assert coord.billing_freshness.last_error is None
+            successes.append(coord.billing_freshness.last_success)
+
+    assert successes[0] != previous["last_success"]
+    assert server.sent.count(_NET_METERING) == 2
+    assert _RATE_COMPARE not in server.sent
+    # The 400 is a document rejection: no retry, no host failover, no login.
+    assert auth.logins == 0
+    assert coord.net_metering_snapshot is previous["net_metering"]
+    assert coord.net_metering_rejection_logged is True
+    records = _net_metering_records(caplog)
+    assert [r.levelno for r in records] == [logging.WARNING, logging.DEBUG]
+    assert "PGE rejected the net metering details request" in records[0].getMessage()
+    assert "HTTP 400" in records[0].getMessage()
+    # The server text that reaches the log is sanitized.
+    for private in ("user@example.com", "eyJmock.payload.signature"):
+        assert private not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_rejected_net_metering_document_with_no_last_good_snapshot_stays_empty(caplog):
+    coord = _coordinator()
+    coord.programs_snapshot = ProgramsSnapshot()
+    server = _FakeGraphQLServer({_NET_METERING: _REJECTED_DOCUMENT})
+    auth = _ExpiringAuth(server, expire_after=None, error=PGEAuthenticationError("unused"))
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.pge_energy.billing_sync"):
+        lifetime, _pdfs = await _run_sync_against(server, auth, coord)
+
+    lifetime.assert_awaited_once()
+    assert coord.net_metering_snapshot is None
+    assert coord.import_store.net_metering_snapshot is None
+    assert [r.levelno for r in _net_metering_records(caplog)] == [logging.WARNING]
+
+
+@pytest.mark.asyncio
+async def test_a_new_coordinator_warns_again(caplog):
+    """The flag lives on the coordinator: a reload or restart warns once more."""
+    server = _FakeGraphQLServer({_NET_METERING: _REJECTED_DOCUMENT})
+    auth = _ExpiringAuth(server, expire_after=None, error=PGEAuthenticationError("unused"))
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.pge_energy.billing_sync"):
+        for _coord in range(2):
+            coord, _previous = _coordinator_with_last_good()
+            await _run_sync_against(server, auth, coord)
+
+    assert [r.levelno for r in _net_metering_records(caplog)] == [logging.WARNING, logging.WARNING]
+
+
+async def _run_sync_with_net_metering_error(coord: MagicMock, error: Exception) -> MagicMock:
+    """Run a billing sync whose mocked client raises ``error`` for net metering."""
+    coord.lifetime_return_kwh = 12.0
+    client = MagicMock()
+    client.login_error = None
+    client.get_account_detail = AsyncMock(
+        return_value=AccountSnapshot(
+            account_number="0000000000",
+            encrypted_account_number="enc-a",
+            encrypted_person_id="enc-p",
+            encrypted_premise_id="enc-prem",
+            encrypted_sa_id="enc-sa",
+        )
+    )
+    client.fetch_payment_history_page = AsyncMock(return_value=PaymentHistoryPage([], 0, 0))
+    client.get_programs = AsyncMock(return_value=ProgramsSnapshot())
+    client.get_energy_tracker_estimates = AsyncMock(side_effect=PGEGraphQLError("nope"))
+    client.get_net_metering_details = AsyncMock(side_effect=error)
+    with (
+        patch("custom_components.pge_energy.billing_sync.aiohttp_client.async_get_clientsession"),
+        patch("custom_components.pge_energy.billing_sync.PGEBillingApiClient", return_value=client),
+        patch("custom_components.pge_energy.billing_sync.async_import_billing_snapshot", new=AsyncMock()),
+        patch("custom_components.pge_energy.billing_sync.async_import_programs_metrics", new=AsyncMock()),
+        patch(
+            "custom_components.pge_energy.billing_sync.async_refresh_billing_lifetime_totals",
+            new=AsyncMock(return_value=(1.0, 2.0)),
+        ),
+    ):
+        await async_run_billing_sync(MagicMock(), coord)
+    client.get_net_metering_details.assert_awaited_once()
+    return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("already_logged", "level"),
+    [(False, logging.WARNING), (True, logging.DEBUG)],
+    ids=["first", "later"],
+)
+async def test_rejected_document_level_follows_the_coordinator_flag(caplog, already_logged, level):
+    coord = _coordinator()
+    coord.net_metering_rejection_logged = already_logged
+    previous = NetMeteringSnapshot(attributes={"excess_generation": 1.0})
+    coord.net_metering_snapshot = previous
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.pge_energy.billing_sync"):
+        await _run_sync_with_net_metering_error(coord, PGEDocumentRejectedError("HTTP 400: {}"))
+
+    assert coord.net_metering_snapshot is previous
+    assert coord.net_metering_rejection_logged is True
+    assert [r.levelno for r in _net_metering_records(caplog)] == [level]
+    assert coord.billing_freshness.last_error is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(PGEConnectionError("HTTP 500: {}"), id="other-connection-error"),
+        pytest.param(PGEGraphQLError("not applicable"), id="graphql-error"),
+    ],
+)
+async def test_other_net_metering_failures_stay_at_debug(caplog, error):
+    coord = _coordinator()
+    previous = NetMeteringSnapshot(attributes={"excess_generation": 1.0})
+    coord.net_metering_snapshot = previous
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.pge_energy.billing_sync"):
+        await _run_sync_with_net_metering_error(coord, error)
+
+    assert coord.net_metering_snapshot is previous
+    assert coord.net_metering_rejection_logged is False
+    assert [r.levelno for r in _net_metering_records(caplog)] == [logging.DEBUG]
+    assert coord.billing_freshness.last_error is None
+
+
+def test_import_store_drops_the_removed_rate_compare_snapshot():
+    """``rate_compare_snapshot`` was removed (fork issue 34); an old Store still loads."""
+    data = ImportStoreData(account_key="keykeykeykeykeyk").to_dict()
+    assert "rate_compare_snapshot" not in data
+    data["rate_compare_snapshot"] = {"fetched_at": "2026-08-01T00:00:00+00:00", "attributes": {"savings": 25.0}}
+    data["net_metering_snapshot"] = {"fetched_at": None, "attributes": {"excess_generation": 1.0}}
+
+    loaded = ImportStoreData.from_dict(data)
+
+    assert not hasattr(loaded, "rate_compare_snapshot")
+    assert "rate_compare_snapshot" not in loaded.to_dict()
+    assert loaded.net_metering_snapshot == {"fetched_at": None, "attributes": {"excess_generation": 1.0}}

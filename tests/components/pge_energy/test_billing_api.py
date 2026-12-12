@@ -9,7 +9,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from custom_components.pge_energy import billing_api
 from custom_components.pge_energy.billing_api import (
+    GET_NET_METERING_DETAILS,
     PGEBillingApiClient,
     _parse_date,
     _program_list_eligible,
@@ -19,7 +21,13 @@ from custom_components.pge_energy.billing_api import (
     _select_account,
     normalize_ptr_events,
 )
-from custom_components.pge_energy.billing_models import LedgerEventType, ProgramEnrollment, RateCompareSnapshot
+from custom_components.pge_energy.billing_models import (
+    NET_METERING_FIELDS,
+    LedgerEventType,
+    NetMeteringSnapshot,
+    ProgramEnrollment,
+    flatten_net_metering,
+)
 from custom_components.pge_energy.exceptions import PGESchemaError
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "billing"
@@ -447,24 +455,60 @@ class TestPTREvents:
         assert peak["nextPTRSeason"] == "Winter 2026"
 
 
+# The portal's ``getNetMeteringDetails`` answer with every field set (fork issue 34).
+_FULL_NET_METERING = {
+    "application": {"status": "SOLAR_ON", "submitDate": "2026-03-02"},
+    "isFirstBillGenerated": True,
+    "monthlyBill": {
+        "billedEnergyThisMonth": 310.0,
+        "consumption": 512.5,
+        "energySavingAccountBalance": 44.0,
+        "energySavingBalance": -12.0,
+        "excessGeneration": 0,
+    },
+}
+
+
 class TestNetMeteringParse:
     @pytest.mark.asyncio
-    async def test_parse_net_metering_details(self):
+    async def test_sends_the_portal_document(self):
         client = _client()
-        client._post_graphql = AsyncMock(
-            return_value={
-                "getNetMeteringDetails": {
-                    "isEnrolled": True,
-                    "cardType": "net_metering",
-                    "currentBalance": "$45.00",
-                    "annualTrueUpDate": "2027-04-15",
-                }
-            }
-        )
+        client._post_graphql = AsyncMock(return_value={"getNetMeteringDetails": _FULL_NET_METERING})
+        await client.get_net_metering_details("enc-a", "enc-p")
+
+        query, variables, operation_name = client._post_graphql.await_args.args
+        assert operation_name == "GetNetMeteringDetails"
+        assert query is GET_NET_METERING_DETAILS
+        assert "query GetNetMeteringDetails(" in query
+        for name in ("isFirstBillGenerated", "monthlyBill", "application", "excessGeneration"):
+            assert name in query
+        # The rejected pre-issue-34 field list is gone.
+        for name in ("isEnrolled", "cardType", "currentBalance", "annualTrueUpDate"):
+            assert name not in query
+        assert variables == {"params": {"encryptedAccountId": "enc-a", "encryptedPremiseId": "enc-p"}}
+
+    def test_no_rate_compare_document_or_call_is_left(self):
+        assert not hasattr(billing_api, "GET_RATE_COMPARE")
+        assert not hasattr(PGEBillingApiClient, "get_rate_compare")
+
+    @pytest.mark.asyncio
+    async def test_flattens_a_full_payload_into_the_known_keys(self):
+        client = _client()
+        client._post_graphql = AsyncMock(return_value={"getNetMeteringDetails": _FULL_NET_METERING})
         snapshot = await client.get_net_metering_details("enc-a", "enc-p")
+
         assert snapshot.fetched_at is not None
-        assert snapshot.attributes["isEnrolled"] is True
-        assert snapshot.attributes["currentBalance"] == "$45.00"
+        assert snapshot.attributes == {
+            "application_status": "SOLAR_ON",
+            "application_submit_date": "2026-03-02",
+            "is_first_bill_generated": True,
+            "billed_energy_this_month": 310.0,
+            "consumption": 512.5,
+            "energy_saving_account_balance": 44.0,
+            "energy_saving_balance": -12.0,
+            "excess_generation": 0,
+        }
+        assert set(snapshot.attributes) == set(NET_METERING_FIELDS)
 
     @pytest.mark.asyncio
     async def test_net_metering_tolerates_missing(self):
@@ -473,53 +517,75 @@ class TestNetMeteringParse:
         snapshot = await client.get_net_metering_details("enc-a", "enc-p")
         assert snapshot.attributes == {}
 
+    def test_null_groups_give_no_keys(self):
+        flat = flatten_net_metering({"application": None, "isFirstBillGenerated": False, "monthlyBill": None})
+        assert flat == {"is_first_bill_generated": False}
 
-class TestRateCompareParse:
-    @pytest.mark.asyncio
-    async def test_parse_rate_compare(self):
-        client = _client()
-        client._post_graphql = AsyncMock(
-            return_value={
-                "getRateCompare": {
-                    "touTotal": 150.0,
-                    "basicTotal": 175.0,
-                    "savings": 25.0,
-                    "comparisonPeriod": "2026-01 to 2026-07",
-                }
+    def test_null_or_missing_values_inside_a_group_are_none(self):
+        flat = flatten_net_metering(
+            {"application": {"status": None, "submitDate": None}, "isFirstBillGenerated": None, "monthlyBill": {}}
+        )
+        assert flat == dict.fromkeys(NET_METERING_FIELDS)
+
+    def test_non_scalar_values_and_unknown_fields_are_dropped(self):
+        flat = flatten_net_metering(
+            {
+                "application": {"status": {"code": "SOLAR_ON"}, "submitDate": "2026-03-02"},
+                "isFirstBillGenerated": [True],
+                "monthlyBill": {"consumption": [1, 2], "excessGeneration": 3.5, "encryptedAccountId": "enc-a"},
+                "encryptedPremiseId": "enc-p",
+                "extra": "value",
             }
         )
-        snapshot = await client.get_rate_compare("0000000000")
-        assert snapshot.fetched_at is not None
-        assert snapshot.attributes["touTotal"] == 150.0
-        assert snapshot.attributes["savings"] == 25.0
+        assert flat == {
+            "application_submit_date": "2026-03-02",
+            "billed_energy_this_month": None,
+            "energy_saving_account_balance": None,
+            "energy_saving_balance": None,
+            "excess_generation": 3.5,
+        }
 
-    def test_rate_compare_accessors(self):
-        snapshot = RateCompareSnapshot(
-            fetched_at=datetime(2026, 8, 10, tzinfo=UTC),
-            attributes={
-                "touTotal": 150.0,
-                "basicTotal": 175.0,
-                "savings": 25.0,
-                "comparisonPeriod": "2026-01 to 2026-07",
-            },
+    def test_a_group_that_is_not_an_object_is_ignored(self):
+        flat = flatten_net_metering({"application": "SOLAR_ON", "monthlyBill": [1], "isFirstBillGenerated": True})
+        assert flat == {"is_first_bill_generated": True}
+
+
+class TestNetMeteringSnapshotStore:
+    def test_from_dict_drops_the_rejected_documents_keys(self):
+        """An old Store held the camelCase keys of the rejected document (fork issue 34)."""
+        restored = NetMeteringSnapshot.from_dict(
+            {
+                "fetched_at": "2026-08-01T00:00:00+00:00",
+                "attributes": {
+                    "isEnrolled": True,
+                    "cardType": "net_metering",
+                    "currentBalance": "$45.00",
+                    "lastStatementCredit": None,
+                    "annualTrueUpDate": "2027-04-15",
+                    "yearToDateGeneration": "1",
+                    "yearToDateExport": "2",
+                    "application_status": "SOLAR_ON",
+                    "excess_generation": 4.0,
+                },
+            }
         )
-        assert snapshot.savings == 25.0
-        assert snapshot.tou_total == 150.0
-        assert snapshot.basic_total == 175.0
-        assert snapshot.comparison_period == "2026-01 to 2026-07"
-        assert snapshot.has_data is True
+        assert restored is not None
+        assert restored.fetched_at == datetime(2026, 8, 1, tzinfo=UTC)
+        assert restored.attributes == {"application_status": "SOLAR_ON", "excess_generation": 4.0}
 
-    def test_rate_compare_accessors_empty_or_non_numeric(self):
-        snapshot = RateCompareSnapshot()
-        assert snapshot.savings is None
-        assert snapshot.tou_total is None
-        assert snapshot.basic_total is None
-        assert snapshot.comparison_period is None
-        assert snapshot.has_data is False
+    def test_round_trip_keeps_every_known_field(self):
+        snapshot = NetMeteringSnapshot(
+            fetched_at=datetime(2026, 8, 1, tzinfo=UTC),
+            attributes=flatten_net_metering(_FULL_NET_METERING),
+        )
+        restored = NetMeteringSnapshot.from_dict(snapshot.to_dict())
+        assert restored == snapshot
 
-        weird = RateCompareSnapshot(attributes={"savings": "n/a", "touTotal": float("inf")})
-        assert weird.savings is None
-        assert weird.tou_total is None
+    def test_from_dict_without_data_or_attributes(self):
+        assert NetMeteringSnapshot.from_dict(None) is None
+        assert NetMeteringSnapshot.from_dict({}) is None
+        restored = NetMeteringSnapshot.from_dict({"fetched_at": "not a date", "attributes": ["x"]})
+        assert restored == NetMeteringSnapshot()
 
 
 class TestTodEnrollmentDetail:
