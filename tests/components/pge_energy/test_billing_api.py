@@ -81,6 +81,103 @@ class TestAccountDetailParse:
         assert snap.bill.avg_temperature_f == 64.88
         assert snap.bill.period_start == datetime(2026, 6, 4, 7, 0, tzinfo=UTC)
 
+    @pytest.mark.asyncio
+    async def test_program_ids_come_from_the_active_agreement(self):
+        """A stopped agreement listed first is passed over (fork issue 221)."""
+        payload = _load("get_account_detail_list.json")
+        account = payload["getAccountDetailList"]["accounts"][0]
+        account["premiseInfo"] = [
+            {
+                "encryptedPremiseId": "enc-premise",
+                "saDetails": [
+                    {"encryptedSAId": "enc-sa-stopped", "saStatus": "STOPPED"},
+                    {"encryptedSAId": "enc-sa-active", "saStatus": "ACTIVE"},
+                ],
+            }
+        ]
+        client = _client()
+        client._post_graphql = AsyncMock(return_value=payload)
+        snap = await client.get_account_detail("0000000000")
+        assert snap.encrypted_premise_id == "enc-premise"
+        assert snap.encrypted_sa_id == "enc-sa-active"
+
+    def test_account_query_requests_the_agreement_status(self):
+        assert "saStatus" in billing_api.GET_ACCOUNT_DETAIL_LIST
+
+
+class TestPremiseAndAgreementSelection:
+    """``select_premise_and_agreement`` follows PGE's website (fork issue 221)."""
+
+    def test_first_active_agreement_wins(self):
+        premises = [
+            {
+                "encryptedPremiseId": "p1",
+                "saDetails": [
+                    {"encryptedSAId": "stopped", "saStatus": "STOPPED"},
+                    {"encryptedSAId": "pending", "saStatus": "PENDINGSTART"},
+                    {"encryptedSAId": "active", "saStatus": "ACTIVE"},
+                    {"encryptedSAId": "active-2", "saStatus": "ACTIVE"},
+                ],
+            }
+        ]
+        assert billing_api.select_premise_and_agreement(premises) == ("p1", "active")
+
+    def test_premise_with_an_active_agreement_wins(self):
+        premises = [
+            {"encryptedPremiseId": "old", "saDetails": [{"encryptedSAId": "old-sa", "saStatus": "STOPPED"}]},
+            {"encryptedPremiseId": "new", "saDetails": [{"encryptedSAId": "new-sa", "saStatus": "ACTIVE"}]},
+        ]
+        assert billing_api.select_premise_and_agreement(premises) == ("new", "new-sa")
+
+    def test_pending_start_premise_counts_and_keeps_its_first_agreement(self):
+        premises = [
+            {"encryptedPremiseId": "old", "saDetails": [{"encryptedSAId": "old-sa", "saStatus": "CLOSED"}]},
+            {"encryptedPremiseId": "moving", "saDetails": [{"encryptedSAId": "pending", "saStatus": "PENDINGSTART"}]},
+        ]
+        assert billing_api.select_premise_and_agreement(premises) == ("moving", "pending")
+
+    def test_status_is_read_case_insensitively(self):
+        premises = [
+            {
+                "encryptedPremiseId": "p1",
+                "saDetails": [
+                    {"encryptedSAId": "stopped", "saStatus": "stopped"},
+                    {"encryptedSAId": "active", "saStatus": " active "},
+                ],
+            }
+        ]
+        assert billing_api.select_premise_and_agreement(premises) == ("p1", "active")
+
+    def test_no_status_keeps_the_first_premise_and_agreement(self):
+        premises = [
+            {"encryptedPremiseId": "p1", "saDetails": [{"encryptedSAId": "a"}, {"encryptedSAId": "b"}]},
+            {"encryptedPremiseId": "p2", "saDetails": [{"encryptedSAId": "c"}]},
+        ]
+        assert billing_api.select_premise_and_agreement(premises) == ("p1", "a")
+
+    def test_only_stopped_agreements_keep_the_first(self):
+        premises = [
+            {
+                "encryptedPremiseId": "p1",
+                "saDetails": [
+                    {"encryptedSAId": "s1", "saStatus": "STOPPED"},
+                    {"encryptedSAId": "s2", "saStatus": "STOPPED"},
+                ],
+            }
+        ]
+        assert billing_api.select_premise_and_agreement(premises) == ("p1", "s1")
+
+    def test_single_objects_and_bad_shapes(self):
+        single = {"encryptedPremiseId": "p1", "saDetails": {"encryptedSAId": "a", "saStatus": "ACTIVE"}}
+        assert billing_api.select_premise_and_agreement(single) == ("p1", "a")
+        assert billing_api.select_premise_and_agreement(None) == (None, None)
+        assert billing_api.select_premise_and_agreement([]) == (None, None)
+        assert billing_api.select_premise_and_agreement([None, "x"]) == (None, None)
+        assert billing_api.select_premise_and_agreement([{"encryptedPremiseId": "p1"}]) == ("p1", None)
+        assert billing_api.select_premise_and_agreement(
+            [{"encryptedPremiseId": "", "saDetails": [{"encryptedSAId": 5, "saStatus": 1}]}]
+        ) == (None, None)
+
 
 class TestAccountSelection:
     def test_select_by_account_number_not_first(self):

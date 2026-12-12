@@ -248,7 +248,8 @@ Credential login discovers which account numbers belong to the login **before** 
 
 - **Purpose:** account summary, latest bill details, Auto Pay / paperless flags, encrypted account / person / premise / SA ids; also used to **enumerate ACTIVE accounts** during credential discovery (`portal_auth`).
 - **Typical variables:** `{ accountStatus: "ACTIVE", groupId: "ALL_ACCTS", paging, sort, filter }`.
-- **Key fields:** `billInfo.{amountDue,dueDate,lastPaymentAmount,lastPaymentDate,billDetails…}`, `autoPay.isEnrolled`, `isPaperlessBillEnrolled.result`, `premiseInfo[].encryptedPremiseId`, `saDetails[].encryptedSAId`, `viewBillAverageTemperature.currentBillingPeriod.averageTemperature`.
+- **Key fields:** `billInfo.{amountDue,dueDate,lastPaymentAmount,lastPaymentDate,billDetails…}`, `autoPay.isEnrolled`, `isPaperlessBillEnrolled.result`, `premiseInfo[].encryptedPremiseId`, `saDetails[].{encryptedSAId,saStatus}`, `viewBillAverageTemperature.currentBillingPeriod.averageTemperature`.
+- **Premise and service agreement (fork issue 221):** the program requests take the first premise holding an `ACTIVE` or `PENDINGSTART` agreement and its first `ACTIVE` agreement, as PGE's website does (`select_premise_and_agreement`). A premise can list a `STOPPED` agreement first, for example after a Time of Day enrollment started a new one; with it, PGE answered every program request for the stopped agreement (Time of Day read as not enrolled). With no status, the first premise and agreement are kept.
 - **Identity note:** AccountDetail `encryptedAccountNumber` can differ from `getAccountInfo` group defaults — prefer AccountDetail for programs/history.
 - **Multi-account:** logins with multiple ACTIVE accounts return multiple `accounts[]` rows (issue #20).
 
