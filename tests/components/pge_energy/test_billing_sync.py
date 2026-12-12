@@ -1361,9 +1361,13 @@ async def test_rejected_net_metering_document_warns_once_and_keeps_the_last_good
     assert coord.net_metering_snapshot is previous["net_metering"]
     assert coord.net_metering_rejection_logged is True
     records = _net_metering_records(caplog)
-    assert [r.levelno for r in records] == [logging.WARNING, logging.DEBUG]
+    # Sync 1: the WARNING and its detail at DEBUG; sync 2: DEBUG only.
+    assert [r.levelno for r in records] == [logging.WARNING, logging.DEBUG, logging.DEBUG]
     assert "PGE rejected the net metering details request" in records[0].getMessage()
     assert "HTTP 400" in records[0].getMessage()
+    # The WARNING carries no server text (it can echo encrypted ids); the detail is at DEBUG.
+    assert "Cannot query field" not in records[0].getMessage()
+    assert "Cannot query field" in records[1].getMessage()
     # The server text that reaches the log is sanitized.
     for private in ("user@example.com", "eyJmock.payload.signature"):
         assert private not in caplog.text
@@ -1382,7 +1386,7 @@ async def test_rejected_net_metering_document_with_no_last_good_snapshot_stays_e
     lifetime.assert_awaited_once()
     assert coord.net_metering_snapshot is None
     assert coord.import_store.net_metering_snapshot is None
-    assert [r.levelno for r in _net_metering_records(caplog)] == [logging.WARNING]
+    assert [r.levelno for r in _net_metering_records(caplog)] == [logging.WARNING, logging.DEBUG]
 
 
 @pytest.mark.asyncio
@@ -1396,11 +1400,18 @@ async def test_a_new_coordinator_warns_again(caplog):
             coord, _previous = _coordinator_with_last_good()
             await _run_sync_against(server, auth, coord)
 
-    assert [r.levelno for r in _net_metering_records(caplog)] == [logging.WARNING, logging.WARNING]
+    assert [r.levelno for r in _net_metering_records(caplog)] == [
+        logging.WARNING,
+        logging.DEBUG,
+        logging.WARNING,
+        logging.DEBUG,
+    ]
 
 
-async def _run_sync_with_net_metering_error(coord: MagicMock, error: Exception) -> MagicMock:
-    """Run a billing sync whose mocked client raises ``error`` for net metering."""
+async def _run_sync_with_net_metering_error(
+    coord: MagicMock, error: Exception | None, result: NetMeteringSnapshot | None = None
+) -> MagicMock:
+    """Run a billing sync whose mocked client raises ``error`` (or returns ``result``) for net metering."""
     coord.lifetime_return_kwh = 12.0
     client = MagicMock()
     client.login_error = None
@@ -1416,7 +1427,7 @@ async def _run_sync_with_net_metering_error(coord: MagicMock, error: Exception) 
     client.fetch_payment_history_page = AsyncMock(return_value=PaymentHistoryPage([], 0, 0))
     client.get_programs = AsyncMock(return_value=ProgramsSnapshot())
     client.get_energy_tracker_estimates = AsyncMock(side_effect=PGEGraphQLError("nope"))
-    client.get_net_metering_details = AsyncMock(side_effect=error)
+    client.get_net_metering_details = AsyncMock(side_effect=error, return_value=result)
     with (
         patch("custom_components.pge_energy.billing_sync.aiohttp_client.async_get_clientsession"),
         patch("custom_components.pge_energy.billing_sync.PGEBillingApiClient", return_value=client),
@@ -1435,7 +1446,7 @@ async def _run_sync_with_net_metering_error(coord: MagicMock, error: Exception) 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("already_logged", "level"),
-    [(False, logging.WARNING), (True, logging.DEBUG)],
+    [(False, [logging.WARNING, logging.DEBUG]), (True, [logging.DEBUG])],
     ids=["first", "later"],
 )
 async def test_rejected_document_level_follows_the_coordinator_flag(caplog, already_logged, level):
@@ -1449,8 +1460,32 @@ async def test_rejected_document_level_follows_the_coordinator_flag(caplog, alre
 
     assert coord.net_metering_snapshot is previous
     assert coord.net_metering_rejection_logged is True
-    assert [r.levelno for r in _net_metering_records(caplog)] == [level]
+    assert [r.levelno for r in _net_metering_records(caplog)] == level
     assert coord.billing_freshness.last_error is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result",
+    [
+        pytest.param(NetMeteringSnapshot(attributes={"excess_generation": 2.0}), id="values"),
+        pytest.param(NetMeteringSnapshot(attributes={}), id="null-answer"),
+    ],
+)
+async def test_an_accepted_answer_rearms_the_warning(caplog, result):
+    """Rejected, accepted, rejected again: the second outbreak warns too."""
+    coord = _coordinator()
+    coord.net_metering_snapshot = NetMeteringSnapshot(attributes={"excess_generation": 1.0})
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.pge_energy.billing_sync"):
+        await _run_sync_with_net_metering_error(coord, PGEDocumentRejectedError("HTTP 400: {}"))
+        assert coord.net_metering_rejection_logged is True
+        await _run_sync_with_net_metering_error(coord, None, result)
+        assert coord.net_metering_rejection_logged is False
+        await _run_sync_with_net_metering_error(coord, PGEDocumentRejectedError("HTTP 400: {}"))
+
+    warnings = [r for r in _net_metering_records(caplog) if r.levelno == logging.WARNING]
+    assert len(warnings) == 2
 
 
 @pytest.mark.asyncio
