@@ -16,7 +16,7 @@ Home Assistant custom integration for **Portland General Electric (PGE)** — im
 
 ## Installation
 
-The version offered matches the latest GitHub Release, e.g. `0.15.0`.
+The version offered matches the latest GitHub Release, e.g. `0.15.1`.
 
 ### Marketplace (recommended)
 
