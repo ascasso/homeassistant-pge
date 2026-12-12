@@ -1448,8 +1448,9 @@ class PGENetMeteringSensor(PGEBaseEntity, SensorEntity):
         ``enrolled`` once PGE has generated the first net metering bill; before
         that the application status in lower case (``application_received``,
         ``review_in_progress``, ``approval``, ``meter_updates_and_inspection``,
-        ``solar_on``); ``not_enrolled`` when PGE says no bill and sends no
-        application (fork issue 34).
+        ``solar_on``), or ``unknown`` when that application has no status;
+        ``not_enrolled`` when PGE says no bill and sends no application
+        (fork issue 34).
         """
         snapshot = self.coordinator.net_metering_snapshot
         if snapshot is None:
@@ -1458,9 +1459,13 @@ class PGENetMeteringSensor(PGEBaseEntity, SensorEntity):
         first_bill = attrs.get("is_first_bill_generated")
         if first_bill is True:
             return "enrolled"
-        status = attrs.get("application_status")
-        if isinstance(status, str) and status.strip():
-            return status.strip().lower()
+        if "application_status" in attrs:
+            # PGE sent an application; with no status the portal shows
+            # "unknown" too. Capped at the 255 characters a state can hold.
+            status = attrs.get("application_status")
+            if isinstance(status, str) and status.strip():
+                return status.strip().lower()[:255]
+            return "unknown"
         if first_bill is False:
             return "not_enrolled"
         return "unknown"
