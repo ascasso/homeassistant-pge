@@ -343,17 +343,20 @@ async def _async_fetch_net_metering(
         # GraphQL still uses encryptedAccountId; value is the encrypted account number.
         snapshot = await client.get_net_metering_details(encrypted_account_number, encrypted_premise_id)
     except PGEDocumentRejectedError as exc:
+        if ends_billing_sync(client, exc):
+            raise
         # The same document fails on every sync, so say so once at WARNING
-        # instead of leaving it a silent DEBUG line (fork issue 34).
-        if coordinator.net_metering_rejection_logged:
-            _LOGGER.debug("Net metering details rejected by PGE: %s", exc)
-        else:
+        # instead of leaving it a silent DEBUG line (fork issue 34). The
+        # WARNING carries no server text: a variable error can echo the
+        # encrypted account and premise ids, which SECURITY.md keeps out of
+        # logs above DEBUG.
+        if not coordinator.net_metering_rejection_logged:
             coordinator.net_metering_rejection_logged = True
             _LOGGER.warning(
-                "PGE rejected the net metering details request; keeping the last-good values. "
-                "Further rejections are logged at debug level: %s",
-                exc,
+                "PGE rejected the net metering details request (HTTP 400); keeping the last-good values. "
+                "Details and further rejections are logged at debug level"
             )
+        _LOGGER.debug("Net metering details rejected by PGE: %s", exc)
         return coordinator.net_metering_snapshot
     except (
         PGEGraphQLError,
@@ -371,6 +374,9 @@ async def _async_fetch_net_metering(
             raise
         _LOGGER.debug("Net metering fetch failed: %s", exc)
         return coordinator.net_metering_snapshot
+    # PGE accepted the document, even with a null answer: a later rejection
+    # is news again and warns again.
+    coordinator.net_metering_rejection_logged = False
     if not snapshot.attributes or not _snapshot_has_values(snapshot):
         # A null/absent getNetMeteringDetails payload parses to an empty or
         # all-null snapshot; keep the last-good diagnostic data instead.

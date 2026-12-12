@@ -263,9 +263,16 @@ class TestPtrAndNetMeteringSensors:
             ),
             pytest.param(
                 {"is_first_bill_generated": False, "application_status": "   "},
-                "not_enrolled",
+                "unknown",
                 id="blank-status-no-bill",
             ),
+            # PGE sent an application with no status: the portal shows "unknown" too.
+            pytest.param(
+                {"is_first_bill_generated": False, "application_status": None},
+                "unknown",
+                id="application-without-status",
+            ),
+            pytest.param({"application_status": "X" * 300}, "x" * 255, id="status-capped-at-255"),
             pytest.param({"is_first_bill_generated": False}, "not_enrolled", id="no-bill-no-application"),
             pytest.param({"is_first_bill_generated": None, "application_status": None}, "unknown", id="all-null"),
             pytest.param({}, "unknown", id="empty"),
