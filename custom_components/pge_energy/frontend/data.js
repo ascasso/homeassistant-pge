@@ -2076,7 +2076,7 @@ export function isSecondRepeatedPacificHour(t) {
 
 /**
  * Exact hourly-only local TOD and Basic comparison estimates, Pacific
- * aggregation, coverage validation, and official rate-compare reconciliation.
+ * aggregation, coverage validation, and reconciliation with PGE's official comparison.
  *
  * Requires `period === "hour"`. Returns null coverage when incomplete.
  *
@@ -2336,39 +2336,115 @@ export const RECONCILIATION_ABS_TOLERANCE = 1.0;
 export const RECONCILIATION_PCT_TOLERANCE = 0.05;
 
 /**
- * Reconcile local plan-choice estimates against PGE's official getRateCompare
- * aggregate for its declared period.
+ * PGE's own Time of Day vs Basic comparison from the websocket `tod` payload
+ * (`getAccountDetails` `timeOfDaySummaryInfo`, fork issue 214), or null when
+ * PGE has none.
+ *
+ * `savings` is PGE's `deltaBasicToTodAmount` in USD: positive means Time of
+ * Day cost less than Basic over the bills PGE compared, negative means Basic
+ * would have cost less. PGE names each bill by its bill date only, not the
+ * statement bounds, so `start` and `end` are null.
+ *
+ * @param {object|null|undefined} tod
+ * @returns {{savings: number, basicTotal: number|null, todTotal: number|null, calculatedBills: number|null, totalBills: number|null, bills: Array<{bill_date: string, basic_bill_amount: number|null, tod_bill_amount: number|null}>, start: null, end: null}|null}
+ */
+export function officialTodSummary(tod) {
+  const summary = tod?.tod_summary;
+  if (!summary || typeof summary !== "object") return null;
+  const finite = (v) => (v == null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
+  const count = (v) => {
+    const n = finite(v);
+    return n != null && Number.isInteger(n) && n >= 0 ? n : null;
+  };
+  const savings = finite(summary.delta_basic_to_tod_amount);
+  if (savings == null) return null;
+  return {
+    savings,
+    basicTotal: finite(summary.basic_bill_amount),
+    todTotal: finite(summary.tod_bill_amount),
+    calculatedBills: count(summary.number_of_calculated_bills),
+    totalBills: count(summary.total_number_of_bills),
+    bills: Array.isArray(summary.bills) ? summary.bills : [],
+    start: null,
+    end: null,
+  };
+}
+
+/**
+ * The sentence for PGE's official comparison card, with the sign stated in
+ * words (never a bare signed number).
+ *
+ * @param {ReturnType<typeof officialTodSummary>} official
+ * @param {{enrolled?: boolean|null, money?: (n: number) => string}} [opts]
+ * @returns {{tone: "tod_cheaper"|"basic_cheaper"|"even", headline: string, detail: string}|null}
+ */
+export function officialTodSavingsCopy(official, { enrolled = null, money } = {}) {
+  if (!official || !Number.isFinite(official.savings)) return null;
+  const fmt = money || ((n) => `$${n.toFixed(2)}`);
+  const amount = fmt(Math.abs(official.savings));
+  const n = official.calculatedBills;
+  const over = n != null && n > 0 ? ` over ${n} bill${n === 1 ? "" : "s"}` : " over the bills PGE compared";
+  const notEnrolled = enrolled === false;
+  let tone;
+  let headline;
+  if (official.savings > 0) {
+    tone = "tod_cheaper";
+    headline = notEnrolled
+      ? `Time of Day would have saved ${amount} vs Basic${over}`
+      : `Time of Day saved ${amount} vs Basic${over}`;
+  } else if (official.savings < 0) {
+    tone = "basic_cheaper";
+    headline = notEnrolled
+      ? `Time of Day would have cost ${amount} more than Basic${over}`
+      : `Basic would have cost ${amount} less${over}`;
+  } else {
+    tone = "even";
+    headline = `Time of Day and Basic cost the same${over}`;
+  }
+  let detail = "PGE's own figure, not a local estimate.";
+  if (enrolled === true) detail += " The Basic cost is PGE's estimate.";
+  else if (notEnrolled) detail += " The Time of Day cost is PGE's estimate.";
+  if (n != null && official.totalBills != null && official.totalBills > n) {
+    detail += ` PGE compared ${n} of ${official.totalBills} bills.`;
+  }
+  return { tone, headline, detail };
+}
+
+/**
+ * Reconcile local plan-choice estimates against PGE's official comparison
+ * (`officialTodSummary`) when both cover the same Pacific days.
  *
  * @param {{
  *   local: {todTotal: number|null, basicTotal: number|null, savings: number|null, start: Date|string, end: Date|string, complete: boolean},
- *   rateCompare?: {savings?: number|null, tou_total?: number|null, basic_total?: number|null, comparison_period?: string|null}|null,
+ *   official?: {savings?: number|null, start?: Date|string|null, end?: Date|string|null, calculatedBills?: number|null}|null,
  *   selectedRange?: {start: Date|string, end: Date|string},
  * }} opts
  * @returns {{status: "matched"|"mismatch"|"not_comparable", localSavings: number|null, officialSavings: number|null, diff: number|null, pctDiff: number|null, diagnostics: object}}
  */
-export function reconcilePlanComparison({ local, rateCompare, selectedRange } = {}) {
+export function reconcilePlanComparison({ local, official, selectedRange } = {}) {
   if (!local?.complete) {
     return { status: "not_comparable", localSavings: null, officialSavings: null, diff: null, pctDiff: null, diagnostics: { reason: "local_incomplete" } };
   }
   if (local.savings == null || !Number.isFinite(local.savings)) {
     return { status: "not_comparable", localSavings: null, officialSavings: null, diff: null, pctDiff: null, diagnostics: { reason: "no_local_savings" } };
   }
-  if (!rateCompare?.comparison_period || rateCompare.savings == null) {
+  if (!official || official.savings == null) {
     return { status: "not_comparable", localSavings: local.savings, officialSavings: null, diff: null, pctDiff: null, diagnostics: { reason: "no_official_data" } };
   }
 
-  const officialSavings = Number(rateCompare.savings);
+  const officialSavings = Number(official.savings);
   const localSavings = Number(local.savings);
   if (!Number.isFinite(officialSavings)) {
     return { status: "not_comparable", localSavings, officialSavings: null, diff: null, pctDiff: null, diagnostics: { reason: "official_not_finite" } };
   }
 
-  // Check if period matches exactly.
-  const periodMatch = local.start && local.end
-    && _periodMatchesRange(rateCompare.comparison_period, local.start, local.end);
+  // PGE's summary covers its compared bills and names no window, so it only
+  // reconciles when it carries the same Pacific start and end days.
+  const periodMatch = local.start && local.end && official.start && official.end
+    && _sameWindow(official.start, official.end, local.start, local.end);
 
   if (!periodMatch) {
-    return { status: "not_comparable", localSavings, officialSavings, diff: null, pctDiff: null, diagnostics: { reason: "period_mismatch", official_period: rateCompare.comparison_period } };
+    return { status: "not_comparable", localSavings, officialSavings, diff: null, pctDiff: null, diagnostics: { reason: "period_mismatch", official_bills: official.calculatedBills ?? null } };
   }
 
   const diff = Math.abs(localSavings - officialSavings);
@@ -2384,15 +2460,9 @@ export function reconcilePlanComparison({ local, rateCompare, selectedRange } = 
   return { status: "matched", localSavings, officialSavings, diff, pctDiff, diagnostics: {} };
 }
 
-function _periodMatchesRange(periodStr, start, end) {
-  // Conservative: only match if the period string contains dates matching our range.
-  if (!periodStr) return false;
-  const startYmd = pacificYmd(start instanceof Date ? start : new Date(start));
-  const endDate = end instanceof Date ? end : new Date(end);
-  // Exclusive end → inclusive last day is the day before.
-  const endInclusive = new Date(endDate.getTime() - 1);
-  const endYmd = pacificYmd(endInclusive);
-  return periodStr.includes(startYmd) && periodStr.includes(endYmd);
+function _sameWindow(aStart, aEnd, bStart, bEnd) {
+  const ymd = (v) => pacificYmd(v instanceof Date ? v : new Date(v));
+  return ymd(aStart) === ymd(bStart) && ymd(aEnd) === ymd(bEnd);
 }
 
 /**

@@ -18,6 +18,8 @@ from custom_components.pge_energy.billing_models import (
     LedgerEventType,
     NetMeteringSnapshot,
     ProgramsSnapshot,
+    TodSavingsSummary,
+    TodSummarySnapshot,
 )
 from custom_components.pge_energy.billing_statistics import _floor_hour
 from custom_components.pge_energy.billing_sync import _async_page_ledger, async_run_billing_sync
@@ -63,6 +65,7 @@ def _coordinator(*, include_billing: bool = True) -> MagicMock:
     coord.programs_snapshot = None
     coord.tracker_estimates = None
     coord.net_metering_snapshot = None
+    coord.tod_summary = None
     # A bare MagicMock attribute is truthy; the real coordinator starts False.
     coord.net_metering_rejection_logged = False
     coord.lifetime_return_kwh = None
@@ -119,6 +122,7 @@ async def test_happy_path_persists_ids_and_checkpoints():
     client.get_account_detail = AsyncMock(return_value=snap)
     client.fetch_payment_history_page = AsyncMock(return_value=PaymentHistoryPage(events, 1, 1))
     client.get_programs = AsyncMock(return_value=programs)
+    client.get_tod_summary = AsyncMock(return_value=None)
     client.get_energy_tracker_estimates = AsyncMock(return_value=estimates)
     client.get_net_metering_details = AsyncMock(side_effect=PGEGraphQLError("not applicable"))
 
@@ -183,6 +187,7 @@ async def test_tracker_failure_keeps_previous_and_continues():
     client.get_account_detail = AsyncMock(return_value=snap)
     client.fetch_payment_history_page = AsyncMock(return_value=PaymentHistoryPage([], 0, 0))
     client.get_programs = AsyncMock(return_value=ProgramsSnapshot())
+    client.get_tod_summary = AsyncMock(return_value=None)
     client.get_energy_tracker_estimates = AsyncMock(side_effect=PGEGraphQLError("nope"))
     client.get_net_metering_details = AsyncMock(side_effect=PGEGraphQLError("nope"))
 
@@ -237,6 +242,7 @@ async def test_empty_net_metering_payload_keeps_previous_snapshot():
     client.get_account_detail = AsyncMock(return_value=snap)
     client.fetch_payment_history_page = AsyncMock(return_value=PaymentHistoryPage([], 0, 0))
     client.get_programs = AsyncMock(return_value=ProgramsSnapshot())
+    client.get_tod_summary = AsyncMock(return_value=None)
     client.get_energy_tracker_estimates = AsyncMock(side_effect=PGEGraphQLError("nope"))
     client.get_net_metering_details = AsyncMock(
         return_value=NetMeteringSnapshot(fetched_at=datetime(2026, 8, 10, tzinfo=UTC), attributes={})
@@ -309,6 +315,7 @@ async def test_all_null_net_metering_payload_keeps_previous_snapshot():
     client.get_account_detail = AsyncMock(return_value=snap)
     client.fetch_payment_history_page = AsyncMock(return_value=PaymentHistoryPage([], 0, 0))
     client.get_programs = AsyncMock(return_value=ProgramsSnapshot())
+    client.get_tod_summary = AsyncMock(return_value=None)
     client.get_energy_tracker_estimates = AsyncMock(side_effect=PGEGraphQLError("nope"))
     client.get_net_metering_details = AsyncMock(
         return_value=NetMeteringSnapshot(
@@ -361,6 +368,7 @@ async def test_soft_fail_after_account_fetch_persists_warm_snapshots():
     client.get_account_detail = AsyncMock(return_value=snap)
     client.fetch_payment_history_page = AsyncMock(return_value=PaymentHistoryPage([], 0, 0))
     client.get_programs = AsyncMock(side_effect=RuntimeError("programs boom"))
+    client.get_tod_summary = AsyncMock(return_value=None)
     client.get_energy_tracker_estimates = AsyncMock(side_effect=PGEGraphQLError("nope"))
     client.get_net_metering_details = AsyncMock(side_effect=PGEGraphQLError("nope"))
 
@@ -987,6 +995,8 @@ _ORIGIN = "https://api.portlandgeneral.com"
 _PROGRAMS_STATUS = "GetProgramsEnrollmentStatusDetails"
 _PTR = "getPeakTimeRebateEnrollmentDetails"
 _SMART_BATTERY = "getSmartBatteryDetails"
+# PGE's Time of Day vs Basic comparison (fork issue 214), between smart battery and net metering.
+_TOD_SUMMARY = "getAccountDetails"
 # The portal's operation name (fork issue 34); its root field is still getNetMeteringDetails.
 _NET_METERING = "GetNetMeteringDetails"
 _NET_METERING_FIELD = "getNetMeteringDetails"
@@ -1031,6 +1041,19 @@ class _FakeGraphQLServer:
             data = {op: {"detailsAvailable": True, "details": {"billingCycleDay": 9}}}
         elif op == _NET_METERING:
             data = {_NET_METERING_FIELD: {"isFirstBillGenerated": True, "monthlyBill": {"excessGeneration": 7.5}}}
+        elif op == _TOD_SUMMARY:
+            entry = json["variables"]["params"]["accountNumberList"][0]
+            data = {
+                op: [
+                    {
+                        "accountNumber": entry["accountNumber"],
+                        "timeOfDayInfo": {
+                            "enrollmentStatus": "Enrolled",
+                            "timeOfDaySummaryInfo": {"deltaBasicToTodAmount": -4.5, "numberOfCalculatedBills": 2},
+                        },
+                    }
+                ]
+            }
         else:
             data = {op: {"isEnrolled": True, "fresh": "value"}}
         return _FakeGraphQLResponse(200, {"data": data})
@@ -1123,8 +1146,13 @@ def _coordinator_with_last_good() -> tuple[MagicMock, dict]:
         ),
         "last_success": datetime(2026, 8, 1, tzinfo=UTC),
     }
+    previous["tod_summary"] = TodSummarySnapshot(
+        enrollment_status="Enrolled", summary=TodSavingsSummary(delta_basic_to_tod_amount=9.0)
+    )
     coord.programs_snapshot = previous["programs"]
     coord.net_metering_snapshot = previous["net_metering"]
+    coord.tod_summary = previous["tod_summary"]
+    coord.import_store.tod_summary_snapshot = previous["tod_summary"].to_dict()
     coord.billing_freshness = BillingFreshness(last_success=previous["last_success"])
     return coord, previous
 
@@ -1195,13 +1223,13 @@ async def test_authentication_error_in_net_metering_ends_the_sync():
     coord, previous = _coordinator_with_last_good()
     server = _FakeGraphQLServer()
     error = PGEAuthenticationError("PGE login not authorized")
-    # Expired once smart battery, the op before net metering, was sent.
-    auth = _ExpiringAuth(server, expire_after=_SMART_BATTERY, error=error)
+    # Expired once the Time of Day summary, the op before net metering, was sent.
+    auth = _ExpiringAuth(server, expire_after=_TOD_SUMMARY, error=error)
 
     lifetime, _pdfs = await _run_sync_against(server, auth, coord)
 
     assert auth.logins == 1
-    assert server.sent[-1] == _SMART_BATTERY
+    assert server.sent[-1] == _TOD_SUMMARY
     assert _NET_METERING not in server.sent
     lifetime.assert_not_awaited()
     assert coord.net_metering_snapshot is previous["net_metering"]
@@ -1426,6 +1454,7 @@ async def _run_sync_with_net_metering_error(
     )
     client.fetch_payment_history_page = AsyncMock(return_value=PaymentHistoryPage([], 0, 0))
     client.get_programs = AsyncMock(return_value=ProgramsSnapshot())
+    client.get_tod_summary = AsyncMock(return_value=None)
     client.get_energy_tracker_estimates = AsyncMock(side_effect=PGEGraphQLError("nope"))
     client.get_net_metering_details = AsyncMock(side_effect=error, return_value=result)
     with (
@@ -1522,3 +1551,122 @@ def test_import_store_drops_the_removed_rate_compare_snapshot():
     assert not hasattr(loaded, "rate_compare_snapshot")
     assert "rate_compare_snapshot" not in loaded.to_dict()
     assert loaded.net_metering_snapshot == {"fetched_at": None, "attributes": {"excess_generation": 1.0}}
+
+
+# -- PGE's Time of Day vs Basic comparison (fork issue 214) -------------------
+
+
+@pytest.mark.asyncio
+async def test_tod_summary_answer_replaces_the_last_good_and_is_stored():
+    coord, _previous = _coordinator_with_last_good()
+    server = _FakeGraphQLServer()
+    auth = _ExpiringAuth(server, expire_after=None, error=PGEAuthenticationError("unused"))
+
+    await _run_sync_against(server, auth, coord)
+
+    # After the programs, before net metering, once.
+    assert server.sent.index(_SMART_BATTERY) < server.sent.index(_TOD_SUMMARY) < server.sent.index(_NET_METERING)
+    assert server.sent.count(_TOD_SUMMARY) == 1
+    assert coord.tod_summary.summary.delta_basic_to_tod_amount == -4.5
+    assert coord.tod_summary.summary.number_of_calculated_bills == 2
+    assert coord.import_store.tod_summary_snapshot == coord.tod_summary.to_dict()
+    assert coord.import_store.billing_last_error is None
+
+
+@pytest.mark.asyncio
+async def test_tod_summary_null_answer_clears_to_no_comparison():
+    """A null summary is PGE's answer "no comparison yet", not a failure."""
+    coord, _previous = _coordinator_with_last_good()
+    answer = {
+        _TOD_SUMMARY: (
+            200,
+            {
+                "data": {
+                    _TOD_SUMMARY: [
+                        {
+                            "accountNumber": "0000000000",
+                            "timeOfDayInfo": {"enrollmentStatus": "Enrolled", "timeOfDaySummaryInfo": None},
+                        }
+                    ]
+                }
+            },
+            {},
+        )
+    }
+    server = _FakeGraphQLServer(answer)
+    auth = _ExpiringAuth(server, expire_after=None, error=PGEAuthenticationError("unused"))
+
+    await _run_sync_against(server, auth, coord)
+
+    assert coord.tod_summary.enrollment_status == "Enrolled"
+    assert coord.tod_summary.summary is None
+    assert coord.import_store.tod_summary_snapshot["summary"] is None
+    assert coord.import_store.billing_last_error is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param((400, {"errors": [{"message": "Cannot query field"}]}, {}), id="document-rejected"),
+        pytest.param((429, {}, {"Retry-After": "60"}), id="graphql-429"),
+        pytest.param((403, {}, {}), id="forbidden"),
+        pytest.param((503, {}, {}), id="api-host-503"),
+        pytest.param((200, {"errors": [{"message": "Something unexpected happened."}]}, {}), id="graphql-error"),
+        pytest.param(
+            (200, {"errors": [{"message": "Syntax Error: Unexpected token"}]}, {}), id="graphql-error-reading-as-auth"
+        ),
+        pytest.param((200, {"data": {_TOD_SUMMARY: []}}, {}), id="no-entry-for-the-account"),
+    ],
+)
+async def test_tod_summary_failure_keeps_the_last_good_and_the_sync_runs_on(answer, caplog):
+    coord, previous = _coordinator_with_last_good()
+    server = _FakeGraphQLServer({_TOD_SUMMARY: answer})
+    auth = _ExpiringAuth(server, expire_after=None, error=PGEAuthenticationError("unused"))
+
+    with caplog.at_level(logging.WARNING, logger="custom_components.pge_energy"):
+        lifetime, pdfs = await _run_sync_against(server, auth, coord)
+
+    assert coord.tod_summary is previous["tod_summary"]
+    assert coord.import_store.tod_summary_snapshot == previous["tod_summary"].to_dict()
+    # The rest of the sync ran (a GraphQL 429 holds net metering back unsent).
+    assert _TOD_SUMMARY in server.sent
+    lifetime.assert_awaited_once()
+    pdfs.assert_awaited_once()
+    assert coord.import_store.billing_last_error is None
+    # No server text at WARNING.
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", _LOGIN_FAILURES)
+async def test_failed_login_for_the_tod_summary_ends_the_sync(error):
+    coord, previous = _coordinator_with_last_good()
+    server = _FakeGraphQLServer()
+    # Expired once smart battery, the op before the Time of Day summary, was sent.
+    auth = _ExpiringAuth(server, expire_after=_SMART_BATTERY, error=error)
+
+    lifetime, pdfs = await _run_sync_against(server, auth, coord)
+
+    assert auth.logins == 1
+    assert server.sent[-1] == _SMART_BATTERY
+    assert _TOD_SUMMARY not in server.sent
+    assert _NET_METERING not in server.sent
+    lifetime.assert_not_awaited()
+    pdfs.assert_not_awaited()
+    assert coord.tod_summary is previous["tod_summary"]
+    assert coord.import_store.tod_summary_snapshot == previous["tod_summary"].to_dict()
+    assert coord.import_store.billing_last_error == str(error)
+
+
+@pytest.mark.asyncio
+async def test_tod_summary_is_skipped_without_an_encrypted_person_id():
+    coord, previous = _coordinator_with_last_good()
+    server = _FakeGraphQLServer()
+    auth = _ExpiringAuth(server, expire_after=None, error=PGEAuthenticationError("unused"))
+    auth.encrypted_person_id = None
+
+    await _run_sync_against(server, auth, coord)
+
+    assert _TOD_SUMMARY not in server.sent
+    assert coord.tod_summary is previous["tod_summary"]

@@ -8,7 +8,12 @@ from freezegun import freeze_time
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 
-from custom_components.pge_energy.billing_models import ProgramsSnapshot
+from custom_components.pge_energy.billing_models import (
+    ProgramsSnapshot,
+    TodBillComparisonRow,
+    TodSavingsSummary,
+    TodSummarySnapshot,
+)
 from custom_components.pge_energy.const import (
     CONF_ACCOUNT_ID,
     CONF_ACCOUNT_KEY,
@@ -195,14 +200,55 @@ def test_websocket_lists_only_loaded_entries(state: ConfigEntryState):
     gone.async_add_listener.assert_not_called()
 
 
-def test_tod_payload_has_no_rate_compare_since_fork_issue_34():
-    """PGE has no savings source since ``getRateCompare`` was removed; the keys stay inert."""
+def test_tod_payload_without_a_pge_comparison():
+    """Nothing fetched, or PGE has no comparison yet: the official keys stay null."""
     hass = MagicMock()
     coord = _make_coordinator(hass)
+    for snapshot in (None, TodSummarySnapshot(enrollment_status="Enrolled", summary=None)):
+        coord.tod_summary = snapshot
+        payload = _tod_payload(coord)
+        assert payload["savings_total"] is None
+        assert payload["savings_source"] is None
+        assert payload["tod_summary"] is None
+        assert "rate_compare" not in payload
+
+
+@pytest.mark.parametrize("delta", [12.25, -7.5, 0.0])
+def test_tod_payload_carries_pge_comparison(delta):
+    """``savings_total`` is PGE's ``deltaBasicToTodAmount`` with its sign (fork issue 214)."""
+    hass = MagicMock()
+    coord = _make_coordinator(hass)
+    coord.tod_summary = TodSummarySnapshot(
+        enrollment_status="Enrolled",
+        summary=TodSavingsSummary(
+            basic_bill_amount=410.5,
+            tod_bill_amount=398.25,
+            delta_basic_to_tod_amount=delta,
+            number_of_calculated_bills=3,
+            total_number_of_bills=4,
+            bills=(TodBillComparisonRow("2026-11-04", 130.5, 128.75),),
+        ),
+    )
+    payload = _tod_payload(coord)
+    assert payload["savings_total"] == delta
+    assert payload["savings_source"] == "pge_tod_summary"
+    assert payload["tod_summary"] == {
+        "basic_bill_amount": 410.5,
+        "tod_bill_amount": 398.25,
+        "delta_basic_to_tod_amount": delta,
+        "number_of_calculated_bills": 3,
+        "total_number_of_bills": 4,
+        "bills": [{"bill_date": "2026-11-04", "basic_bill_amount": 130.5, "tod_bill_amount": 128.75}],
+    }
+
+
+def test_tod_payload_summary_without_a_delta_is_not_official():
+    hass = MagicMock()
+    coord = _make_coordinator(hass)
+    coord.tod_summary = TodSummarySnapshot(summary=TodSavingsSummary(number_of_calculated_bills=0))
     payload = _tod_payload(coord)
     assert payload["savings_total"] is None
     assert payload["savings_source"] is None
-    assert "rate_compare" not in payload
 
 
 def test_tod_enrolled_from_programs_snapshot_dataclass():

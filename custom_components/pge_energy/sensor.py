@@ -1574,11 +1574,14 @@ class PGETodPriceSensor(_TodSensor):
 
 
 class PGETodVsBasicSavingsSensor(_TodSensor):
-    """Portal-reported TOD vs Basic service savings (USD).
+    """PGE's own Time of Day vs Basic comparison (USD), fork issue 214.
 
-    Has no source today: its only one was ``getRateCompare``, which PGE
-    rejected and its portal no longer has (fork issue 34), so it stays
-    ``unknown``. The panel computes its own local estimate from the rate card.
+    The state is ``deltaBasicToTodAmount`` from ``getAccountDetails``
+    ``timeOfDaySummaryInfo``: positive means Time of Day cost less than Basic
+    over the bills PGE compared, negative means Basic would have cost less.
+    ``unknown`` while PGE has no comparison (a null summary) or nothing was
+    fetched yet. Not a local estimate: the panel computes that separately.
+    Monetary with no state class: a running figure that can be negative.
     """
 
     _attr_translation_key = "tod_vs_basic_savings"
@@ -1591,8 +1594,26 @@ class PGETodVsBasicSavingsSensor(_TodSensor):
 
     @property
     def native_value(self) -> float | None:
-        return None
+        snapshot = self.coordinator.tod_summary
+        if snapshot is None or snapshot.summary is None:
+            return None
+        return snapshot.summary.delta_basic_to_tod_amount
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        return self._tod_attrs()
+        attrs = self._tod_attrs()
+        snapshot = self.coordinator.tod_summary
+        if snapshot is None or snapshot.summary is None:
+            return attrs
+        summary = snapshot.summary
+        attrs.update(
+            {
+                "basic_bill_amount": summary.basic_bill_amount,
+                "tod_bill_amount": summary.tod_bill_amount,
+                "number_of_calculated_bills": summary.number_of_calculated_bills,
+                "total_number_of_bills": summary.total_number_of_bills,
+                # Oldest first, the newest 12, as the portal plots them.
+                "bills": [row.to_dict() for row in summary.bills],
+            }
+        )
+        return attrs

@@ -197,7 +197,20 @@ async def async_run_billing_sync(
         else:
             _LOGGER.debug("Skipping programs — encrypted premise/SA id missing")
 
-        # 5) Net metering (gated on solar return history or net-metering program row)
+        # 5) PGE's Time of Day vs Basic comparison (fork issue 214). Its own
+        # step and best-effort: ``None`` (a failed request, or an answer
+        # without this account) keeps the last-good snapshot; a null summary
+        # PGE answered replaces it ("no comparison yet"). A failed login ends
+        # the sync inside ``get_tod_summary``.
+        if encrypted_person_id:
+            tod_summary = await client.get_tod_summary(account_id, encrypted_person_id)
+            if tod_summary is not None:
+                coordinator.tod_summary = tod_summary
+                store.tod_summary_snapshot = tod_summary.to_dict()
+        else:
+            _LOGGER.debug("Skipping Time of Day summary — encrypted person id missing")
+
+        # 6) Net metering (gated on solar return history or net-metering program row)
         if encrypted_account_number and encrypted_premise_id:
             net_metering = await _async_fetch_net_metering(
                 client,
@@ -210,14 +223,14 @@ async def async_run_billing_sync(
                 store.net_metering_snapshot = net_metering.to_dict()
 
         # No rate compare call: PGE rejected ``getRateCompare`` and its portal
-        # no longer has such a query (fork issue 34).
+        # no longer has such a query (fork issue 34). Step 5 is its successor.
 
-        # 6) Lifetime totals + freshness ----------------------------------
+        # 7) Lifetime totals + freshness ----------------------------------
         payments, billed = await async_refresh_billing_lifetime_totals(hass, account_key)
         coordinator.lifetime_payments_usd = payments
         coordinator.lifetime_billed_usd = billed
 
-        # 7) Optional bill PDF download ------------------------------------
+        # 8) Optional bill PDF download ------------------------------------
         await async_sync_bill_pdfs(hass, coordinator)
 
         success = datetime.now(UTC)

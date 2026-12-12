@@ -15,6 +15,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 
 from .bill_pdf_view import retained_bill_pdf_url
+from .billing_models import TodSummarySnapshot
 from .billing_statements import previous_statement_known, statement_periods_payload
 from .const import (
     BILL_PDF_SIGNED_URL_TTL,
@@ -318,16 +319,23 @@ def _tod_enrolled_from_programs(programs_snap: object | None) -> bool | None:
     return enrolled if isinstance(enrolled, bool) else None
 
 
+# ``savings_source`` when ``savings_total`` is PGE's ``timeOfDaySummaryInfo``.
+TOD_SUMMARY_SAVINGS_SOURCE = "pge_tod_summary"
+
+
 @callback
 def _tod_payload(coordinator: PGECoordinator) -> dict[str, Any]:
     """Effective E-TOU period/rates/sources + savings + the bundled rate catalog for the panel."""
     tod = coordinator.tod
     rate_card = tod.rate_card
-    # PGE has no savings source since ``getRateCompare`` was removed (fork
-    # issue 34); the panel shows its local estimate. Kept as keys so the panel's
-    # "official savings" branch stays inert until a confirmed source exists.
-    savings_total: float | None = None
-    savings_source: str | None = None
+    # PGE's own Time of Day vs Basic comparison (fork issue 214): positive
+    # ``savings_total`` means Time of Day cost less than Basic over the bills
+    # PGE compared. ``None`` while PGE has no comparison; the panel then shows
+    # only its local estimate.
+    summary_snapshot = coordinator.tod_summary
+    summary = summary_snapshot.summary if isinstance(summary_snapshot, TodSummarySnapshot) else None
+    savings_total = summary.delta_basic_to_tod_amount if summary is not None else None
+    savings_source = TOD_SUMMARY_SAVINGS_SOURCE if savings_total is not None else None
 
     enrolled = _tod_enrolled_from_programs(coordinator.programs_snapshot)
 
@@ -354,6 +362,9 @@ def _tod_payload(coordinator: PGECoordinator) -> dict[str, Any]:
         "basic_rate_source": rate_card.basic_source,
         "savings_total": savings_total,
         "savings_source": savings_source,
+        # The comparison behind ``savings_total`` (``TodSavingsSummary.to_dict``),
+        # or ``None`` while PGE has none.
+        "tod_summary": summary.to_dict() if summary is not None else None,
         # New fields for v0.10.0
         "enrolled": enrolled,
         "catalogs": catalogs_payload,

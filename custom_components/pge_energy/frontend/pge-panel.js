@@ -23,6 +23,8 @@ import {
   estimatePlanCostSeries,
   todEnrollmentVerdict,
   reconcilePlanComparison,
+  officialTodSummary,
+  officialTodSavingsCopy,
   computeUsageAccounting,
   countSeriesPoints,
   createBillPdfOpener,
@@ -2672,7 +2674,7 @@ class PgeEnergyPanel extends HTMLElement {
                 end: window.end,
                 complete: true,
               },
-              rateCompare: tod.rate_compare || null,
+              official: officialTodSummary(tod),
               selectedRange: { start: window.start, end: window.end },
             });
 
@@ -2737,21 +2739,21 @@ class PgeEnergyPanel extends HTMLElement {
 
     if (gen !== this._todRenderGen) return;
 
-    if (tod.savings_total != null) {
-      const rateCompare = tod.rate_compare || null;
-      const officialPeriod =
-        tod.savings_source === "rate_compare" && rateCompare && rateCompare.comparison_period
-          ? ` for ${this._escape(rateCompare.comparison_period)}`
-          : "";
-      const savingsSourceLabels = {
-        rate_compare: "PGE rate comparison",
-      };
-      const savingsSourceLabel = savingsSourceLabels[tod.savings_source] || "PGE portal";
+    // PGE's own Time of Day vs Basic comparison (fork issue 214), above the
+    // local estimate. The sign goes into words: positive savings mean Time of
+    // Day cost less than Basic over the bills PGE compared.
+    const official = officialTodSummary(tod);
+    const officialCopy = officialTodSavingsCopy(official, {
+      enrolled,
+      money: (n) => this._fmt(n, "", true),
+    });
+    if (official && officialCopy) {
       savingsHtml = `
-        <div class="tod-counterfactual official">
+        <div class="tod-counterfactual official" data-tone="${officialCopy.tone}">
           <div class="label">PGE TOD vs Basic savings</div>
-          <div class="value">${this._fmt(tod.savings_total, "", true)}</div>
-          <div class="delta">Official total from PGE portal${officialPeriod} (${this._escape(savingsSourceLabel)}).</div>
+          <div class="value">${this._fmt(official.savings, "", true)}</div>
+          <div class="delta">${this._escape(officialCopy.headline)}.</div>
+          <div class="delta muted">${this._escape(officialCopy.detail)}</div>
         </div>
         ${savingsHtml}
       `;
@@ -6682,10 +6684,13 @@ class PgeEnergyPanel extends HTMLElement {
       `;
     } else if (reconciled && reconciled.status === "not_comparable") {
       const reasonCode = reconciled.diagnostics?.reason || "";
+      const bills = reconciled.diagnostics?.official_bills;
       const reason =
         reasonCode === "no_official_data"
-          ? "PGE has no official comparison for this account"
-          : "Comparison unavailable";
+          ? "PGE has no official comparison for this account yet"
+          : reasonCode === "period_mismatch"
+            ? `PGE's comparison covers ${bills ? `${bills} bill${bills === 1 ? "" : "s"}` : "its compared bills"}, not this window`
+            : "Comparison unavailable";
       reconHtml = `<div class="reconciliation"><span class="badge">Not comparable</span> <span class="muted">${this._escape(reason)}</span></div>`;
     }
 
