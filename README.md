@@ -253,7 +253,7 @@ flowchart TD
         B1AP["<b>autoPay</b> → isEnrolled"]
         B1PP["<b>isPaperlessBillEnrolled</b> → result"]
         B1PR["<b>premiseInfo</b> → encryptedPremiseId"]
-        B1SA["saDetails → encryptedSAId"]
+        B1SA["saDetails → encryptedSAId · saStatus"]
         B1TMP["<b>viewBillAverageTemperature</b>"]
         B1TMF["averageTemperature · date"]
         B1TMF2["totalCost · totalKwh · temperatureSource"]

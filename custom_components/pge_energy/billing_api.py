@@ -128,6 +128,7 @@ query getAccountDetailList($params: AccountDetailListParams!) {
         encryptedPremiseId
         saDetails {
           encryptedSAId
+          saStatus
         }
       }
       viewBillAverageTemperature {
@@ -405,6 +406,53 @@ def _safe_int(value: Any) -> int | None:
     if number is None:
         return None
     return int(number)
+
+
+_SA_ACTIVE = "ACTIVE"
+_SA_PENDING_START = "PENDINGSTART"
+
+
+def _sa_status(sa: Any) -> str:
+    status = sa.get("saStatus") if isinstance(sa, dict) else None
+    return status.strip().upper() if isinstance(status, str) else ""
+
+
+def _as_list(value: Any) -> list[Any]:
+    if isinstance(value, dict):
+        return [value]
+    return value if isinstance(value, list) else []
+
+
+def select_premise_and_agreement(premise_info: Any) -> tuple[str | None, str | None]:
+    """Pick the encrypted premise and service agreement ids the way PGE's website does.
+
+    The website (public JavaScript, read 2026-12-12, fork issue 221) takes the
+    first premise holding an ``ACTIVE`` or ``PENDINGSTART`` agreement, and the
+    first ``ACTIVE`` agreement. A premise can list a ``STOPPED`` agreement
+    first, for example after a rate change such as enrolling in Time of Day
+    started a new one; the program requests then answered for the stopped
+    one. With no status to go on (an older answer, or no active agreement)
+    the first premise and its first agreement are kept, as before.
+    """
+    premises = [p for p in _as_list(premise_info) if isinstance(p, dict)]
+    if not premises:
+        return None, None
+    premise = next(
+        (
+            p
+            for p in premises
+            if any(_sa_status(sa) in (_SA_ACTIVE, _SA_PENDING_START) for sa in _as_list(p.get("saDetails")))
+        ),
+        premises[0],
+    )
+    agreements = [sa for sa in _as_list(premise.get("saDetails")) if isinstance(sa, dict)]
+    agreement = next((sa for sa in agreements if _sa_status(sa) == _SA_ACTIVE), agreements[0] if agreements else None)
+    premise_id = premise.get("encryptedPremiseId")
+    sa_id = agreement.get("encryptedSAId") if agreement is not None else None
+    return (
+        premise_id if isinstance(premise_id, str) and premise_id else None,
+        sa_id if isinstance(sa_id, str) and sa_id else None,
+    )
 
 
 def _safe_bool(value: Any) -> bool | None:
@@ -771,19 +819,7 @@ class PGEBillingApiClient:
     ) -> AccountSnapshot:
         bill_info = account.get("billInfo") or {}
         bill_details_raw = bill_info.get("billDetails") or {}
-        premise_list = account.get("premiseInfo") or []
-        if isinstance(premise_list, dict):
-            premise_list = [premise_list]
-        encrypted_premise_id: str | None = None
-        encrypted_sa_id: str | None = None
-        if premise_list:
-            premise = premise_list[0] or {}
-            encrypted_premise_id = premise.get("encryptedPremiseId")
-            sa_details = premise.get("saDetails") or []
-            if isinstance(sa_details, dict):
-                sa_details = [sa_details]
-            if sa_details:
-                encrypted_sa_id = (sa_details[0] or {}).get("encryptedSAId")
+        encrypted_premise_id, encrypted_sa_id = select_premise_and_agreement(account.get("premiseInfo"))
 
         autopay = account.get("autoPay") or {}
         paperless = account.get("isPaperlessBillEnrolled") or {}

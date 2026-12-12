@@ -36,7 +36,8 @@
             "encryptedPremiseId": "<REDACTED>",
             "saDetails": [
               {
-                "encryptedSAId": "<REDACTED>"
+                "encryptedSAId": "<REDACTED>",
+                "saStatus": "ACTIVE"
               }
             ]
           }
