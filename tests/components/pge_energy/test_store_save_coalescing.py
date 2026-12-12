@@ -10,12 +10,20 @@ Covers the guarantees of ``store.py``:
 - a retired coordinator's object never reaches disk, except through unload's
   final flush,
 - unload keeps the coordination until a running write drains.
+
+The tests wait on tasks and conditions, not on wall-clock time (fork issue 110):
+under heavy CPU load the event loop can stall for tens of milliseconds, which
+broke assertions that a write had or had not happened after a fixed sleep. A
+fake clock stands in for ``time.monotonic`` in ``store.py``, so a stall backoff
+lasts until a test moves it, and only a call that must outlive a held write
+runs with the short save window (``_HeldStore.short_window``).
 """
 
 from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import gc
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -89,10 +97,30 @@ class _FakeStore:
         self.saves.append(None)
 
 
+class _Clock:
+    """``time.monotonic`` for ``store.py``: moves only when a test moves it."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
 @pytest.fixture(autouse=True)
 def _fast_debounce(monkeypatch):
     monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_DEBOUNCE_SECONDS", 0.02)
+    # A write that is not held always finishes inside this window, however
+    # loaded the machine is. A call meant to outlive a held write uses the
+    # short window instead.
     monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 5.0)
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch) -> _Clock:
+    fake = _Clock()
+    monkeypatch.setattr(store_mod, "time", SimpleNamespace(monotonic=fake.monotonic))
+    return fake
 
 
 @pytest.fixture(autouse=True)
@@ -108,11 +136,30 @@ def _reset_registry():
     store_mod._STORES.clear()
 
 
-async def _drain(entry_id: str = "entry1") -> None:
-    """Wait until no write of the entry is running or queued."""
+def _pending_writes(entry_id: str = "entry1") -> set[asyncio.Task]:
     state = store_mod._SAVE_STATES.get(entry_id)
-    while state is not None and (state.running is not None or state.queued is not None):
-        await asyncio.sleep(0.005)
+    if state is None:
+        return set()
+    return {task for task in (state.running, state.queued) if task is not None and not task.done()}
+
+
+async def _drain(entry_id: str = "entry1") -> None:
+    """Wait until no write of the entry is running or queued.
+
+    Waits on the write tasks themselves. Their done callbacks (such as the
+    release that ``discard_store_cache`` adds) run before ``asyncio.wait``
+    returns, because they were added first.
+    """
+    while pending := _pending_writes(entry_id):
+        await asyncio.wait(pending)
+
+
+async def _debounce_fired(entry_id: str = "entry1") -> None:
+    """Wait for the debounce timer to end and for the write it queued."""
+    timer = store_mod._SAVE_STATES[entry_id].timer
+    assert timer is not None
+    await timer
+    await _drain(entry_id)
 
 
 @pytest.fixture
@@ -148,21 +195,30 @@ async def test_noncritical_burst_writes_once_after_debounce(patched_store):
     for i in range(5):
         data.sync_done = i + 1
         await async_save_import_state(hass, "entry1", data, critical=False)
-    await asyncio.sleep(0.15)
+    await _debounce_fired()
     assert patched_store.calls == 1
     assert patched_store.saves[0]["sync_done"] == 5
 
 
-async def test_saves_spread_over_the_debounce_window_make_one_write(patched_store):
-    """Saves that yield between them still coalesce until the window ends."""
+async def test_saves_spread_over_the_debounce_window_make_one_write(patched_store, monkeypatch):
+    """Saves that yield between them still coalesce until the window ends.
+
+    The window is long, so the saves land inside it however slow the loop is.
+    """
+    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_DEBOUNCE_SECONDS", 60.0)
     hass = _FakeHass()
     data = ImportStoreData(account_key="k")
+    timers = set()
     for i in range(3):
         data.sync_done = i + 1
         await async_save_import_state(hass, "entry1", data, critical=False)
-        await asyncio.sleep(store_mod.IMPORT_STATE_SAVE_DEBOUNCE_SECONDS / 5)
+        timers.add(store_mod._SAVE_STATES["entry1"].timer)
+        await asyncio.sleep(0.005)
     assert patched_store.calls == 0
-    await asyncio.sleep(store_mod.IMPORT_STATE_SAVE_DEBOUNCE_SECONDS * 3)
+    assert len(timers) == 1  # one window for the whole burst, not one per save
+    assert not _pending_writes()
+
+    await async_flush_import_state(hass, "entry1")
     assert patched_store.calls == 1
     assert patched_store.saves[0]["sync_done"] == 3
 
@@ -470,10 +526,28 @@ class _HeldStore(_FakeStore):
         self.saves.append(payload)
         self.order.append(f"done:{payload['sync_done']}")
 
+    @staticmethod
+    @contextlib.contextmanager
+    def short_window():
+        """Run a call that must outlive a held write with a 50 ms save window.
+
+        Every other call keeps the 5-second window, so a write that is not
+        held never times out on a loaded machine. The fake clock keeps the
+        stall backoff this call starts until the test moves the clock.
+        """
+        previous = store_mod.IMPORT_STATE_SAVE_TIMEOUT
+        store_mod.IMPORT_STATE_SAVE_TIMEOUT = SHORT_WINDOW
+        try:
+            yield
+        finally:
+            store_mod.IMPORT_STATE_SAVE_TIMEOUT = previous
+
+
+SHORT_WINDOW = 0.05
+
 
 @pytest.fixture
-def held_store(monkeypatch):
-    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 0.05)
+def held_store():
     held = _HeldStore()
     with patch.object(store_mod, "_store_for_entry", return_value=held):
         yield held
@@ -486,11 +560,13 @@ async def test_a_stalled_write_bounds_every_caller_and_defers_the_rest(held_stor
     loop = asyncio.get_running_loop()
 
     begun = loop.time()
-    with pytest.raises(TimeoutError):
+    with held_store.short_window(), pytest.raises(TimeoutError):
         await async_save_import_state(hass, "entry1", data, critical=True)
     assert loop.time() - begun < 1.0
     assert store_mod.import_state_backoff_remaining("entry1") > 0
 
+    # These calls have the 5-second window: one that opened a window would
+    # wait all of it before raising.
     begun = loop.time()
     for index in range(10):
         data.sync_done = index + 2
@@ -499,7 +575,7 @@ async def test_a_stalled_write_bounds_every_caller_and_defers_the_rest(held_stor
     with pytest.raises(TimeoutError):
         await async_load_import_state(hass, "entry1")
     assert await async_save_import_state(hass, "entry1", data, critical=False) is None
-    assert loop.time() - begun < 0.04  # no caller opened another window
+    assert loop.time() - begun < 2.5  # no caller opened another window
     assert held_store.calls == 1
 
     held_store.release.set()
@@ -510,18 +586,18 @@ async def test_a_stalled_write_bounds_every_caller_and_defers_the_rest(held_stor
     assert (await async_load_import_state(hass, "entry1")).sync_done == 11
 
 
-async def test_after_the_backoff_a_caller_waits_one_more_window(held_store, monkeypatch):
+async def test_after_the_backoff_a_caller_waits_one_more_window(held_store, clock):
     """A write that outlives the backoff costs the next caller one window, not more."""
     hass = _FakeHass()
     data = ImportStoreData(account_key="k", sync_done=1)
-    with pytest.raises(TimeoutError):
+    with held_store.short_window(), pytest.raises(TimeoutError):
         await async_save_import_state(hass, "entry1", data, critical=True)
-    await asyncio.sleep(0.06)  # the backoff ends; the write is still running
+    clock.now += SHORT_WINDOW + 0.01  # the backoff ends; the write is still running
     assert store_mod.import_state_backoff_remaining("entry1") == 0
 
     begun = asyncio.get_running_loop().time()
     data.sync_done = 2
-    with pytest.raises(TimeoutError):
+    with held_store.short_window(), pytest.raises(TimeoutError):
         await async_save_import_state(hass, "entry1", data, critical=True)
     assert 0.04 < asyncio.get_running_loop().time() - begun < 1.0
     assert store_mod.import_state_backoff_remaining("entry1") > 0
@@ -534,7 +610,7 @@ async def test_a_write_queued_behind_a_stall_lands_what_the_object_holds_then(he
     """A coarse marker save that failed is undone in memory before the queued write lands."""
     hass = _FakeHass()
     data = ImportStoreData(account_key="k", sync_done=1)
-    with pytest.raises(TimeoutError):
+    with held_store.short_window(), pytest.raises(TimeoutError):
         await async_save_import_state(hass, "entry1", data, critical=True)
     data.dirty_from = "2024-03-01T00:00:00-08:00"
     data.coarse_kwh_dates["2024-03-01"] = "daily"
@@ -560,7 +636,7 @@ async def test_reset_lands_after_stalled_pre_reset_write(held_store):
         ptr_scheduled_event={"start": "2024-07-01T17:00:00-07:00"},
         sync_done=7,
     )
-    with pytest.raises(TimeoutError):
+    with held_store.short_window(), pytest.raises(TimeoutError):
         await async_save_import_state(hass, "entry1", data, critical=True)
 
     reset_import_progress(data)  # the reset runs on the same object while that write is stalled
@@ -607,7 +683,7 @@ async def test_reverted_payload_after_a_timed_out_write_is_rewritten(held_store)
     assert await async_save_import_state(hass, "entry1", data, critical=True) is True
 
     data.dirty_from = "2024-02-01"
-    with pytest.raises(TimeoutError):
+    with held_store.short_window(), pytest.raises(TimeoutError):
         await async_save_import_state(hass, "entry1", data, critical=True)
     held_store.release.set()
     await _drain()  # the timed-out write lands the marker
@@ -623,7 +699,7 @@ async def test_a_failed_write_is_rewritten_by_the_next_save(held_store):
     hass = _FakeHass()
     held_store.fail_first = True
     data = ImportStoreData(account_key="k", sync_done=1)
-    with pytest.raises(TimeoutError):
+    with held_store.short_window(), pytest.raises(TimeoutError):
         await async_save_import_state(hass, "entry1", data, critical=True)
     held_store.release.set()
     await _drain()
@@ -637,12 +713,13 @@ async def test_a_noncritical_save_never_waits_for_a_slow_disk(held_store):
     """Background saves return at once; the debounced write queues behind the stall."""
     hass = _FakeHass()
     data = ImportStoreData(account_key="k", sync_done=1)
-    with pytest.raises(TimeoutError):
+    with held_store.short_window(), pytest.raises(TimeoutError):
         await async_save_import_state(hass, "entry1", data, critical=True)
     for index in range(5):
         data.sync_done = index + 2
         assert await async_save_import_state(hass, "entry1", data, critical=False) is None
-    await asyncio.sleep(store_mod.IMPORT_STATE_SAVE_DEBOUNCE_SECONDS * 3)
+    await store_mod._SAVE_STATES["entry1"].timer  # the debounced write is queued now
+    assert _pending_writes()
     assert held_store.calls == 1
 
     held_store.release.set()
@@ -650,9 +727,8 @@ async def test_a_noncritical_save_never_waits_for_a_slow_disk(held_store):
     assert held_store.order == ["start:1", "done:1", "start:6", "done:6"]
 
 
-async def test_load_reads_the_file_only_after_a_running_write(held_store, monkeypatch):
+async def test_load_reads_the_file_only_after_a_running_write(held_store):
     """A reload inside the first window waits for the write, then reads what it wrote."""
-    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 5.0)
     hass = _FakeHass()
     data = ImportStoreData(account_key="k", sync_done=9)
     saver = asyncio.create_task(async_save_import_state(hass, "entry1", data, critical=True))
@@ -670,7 +746,7 @@ async def test_unload_keeps_the_coordination_until_a_running_write_drains(held_s
     """A prompt reload orders its writes behind the old one; an idle unload drops it all."""
     hass = _FakeHass()
     data = ImportStoreData(account_key="k", sync_done=1)
-    with pytest.raises(TimeoutError):
+    with held_store.short_window(), pytest.raises(TimeoutError):
         await async_save_import_state(hass, "entry1", data, critical=True)
     state = store_mod._SAVE_STATES["entry1"]
 
@@ -695,12 +771,12 @@ async def test_an_unclaimed_drained_state_is_released(held_store):
     hass = _FakeHass()
     held_store.fail_first = True
     data = ImportStoreData(account_key="k", sync_done=1)
-    with pytest.raises(TimeoutError):
+    with held_store.short_window(), pytest.raises(TimeoutError):
         await async_save_import_state(hass, "entry1", data, critical=True)
     discard_store_cache("entry1")
     assert "entry1" in store_mod._SAVE_STATES
     held_store.release.set()
-    await asyncio.sleep(0.01)
+    await _drain()
     assert "entry1" not in store_mod._SAVE_STATES
 
 
@@ -708,7 +784,7 @@ async def test_unload_flush_during_a_stall_lands_the_final_state_afterwards(held
     """The retiring object's final flush times out, then lands once; later saves do not."""
     hass = _FakeHass()
     data = ImportStoreData(account_key="k", sync_done=1)
-    with pytest.raises(TimeoutError):
+    with held_store.short_window(), pytest.raises(TimeoutError):
         await async_save_import_state(hass, "entry1", data, critical=True)
     data.sync_done = 2
     data.retired = True
@@ -731,32 +807,33 @@ async def test_debounced_save_queued_before_reset_writes_reset_state(patched_sto
     data = ImportStoreData(account_key="k", completed_local_dates=["2024-05-01"], sync_status="complete")
     await async_save_import_state(hass, "entry1", data, critical=False)
     reset_import_progress(data)
-    await asyncio.sleep(0.1)  # the debounced writer fires after the reset
+    await _debounce_fired()  # the debounced writer fires after the reset
 
     assert patched_store.calls == 1
     assert patched_store.saves[-1]["completed_local_dates"] == []
     assert patched_store.saves[-1]["sync_status"] is None
 
 
-async def test_critical_save_waiting_when_reset_runs_writes_reset_state(monkeypatch):
+async def test_critical_save_waiting_when_reset_runs_writes_reset_state():
     """A save called before the reset but still queued lands the reset state."""
-    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 5.0)
     ordered = _HeldStore()
-    asyncio.get_running_loop().call_later(0.1, ordered.release.set)
     hass = _FakeHass()
     with patch.object(store_mod, "_store_for_entry", return_value=ordered):
         data = ImportStoreData(account_key="k", completed_local_dates=["2024-05-01"])
         data.dirty_from = "2024-05-01T00:00:00-08:00"
         data.sync_done = 1
         first = asyncio.create_task(async_save_import_state(hass, "entry1", data, critical=True))
-        await asyncio.sleep(0.02)  # first write in flight
+        while ordered.calls == 0:  # first write in flight
+            await asyncio.sleep(0)
         data.sync_done = 2  # a pre-reset change the queued save is called for
         queued = asyncio.create_task(async_save_import_state(hass, "entry1", data, critical=True))
-        await asyncio.sleep(0.01)  # queued behind it
+        while store_mod._SAVE_STATES["entry1"].queued is None:  # queued behind it
+            await asyncio.sleep(0)
         reset_import_progress(data)
-        await async_save_import_state(hass, "entry1", data, critical=True)
-        await first
-        await queued
+        reset_save = asyncio.create_task(async_save_import_state(hass, "entry1", data, critical=True))
+        await asyncio.sleep(0)
+        ordered.release.set()
+        assert await asyncio.gather(first, queued, reset_save) == [True, True, True]
 
     assert ordered.saves[0]["completed_local_dates"] == ["2024-05-01"]
     for later in ordered.saves[1:]:
@@ -820,14 +897,15 @@ async def test_flush_reraises_caller_cancellation(patched_store):
     data = ImportStoreData(account_key="k")
     patched_store.delay = 0.5
     await async_save_import_state(hass, "entryX", data, critical=False)
-    await asyncio.sleep(0.06)  # the debounced write is inside store.async_save
+    while patched_store.calls == 0:  # the debounced write is inside store.async_save
+        await asyncio.sleep(0.005)
     flushed = asyncio.create_task(async_flush_import_state(hass, "entryX"))
     await asyncio.sleep(0.05)
     flushed.cancel()
     with pytest.raises(asyncio.CancelledError):
         await flushed
     assert flushed.cancelled()
-    await asyncio.sleep(0.55)  # let the in-flight writer finish; no inline duplicate
+    await _drain("entryX")  # let the in-flight writer finish; no inline duplicate
     assert patched_store.calls == 1
 
 
@@ -990,7 +1068,8 @@ async def test_a_debounced_save_queued_before_unload_lands_only_through_the_unlo
     assert await coord.async_save_store(critical=False) is None
 
     coord.retire()
-    await asyncio.sleep(store_mod.IMPORT_STATE_SAVE_DEBOUNCE_SECONDS * 3)
+    await store_mod._SAVE_STATES["entry1"].timer  # the writer wakes after retire
+    assert not _pending_writes()
     assert patched_store.calls == 0
 
     assert await async_flush_import_state(coord.hass, "entry1", retiring=coord.import_store) is True
@@ -1004,14 +1083,13 @@ async def test_a_debounced_save_queued_before_unload_lands_only_through_the_unlo
     assert patched_store.calls == 1
 
 
-async def test_a_save_queued_behind_a_stall_of_an_unloaded_coordinator_is_not_written(monkeypatch):
+async def test_a_save_queued_behind_a_stall_of_an_unloaded_coordinator_is_not_written():
     """A critical save queued behind a stalled write; unload retires before it runs."""
-    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 0.05)
     held = _HeldStore()
     with patch.object(store_mod, "_store_for_entry", return_value=held):
         coord = _coordinator()
         coord.import_store.sync_done = 1
-        with pytest.raises(TimeoutError):
+        with held.short_window(), pytest.raises(TimeoutError):
             await coord.async_save_store()
         coord.import_store.sync_done = 2
         with pytest.raises(TimeoutError):
@@ -1070,15 +1148,16 @@ def test_only_the_coordinator_saves_the_import_store():
     assert found == {"coordinator.py": ["import", "async_save_store"]}
 
 
-async def test_removal_deletes_the_file_after_a_running_write(held_store, monkeypatch):
+async def test_removal_deletes_the_file_after_a_running_write(held_store):
     """A write still running at removal lands first; the delete comes after it."""
-    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 5.0)
     hass = _FakeHass()
     data = ImportStoreData(account_key="k", sync_done=1)
     first = asyncio.ensure_future(async_save_import_state(hass, "entry1", data, critical=True))
-    await asyncio.sleep(0.01)  # the write holds the lock
+    while held_store.calls == 0:  # the write holds the lock
+        await asyncio.sleep(0)
     data.sync_done = 2
     await async_save_import_state(hass, "entry1", data, critical=False)  # debounce timer
+    timer = store_mod._SAVE_STATES["entry1"].timer
 
     removal = asyncio.ensure_future(async_remove_import_state(hass, "entry1"))
     await asyncio.sleep(0.01)
@@ -1086,7 +1165,8 @@ async def test_removal_deletes_the_file_after_a_running_write(held_store, monkey
     held_store.release.set()
     assert await removal is True
     await first
-    await asyncio.sleep(0.05)  # past the cancelled debounce
+    with pytest.raises(asyncio.CancelledError):
+        await timer  # the removal cancelled the debounce
 
     # The running write landed, then the file was deleted; nothing wrote after it.
     assert held_store.saves[-1] is None
@@ -1098,7 +1178,7 @@ async def test_removal_deletes_the_file_after_a_running_write(held_store, monkey
 async def test_removal_leaves_the_file_when_a_write_stalls(held_store, caplog):
     hass = _FakeHass()
     data = ImportStoreData(account_key="k", sync_done=1)
-    with pytest.raises(TimeoutError):
+    with held_store.short_window(), pytest.raises(TimeoutError):
         await async_save_import_state(hass, "entry1", data, critical=True)
 
     assert await async_remove_import_state(hass, "entry1") is False
