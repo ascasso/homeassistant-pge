@@ -171,6 +171,7 @@ class _Harness:
         else:
             client.get_account_detail = AsyncMock(return_value=self.account)
         client.get_programs = AsyncMock(return_value=self.programs)
+        client.get_tod_summary = AsyncMock(return_value=None)
 
         async def _ledger(*args: Any, **kwargs: Any) -> None:
             await self._step("ledger")

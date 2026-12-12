@@ -26,8 +26,10 @@ Switches a test can flip between polls (fork issue 202, the alert test):
 ``account_detail`` is the ``getAccountDetailList`` answer (``issue_bill``
 replaces its bill, ``autopay_enrolled`` its Auto Pay flag),
 ``time_of_day_enrolled`` sets Time of Day enrollment in the program list and
-in its detail answer, and ``usage_error_status`` makes every
-``GetUsageCompare`` answer that HTTP status.
+in its detail answer, ``usage_error_status`` makes every
+``GetUsageCompare`` answer that HTTP status, and ``tod_summary`` is the
+``timeOfDaySummaryInfo`` of the ``getAccountDetails`` answer (null by
+default, fork issue 214).
 """
 
 from __future__ import annotations
@@ -226,6 +228,9 @@ class FakePgeBackend:
     # error body. JSON makes it an application failure, not a dead host, so
     # the integration does not fail over to apix (which the fake does not serve).
     usage_error_status: int | None = None
+    # ``timeOfDaySummaryInfo`` of the ``getAccountDetails`` answer (fork issue
+    # 214). Null by default, as PGE answers an account with no comparison yet.
+    tod_summary: dict[str, Any] | None = None
     _issued_id_tokens: set[str] = field(default_factory=set)
     _issued_access_tokens: set[str] = field(default_factory=set)
 
@@ -407,7 +412,31 @@ class FakePgeBackend:
             "getSmartBatteryDetails": lambda _q, _v: {"data": {"getSmartBatteryDetails": SMART_BATTERY}},
             # The portal's operation name (fork issue 34); the root field keeps its lower-case g.
             "GetNetMeteringDetails": lambda _q, _v: {"data": {"getNetMeteringDetails": NET_METERING}},
+            "getAccountDetails": self._account_details,
         }
+
+    def _account_details(self, _query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        """The portal's Time of Day vs Basic comparison: one account per requested number."""
+        requested = ((variables.get("params") or {}).get("accountNumberList")) or []
+        accounts = [
+            {
+                "accountNumber": entry.get("accountNumber"),
+                "premiseInfo": [
+                    {
+                        "encryptedPremiseId": "<ENCRYPTED_PREMISE_ID>",
+                        "saDetails": [{"encryptedSAId": "<ENCRYPTED_SA_ID>", "saStatus": "ACTIVE"}],
+                    }
+                ],
+                "timeOfDayInfo": {
+                    "enrollmentStatus": "Enrolled" if self.time_of_day_enrolled else None,
+                    "eligibility": {"isEligible": True, "ineligibilityType": None},
+                    "timeOfDaySummaryInfo": copy.deepcopy(self.tod_summary),
+                },
+            }
+            for entry in requested
+            if isinstance(entry, dict)
+        ]
+        return {"data": {"getAccountDetails": accounts}}
 
     def _account_detail_list(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
         if "php" in variables:

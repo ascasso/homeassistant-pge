@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import UTC, datetime, timedelta
+import math
+import re
+from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, NamedTuple
 
@@ -29,7 +31,11 @@ from .billing_models import (
     NetMeteringSnapshot,
     ProgramEnrollment,
     ProgramsSnapshot,
+    TodBillComparisonRow,
+    TodSavingsSummary,
+    TodSummarySnapshot,
     flatten_net_metering,
+    newest_bills,
 )
 from .const import PGE_PORTAL_ORIGIN, PGE_PORTAL_REFERER
 from .exceptions import (
@@ -122,6 +128,7 @@ query getAccountDetailList($params: AccountDetailListParams!) {
         encryptedPremiseId
         saDetails {
           encryptedSAId
+          saStatus
         }
       }
       viewBillAverageTemperature {
@@ -303,6 +310,47 @@ query GetNetMeteringDetails($params: NetMeteringDetailsParams!) {
 }
 """
 
+# The portal's own Time of Day vs Basic comparison, copied verbatim from its
+# JavaScript bundle on 2026-12-12 (fork issue 214). Not ``getRateCompare``
+# (removed in fork issue 34) and not ``planSavings``. Variables, as the portal
+# sends them: ``{"params": {"accountNumberList": [{"accountNumber": <plain>,
+# "encryptedPersonId": <encrypted>}]}}``; the answer is a list of accounts.
+# Do not add or guess fields: copy any change from the portal bundle.
+GET_ACCOUNT_DETAILS_TOD_SUMMARY = """
+query getAccountDetails($params: AccountDetailParams!) {
+  getAccountDetails(params: $params) {
+    accountNumber
+    premiseInfo {
+        encryptedPremiseId
+        saDetails {
+          encryptedSAId
+          saStatus
+        }
+      }
+    timeOfDayInfo {
+      enrollmentStatus
+      eligibility {
+        isEligible
+        ineligibilityType
+      }
+      timeOfDaySummaryInfo {
+        accountId
+        basicBillAmount
+        todBillAmount
+        deltaBasicToTodAmount
+        numberOfCalculatedBills
+        totalNumberOfBills
+        timeofDaySummaryDetails {
+          billDate
+          basicBillAmount
+          todBillAmount
+        }
+      }
+    }
+  }
+}
+"""
+
 _ISO_DATE_FORMATS = (
     "%Y-%m-%d",
     "%m/%d/%Y",
@@ -360,6 +408,53 @@ def _safe_int(value: Any) -> int | None:
     return int(number)
 
 
+_SA_ACTIVE = "ACTIVE"
+_SA_PENDING_START = "PENDINGSTART"
+
+
+def _sa_status(sa: Any) -> str:
+    status = sa.get("saStatus") if isinstance(sa, dict) else None
+    return status.strip().upper() if isinstance(status, str) else ""
+
+
+def _as_list(value: Any) -> list[Any]:
+    if isinstance(value, dict):
+        return [value]
+    return value if isinstance(value, list) else []
+
+
+def select_premise_and_agreement(premise_info: Any) -> tuple[str | None, str | None]:
+    """Pick the encrypted premise and service agreement ids the way PGE's website does.
+
+    The website (public JavaScript, read 2026-12-12, fork issue 221) takes the
+    first premise holding an ``ACTIVE`` or ``PENDINGSTART`` agreement, and the
+    first ``ACTIVE`` agreement. A premise can list a ``STOPPED`` agreement
+    first, for example after a rate change such as enrolling in Time of Day
+    started a new one; the program requests then answered for the stopped
+    one. With no status to go on (an older answer, or no active agreement)
+    the first premise and its first agreement are kept, as before.
+    """
+    premises = [p for p in _as_list(premise_info) if isinstance(p, dict)]
+    if not premises:
+        return None, None
+    premise = next(
+        (
+            p
+            for p in premises
+            if any(_sa_status(sa) in (_SA_ACTIVE, _SA_PENDING_START) for sa in _as_list(p.get("saDetails")))
+        ),
+        premises[0],
+    )
+    agreements = [sa for sa in _as_list(premise.get("saDetails")) if isinstance(sa, dict)]
+    agreement = next((sa for sa in agreements if _sa_status(sa) == _SA_ACTIVE), agreements[0] if agreements else None)
+    premise_id = premise.get("encryptedPremiseId")
+    sa_id = agreement.get("encryptedSAId") if agreement is not None else None
+    return (
+        premise_id if isinstance(premise_id, str) and premise_id else None,
+        sa_id if isinstance(sa_id, str) and sa_id else None,
+    )
+
+
 def _safe_bool(value: Any) -> bool | None:
     if value is None:
         return None
@@ -399,6 +494,96 @@ def _parse_date(value: Any) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
+
+
+def _finite_amount(value: Any) -> float | None:
+    """``_safe_float`` that also drops NaN and infinities."""
+    number = _safe_float(value)
+    return number if number is not None and math.isfinite(number) else None
+
+
+def _bill_count(value: Any) -> int | None:
+    """A non-negative whole count, else ``None``."""
+    number = _finite_amount(value)
+    if number is None or number < 0 or number != int(number):
+        return None
+    return int(number)
+
+
+_DATE_PREFIX = re.compile(r"^(\d{4})-(\d{2})-(\d{2})")
+
+
+def _calendar_date_text(value: Any) -> str | None:
+    """The calendar date PGE wrote, as ``YYYY-MM-DD``, with no time zone shift.
+
+    An ISO timestamp keeps its own date part: reading it as UTC would move a
+    Pacific midnight to the day before.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    match = _DATE_PREFIX.match(text)
+    if match:
+        try:
+            return date(int(match[1]), int(match[2]), int(match[3])).isoformat()
+        except ValueError:
+            return None
+    for fmt in _ISO_DATE_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def parse_tod_summary(account: dict[str, Any], *, now: datetime | None = None) -> TodSummarySnapshot:
+    """Parse one ``getAccountDetails`` account into a ``TodSummarySnapshot``.
+
+    Keeps only the Time of Day fields (no ``accountId``, account number, or
+    premise and service agreement ids). Amounts must be finite; a bill row
+    needs a valid date. A null ``timeOfDaySummaryInfo`` gives ``summary=None``.
+    """
+    info = account.get("timeOfDayInfo")
+    info = info if isinstance(info, dict) else {}
+    eligibility = info.get("eligibility")
+    eligibility = eligibility if isinstance(eligibility, dict) else {}
+    status = info.get("enrollmentStatus")
+    ineligibility = eligibility.get("ineligibilityType")
+    raw_summary = info.get("timeOfDaySummaryInfo")
+    summary: TodSavingsSummary | None = None
+    if isinstance(raw_summary, dict):
+        rows: list[TodBillComparisonRow] = []
+        details = raw_summary.get("timeofDaySummaryDetails")
+        if isinstance(details, dict):
+            details = [details]
+        for raw in details if isinstance(details, list) else []:
+            if not isinstance(raw, dict):
+                continue
+            bill_date = _calendar_date_text(raw.get("billDate"))
+            if bill_date is None:
+                continue
+            rows.append(
+                TodBillComparisonRow(
+                    bill_date=bill_date,
+                    basic_bill_amount=_finite_amount(raw.get("basicBillAmount")),
+                    tod_bill_amount=_finite_amount(raw.get("todBillAmount")),
+                )
+            )
+        summary = TodSavingsSummary(
+            basic_bill_amount=_finite_amount(raw_summary.get("basicBillAmount")),
+            tod_bill_amount=_finite_amount(raw_summary.get("todBillAmount")),
+            delta_basic_to_tod_amount=_finite_amount(raw_summary.get("deltaBasicToTodAmount")),
+            number_of_calculated_bills=_bill_count(raw_summary.get("numberOfCalculatedBills")),
+            total_number_of_bills=_bill_count(raw_summary.get("totalNumberOfBills")),
+            bills=newest_bills(rows),
+        )
+    return TodSummarySnapshot(
+        fetched_at=now or datetime.now(UTC),
+        enrollment_status=(status.strip() or None) if isinstance(status, str) else None,
+        is_eligible=_safe_bool(eligibility.get("isEligible")),
+        ineligibility_type=(ineligibility.strip() or None) if isinstance(ineligibility, str) else None,
+        summary=summary,
+    )
 
 
 def _normalize_account_digits(value: str) -> str:
@@ -634,19 +819,7 @@ class PGEBillingApiClient:
     ) -> AccountSnapshot:
         bill_info = account.get("billInfo") or {}
         bill_details_raw = bill_info.get("billDetails") or {}
-        premise_list = account.get("premiseInfo") or []
-        if isinstance(premise_list, dict):
-            premise_list = [premise_list]
-        encrypted_premise_id: str | None = None
-        encrypted_sa_id: str | None = None
-        if premise_list:
-            premise = premise_list[0] or {}
-            encrypted_premise_id = premise.get("encryptedPremiseId")
-            sa_details = premise.get("saDetails") or []
-            if isinstance(sa_details, dict):
-                sa_details = [sa_details]
-            if sa_details:
-                encrypted_sa_id = (sa_details[0] or {}).get("encryptedSAId")
+        encrypted_premise_id, encrypted_sa_id = select_premise_and_agreement(account.get("premiseInfo"))
 
         autopay = account.get("autoPay") or {}
         paperless = account.get("isPaperlessBillEnrolled") or {}
@@ -864,6 +1037,62 @@ class PGEBillingApiClient:
         raw = data.get("getNetMeteringDetails")
         attrs = flatten_net_metering(raw) if isinstance(raw, dict) else {}
         return NetMeteringSnapshot(fetched_at=datetime.now(UTC), attributes=attrs)
+
+    # -- Time of Day vs Basic summary (fork issue 214) ------------------------
+
+    async def get_tod_summary(
+        self,
+        account_number: str,
+        encrypted_person_id: str,
+    ) -> TodSummarySnapshot | None:
+        """PGE's Time of Day vs Basic comparison, or ``None`` when unavailable.
+
+        Best-effort: any failure of the request, or an answer without this
+        account, returns ``None`` (the caller keeps the last-good snapshot).
+        A failed login is not swallowed (``ends_billing_sync``). An
+        authentication error read from an answer soft-fails, as net metering
+        does, so a schema message that reads as auth cannot fail every sync.
+        A null ``timeOfDaySummaryInfo`` is a valid answer: a snapshot with no
+        summary.
+        """
+        try:
+            data = await self._post_graphql(
+                GET_ACCOUNT_DETAILS_TOD_SUMMARY,
+                {
+                    "params": {
+                        "accountNumberList": [
+                            {"accountNumber": account_number, "encryptedPersonId": encrypted_person_id}
+                        ]
+                    }
+                },
+                "getAccountDetails",
+            )
+        except (
+            PGEGraphQLError,
+            PGESchemaError,
+            PGEConnectionError,
+            PGERateLimitError,
+            PGEAuthorizationError,
+            PGEAuthenticationError,
+        ) as exc:
+            if ends_billing_sync(self, exc):
+                raise
+            _LOGGER.debug("Time of Day summary unavailable: %s", exc)
+            return None
+        raw = data.get("getAccountDetails")
+        if isinstance(raw, dict):
+            raw = [raw]
+        if not isinstance(raw, list):
+            _LOGGER.debug("Time of Day summary unavailable: no getAccountDetails list")
+            return None
+        target = _normalize_account_digits(account_number)
+        for account in raw:
+            if not isinstance(account, dict) or not target:
+                continue
+            if _normalize_account_digits(str(account.get("accountNumber") or "")) == target:
+                return parse_tod_summary(account)
+        _LOGGER.debug("Time of Day summary unavailable: the bound account is not in the answer (%s rows)", len(raw))
+        return None
 
     # -- Programs -----------------------------------------------------------
 
@@ -1094,7 +1323,7 @@ def ends_billing_sync(client: PGEBillingApiClient, exc: BaseException) -> bool:
     An authentication error raised from a response is not a failed login:
     the "Token expired or invalid" after a renewal, or a GraphQL error whose
     message reads as auth (a substring match, so "Unexpected token" counts).
-    Net metering keeps soft-failing on those. The program
+    Net metering and the Time of Day summary keep soft-failing on those. The program
     detail ops and the open-cycle estimates never caught
     ``PGEAuthenticationError``, so any of them still ends the sync there.
     Everything else (GraphQL and schema errors, HTTP 403, a GraphQL HTTP 429,

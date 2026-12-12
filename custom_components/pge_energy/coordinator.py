@@ -23,6 +23,7 @@ from .billing_models import (
     EnergyTrackerEstimates,
     NetMeteringSnapshot,
     ProgramsSnapshot,
+    TodSummarySnapshot,
 )
 from .billing_statistics import async_refresh_billing_lifetime_totals
 from .billing_sync import async_run_billing_sync
@@ -279,6 +280,8 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.lifetime_billed_usd: float | None = None
         self.bill_pdf_summary: dict[str, Any] = {}
         self.net_metering_snapshot: NetMeteringSnapshot | None = None
+        # PGE's Time of Day vs Basic comparison (fork issue 214); last-good.
+        self.tod_summary: TodSummarySnapshot | None = None
         # One WARNING per coordinator when PGE rejects the net metering
         # document (HTTP 400); later rejections log at DEBUG (fork issue 34).
         self.net_metering_rejection_logged = False
@@ -652,6 +655,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self._import_store.account_key:
             self._import_store.account_key = self.account_key
         self.net_metering_snapshot = NetMeteringSnapshot.from_dict(self._import_store.net_metering_snapshot)
+        self.tod_summary = TodSummarySnapshot.from_dict(self._import_store.tod_summary_snapshot)
         self._hydrate_sensor_snapshots_from_store()
         # The panel's PDF button and the bill sensors' ``pdf_url`` read this;
         # without it they stay empty until the first billing sync after a start.

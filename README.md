@@ -16,7 +16,7 @@ Home Assistant custom integration for **Portland General Electric (PGE)** — im
 
 ## Installation
 
-The version offered matches the latest GitHub Release, e.g. `0.15.0`.
+The version offered matches the latest GitHub Release, e.g. `0.15.1`.
 
 ### Marketplace (recommended)
 
@@ -146,6 +146,7 @@ flowchart LR
         ET["getEnergyTrackerData<br/>(open-cycle estimates)"]
         PR["getProgramsEnrollmentStatusDetails<br/>+ 6 program detail ops<br/>(PTR, TOD, battery, etc.)"]
         NM["getNetMeteringDetails<br/>(solar credits)"]
+        TS["getAccountDetails<br/>(PGE TOD vs Basic summary)"]
     end
 
     subgraph INT["Integration"]
@@ -174,6 +175,7 @@ flowchart LR
     ET --> BILL
     PR --> BILL
     NM --> BILL
+    TS --> BILL
 
     AUTH --> USAGE
     AUTH --> BILL
@@ -251,7 +253,7 @@ flowchart TD
         B1AP["<b>autoPay</b> → isEnrolled"]
         B1PP["<b>isPaperlessBillEnrolled</b> → result"]
         B1PR["<b>premiseInfo</b> → encryptedPremiseId"]
-        B1SA["saDetails → encryptedSAId"]
+        B1SA["saDetails → encryptedSAId · saStatus"]
         B1TMP["<b>viewBillAverageTemperature</b>"]
         B1TMF["averageTemperature · date"]
         B1TMF2["totalCost · totalKwh · temperatureSource"]
@@ -330,6 +332,10 @@ flowchart TD
         D7["<b>getNetMeteringDetails</b><br/>encryptedAccountId, encryptedPremiseId"]
         D7F["application → status · submitDate · isFirstBillGenerated"]
         D7Y["monthlyBill → billedEnergyThisMonth · consumption · energySavingAccountBalance · energySavingBalance · excessGeneration"]
+        D8["<b>getAccountDetails</b><br/>accountNumberList → accountNumber, encryptedPersonId"]
+        D8F["timeOfDayInfo → enrollmentStatus · eligibility"]
+        D8S["timeOfDaySummaryInfo → basicBillAmount · todBillAmount · deltaBasicToTodAmount<br/>numberOfCalculatedBills · totalNumberOfBills"]
+        D8B["timeofDaySummaryDetails[] → billDate · basicBillAmount · todBillAmount"]
         D1 --- D1F & D1S & D1E & D1D
         D2 --- D2F & D2H
         D3 --- D3F & D3C
@@ -337,6 +343,7 @@ flowchart TD
         D5 --- D5F & D5S
         D6 --- D6F & D6Y & D6S
         D7 --- D7F & D7Y
+        D8 --- D8F & D8S & D8B
     end
 
 
@@ -383,7 +390,7 @@ The integration registers `/pge` and (for admin users, by default) a sidebar ite
 - **Usage** — combined multi-series chart with a **kWh / Dollars** switch. For generating accounts, **grid flow** bars go above zero for import and below zero for export (Opower/HA Energy style); the money line is **import cost**, or **net interval amount** (`cost − compensation`) when export credits are present in the range — an interval estimate, not PGE's statement credit bank. Ranges end at Pacific midnight of the current day. Fast-select: **24h / 3 days / 7 days / Month / This cycle / Last cycle** (default 24h), with **More…** for `6h`/`12h`/`3mo`/`6mo`/`12mo`/YTD; a preset with no data is shown but disabled. The toolbar also has older/newer arrows that move the window by whole days, an **Hour / Day / Month** switch, and a **Custom** range (calendar icon) whose dates are Pacific time in any browser. **This cycle** is the latest statement (statement start to statement end, up to yesterday). **Last cycle** is the statement before it, with its own dates; until the integration has read those dates, it is the current statement's length counted back from its start and is marked "(approximate)". **Range accounting** uses the same signed projection, sums only exact recorder values inside the range, and shows no total when it could not read them. Below the chart, **When you use energy** shows one load-shape chart at a time, picked with its chips.
 - **Analytics** — weather vs usage (daily kWh vs outdoor °F, last 12 months), weather insights, cost intelligence (monthly average rate), the kWh and temperature calendars, and **Explore more** charts.
 - **Billing** — balance and amount due, the current statement, lifetime totals, the billed-vs-paid and billed-kWh charts, and the **Why this bill changed** charts; when bill PDFs are enabled and a file is stored, **View bill PDF** with the statement date.
-- **Time of Day** — current E-TOU period/rate KPIs with a next-transition countdown, an enrollment badge, and the week schedule grid (Sun–Sat × 24h Pacific) highlighting the current hour. Usage is bucketed by period (energy, PGE usage estimate, share, average portal ¢/kWh). The local comparison **hero** prices each imported hour of the window twice with the rates bundled with this version, once at the Time of Day rate and once at the Basic rate. When the account is not enrolled it says what Time of Day would save or cost more; when it is enrolled, whether Time of Day is saving or costing more than Basic. Neither figure is a bill. PGE has no rate comparison the integration can read (fork issue 34), so the estimate is not checked against a PGE figure. The window is chosen **in the Time of Day section** (24h / 3 days / 7 days / Month / This cycle / Last cycle / More… / custom; default Last cycle; independent of the Usage chart range). The hourly analysis covers at most 60 days: longer presets are disabled and a longer custom range is cut to its newest 60 days. A collapsed **How this was calculated** table shows the TOD and Basic lines with the rate-card ¢. A collapsed **Rates used** list shows each bundled rate row: effective date, off-, mid- and on-peak ¢/kWh, the Basic ¢/kWh in effect that day, and the PGE source. Rates ship with integration releases; if PGE changes prices before an update, set them under Configure → **Sync settings**. Holiday/off-peak days for the current year are listed in a collapsed note.
+- **Time of Day** — current E-TOU period/rate KPIs with a next-transition countdown, an enrollment badge, and the week schedule grid (Sun–Sat × 24h Pacific) highlighting the current hour. Usage is bucketed by period (energy, PGE usage estimate, share, average portal ¢/kWh). The local comparison **hero** prices each imported hour of the window twice with the rates bundled with this version, once at the Time of Day rate and once at the Basic rate. When the account is not enrolled it says what Time of Day would save or cost more; when it is enrolled, whether Time of Day is saving or costing more than Basic. Neither figure is a bill. When PGE has its own Time of Day vs Basic comparison (fork issue 214), a **PGE TOD vs Basic savings** card above the hero states it in words, for example "Time of Day saved $X vs Basic over N bills" or "Basic would have cost $X less over N bills". That is PGE's figure over the bills it compared, not the selected window, so the local estimate is not reconciled with it. Until PGE has a comparison (it asks for a full month and a first Time of Day bill), no card shows. The window is chosen **in the Time of Day section** (24h / 3 days / 7 days / Month / This cycle / Last cycle / More… / custom; default Last cycle; independent of the Usage chart range). The hourly analysis covers at most 60 days: longer presets are disabled and a longer custom range is cut to its newest 60 days. A collapsed **How this was calculated** table shows the TOD and Basic lines with the rate-card ¢. A collapsed **Rates used** list shows each bundled rate row: effective date, off-, mid- and on-peak ¢/kWh, the Basic ¢/kWh in effect that day, and the PGE source. Rates ship with integration releases; if PGE changes prices before an update, set them under Configure → **Sync settings**. Holiday/off-peak days for the current year are listed in a collapsed note.
 - **Programs** — each PGE program as Enrolled, Eligible, or Not enrolled, the next Peak Time Rebate event date when PGE reports one, and a Peak Time Rebate window entered with `pge_energy.set_ptr_event` (scheduled or active).
 - **Sync and diagnostics** — the sync pill at the right of the tab row. Hovering it (or tapping it on a touch screen) shows a summary of the last sync; clicking it (or **Open diagnostics** in that summary) opens the **Sync and diagnostics** drawer with import progress, PGE publication gaps, Diagnostics, and **Refresh** and **Backfill** (the last 30 days) buttons.
 - Configure → **Panel** customizes the sidebar link (show/hide, title, icon), the admin gate, and the default landing section (default **At a glance**, the Overview tab; a `#tab` in the URL wins). Hiding the link does **not** unregister `/pge` — it stays reachable by URL. Turning off the admin gate lets non-admins open `/pge`, but the panel's account and sync data stay admin-only, so a non-admin sees no data.
@@ -841,7 +848,7 @@ Every usage series is available in **both** forms:
 | Last successful update / Data age          | Sync freshness                                            |
 | Latest available interval                  | Newest PGE interval end                                   |
 | Time of Day period / rate                  | Current E-TOU period (`off_peak`/`mid_peak`/`on_peak`) and its rate in USD/kWh. Attributes: `next_transition_at`, `rate_source`, `rate_effective_from`, each period's rate, and the Basic comparison rate |
-| TOD vs Basic savings                       | PGE's own TOD vs Basic savings in USD. Stays `unknown`: PGE has no query for it since `getRateCompare` was removed (fork issue 34) |
+| TOD vs Basic savings                       | PGE's own Time of Day vs Basic comparison in USD (`deltaBasicToTodAmount`, fork issue 214): positive means Time of Day cost less than Basic over the bills PGE compared, negative means Basic would have cost less. `unknown` until PGE has a comparison. Attributes: `basic_bill_amount`, `tod_bill_amount`, `number_of_calculated_bills`, `total_number_of_bills`, and `bills` (date, Basic and Time of Day amount, newest 12) |
 | PTR event start / end, PTR event active (binary) | The manual Peak Time Rebate window; see [Alerts for automations](#alerts-for-automations) |
 | Alerts (event)                             | The last alert, `event_type` plus its payload as attributes; see [Alerts for automations](#alerts-for-automations) |
 | Sync problem (binary, diagnostic)          | On while `sync_failed`, `billing_sync_failed` or `auth_failed` is open. Attributes: `reasons` (`auth`, `usage_sync`, `billing_sync`), `usage_failed_polls`, `usage_failing_since`, `usage_reason`, `billing_failed_syncs`, `billing_failing_since`, `billing_reason` (the counts grow from the first failure) |
