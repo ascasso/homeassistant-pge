@@ -145,7 +145,6 @@ flowchart LR
         BD["getAccountDetailList<br/>(balance, bills, payment history)"]
         ET["getEnergyTrackerData<br/>(open-cycle estimates)"]
         PR["getProgramsEnrollmentStatusDetails<br/>+ 6 program detail ops<br/>(PTR, TOD, battery, etc.)"]
-        RC["getRateCompare<br/>(TOD vs Basic)"]
         NM["getNetMeteringDetails<br/>(solar credits)"]
     end
 
@@ -174,7 +173,6 @@ flowchart LR
     BD --> BILL
     ET --> BILL
     PR --> BILL
-    RC --> BILL
     NM --> BILL
 
     AUTH --> USAGE
@@ -330,8 +328,8 @@ flowchart TD
         D6Y["ytdCreditAmount · ytdKwh"]
         D6S["peakTimeSeason → seasonCategory · season · startDate · endDate"]
         D7["<b>getNetMeteringDetails</b><br/>encryptedAccountId, encryptedPremiseId"]
-        D7F["isEnrolled · cardType · currentBalance · lastStatementCredit"]
-        D7Y["annualTrueUpDate · yearToDateGeneration · yearToDateExport"]
+        D7F["application → status · submitDate · isFirstBillGenerated"]
+        D7Y["monthlyBill → billedEnergyThisMonth · consumption · energySavingAccountBalance · energySavingBalance · excessGeneration"]
         D1 --- D1F & D1S & D1E & D1D
         D2 --- D2F & D2H
         D3 --- D3F & D3C
@@ -341,12 +339,6 @@ flowchart TD
         D7 --- D7F & D7Y
     end
 
-    subgraph COMPARE["Rate Compare — getRateCompare"]
-        direction TB
-        R1["<b>getRateCompare</b><br/>params: accountNumber"]
-        R1F["touTotal · basicTotal · savings · comparisonPeriod"]
-        R1 --- R1F
-    end
 
     USAGE ~~~ ACCOUNTS
     ACCOUNTS ~~~ BILLING
@@ -354,7 +346,6 @@ flowchart TD
     PAYMENTS ~~~ ESTIMATES
     ESTIMATES ~~~ PROGRAMS
     PROGRAMS ~~~ DETAIL
-    DETAIL ~~~ COMPARE
 ```
 
 With **Enable diagnostic capture** on (Configure → Sync settings, default off), the integration also sends one schema introspection query, `PGEAlphaGridIntrospection`, per integration load.
@@ -696,7 +687,7 @@ Ledger dollars in Billing is the billed-versus-paid chart. Cost intelligence kee
 
 ### Billing & programs
 
-When **Import billing & programs** is on (default), the same device (`PGE <accountnum>`) gains these sensors: Account balance (today the same value as Amount due: the integration reads no separate balance field yet), Amount due, Due date, Last payment amount and date, Current bill amount, energy, and period start and end, Previous balance, Current charges, Bill period avg temperature, YTD program savings, Lifetime payments, Lifetime billed, Estimated current charges and Estimated next bill (low and high) from PGE's own open-cycle projection, and Billing cycle day and length. Diagnostic sensors add Billing last sync, Next PTR event date, and Net metering (enrollment, with PGE's net-metering fields as attributes).
+When **Import billing & programs** is on (default), the same device (`PGE <accountnum>`) gains these sensors: Account balance (today the same value as Amount due: the integration reads no separate balance field yet), Amount due, Due date, Last payment amount and date, Current bill amount, energy, and period start and end, Previous balance, Current charges, Bill period avg temperature, YTD program savings, Lifetime payments, Lifetime billed, Estimated current charges and Estimated next bill (low and high) from PGE's own open-cycle projection, and Billing cycle day and length. Diagnostic sensors add Billing last sync, Next PTR event date, and Net metering (`enrolled` once PGE bills net metering, otherwise the solar application step; PGE's monthly net-metering kWh fields as raw attributes; only fetched for an account with export or a net-metering program).
 
 Binary sensors show enrollment in Auto Pay, Paperless bill, Peak Time Rebates, Green Future, Time of Day, Smart thermostat, Habitat Support, EV Smart Charging, and Smart Battery Pilot; each program sensor has an `is_eligible` attribute, so an eligible but not enrolled program can be told apart. **PTR event detected** turns on when PGE lists a new Peak Time Rebate event date, until `pge_energy.acknowledge_ptr_event`.
 
@@ -850,7 +841,7 @@ Every usage series is available in **both** forms:
 | Last successful update / Data age          | Sync freshness                                            |
 | Latest available interval                  | Newest PGE interval end                                   |
 | Time of Day period / rate                  | Current E-TOU period (`off_peak`/`mid_peak`/`on_peak`) and its rate in USD/kWh. Attributes: `next_transition_at`, `rate_source`, `rate_effective_from`, each period's rate, and the Basic comparison rate |
-| TOD vs Basic savings                       | PGE's own TOD vs Basic savings from `getRateCompare`, in USD; `unknown` until PGE returns it |
+| TOD vs Basic savings                       | PGE's own TOD vs Basic savings in USD. Stays `unknown`: PGE has no query for it since `getRateCompare` was removed (fork issue 34) |
 | PTR event start / end, PTR event active (binary) | The manual Peak Time Rebate window; see [Alerts for automations](#alerts-for-automations) |
 | Alerts (event)                             | The last alert, `event_type` plus its payload as attributes; see [Alerts for automations](#alerts-for-automations) |
 | Sync problem (binary, diagnostic)          | On while `sync_failed`, `billing_sync_failed` or `auth_failed` is open. Attributes: `reasons` (`auth`, `usage_sync`, `billing_sync`), `usage_failed_polls`, `usage_failing_since`, `usage_reason`, `billing_failed_syncs`, `billing_failing_since`, `billing_reason` (the counts grow from the first failure) |

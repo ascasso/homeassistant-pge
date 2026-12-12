@@ -116,7 +116,7 @@ class _Harness:
         coord.programs_snapshot = None
         coord.tracker_estimates = None
         coord.net_metering_snapshot = None
-        coord.rate_compare_snapshot = None
+        coord.net_metering_rejection_logged = False
         coord.async_update_listeners = MagicMock()
         coord.async_save_store = self._save
         # A spec'd mock has only attributes a real instance has (AGENTS.md, fork issue 61).
@@ -190,7 +190,6 @@ class _Harness:
             patch(f"{_MOD}.async_import_programs_metrics", new=AsyncMock()),
             patch(f"{_MOD}._async_check_ptr_detection", new=_ptr),
             patch(f"{_MOD}._async_fetch_net_metering", new=AsyncMock(return_value=None)),
-            patch(f"{_MOD}._async_fetch_rate_compare", new=AsyncMock(return_value=None)),
             patch(f"{_MOD}.async_refresh_billing_lifetime_totals", new=AsyncMock(return_value=(None, None))),
             patch(f"{_MOD}.async_sync_bill_pdfs", new=_pdfs),
         ):

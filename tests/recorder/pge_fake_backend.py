@@ -405,8 +405,8 @@ class FakePgeBackend:
                 "data": {"getSmartChargingEnrollmentDetails": SMART_CHARGING}
             },
             "getSmartBatteryDetails": lambda _q, _v: {"data": {"getSmartBatteryDetails": SMART_BATTERY}},
-            "getNetMeteringDetails": lambda _q, _v: {"data": {"getNetMeteringDetails": NET_METERING}},
-            "getRateCompare": lambda _q, _v: {"data": {"getRateCompare": RATE_COMPARE}},
+            # The portal's operation name (fork issue 34); the root field keeps its lower-case g.
+            "GetNetMeteringDetails": lambda _q, _v: {"data": {"getNetMeteringDetails": NET_METERING}},
         }
 
     def _account_detail_list(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
@@ -605,19 +605,11 @@ SMART_BATTERY: dict[str, Any] = {
     "peakTimeSeason": None,
 }
 
+# The portal's own ``getNetMeteringDetails`` shape (fork issue 34), for an
+# account whose net metering application is in review (the program list in
+# ``billing/programs_enrollment.json`` has NET_METERING_PROJECT_IN_PROCESS).
 NET_METERING: dict[str, Any] = {
-    "isEnrolled": False,
-    "cardType": "net_metering",
-    "currentBalance": None,
-    "lastStatementCredit": None,
-    "annualTrueUpDate": None,
-    "yearToDateGeneration": None,
-    "yearToDateExport": None,
-}
-
-RATE_COMPARE: dict[str, Any] = {
-    "touTotal": 150.0,
-    "basicTotal": 175.0,
-    "savings": 25.0,
-    "comparisonPeriod": "2025-07 to 2026-06",
+    "application": {"status": "REVIEW_IN_PROGRESS", "submitDate": "2026-06-30"},
+    "isFirstBillGenerated": False,
+    "monthlyBill": None,
 }

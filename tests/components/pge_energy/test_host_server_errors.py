@@ -50,6 +50,7 @@ from custom_components.pge_energy.exceptions import (
     RATE_LIMIT_COGNITO,
     PGEAuthenticationError,
     PGEConnectionError,
+    PGEDocumentRejectedError,
     PGEGraphQLError,
     PGELoginConnectionError,
     PGERateLimitError,
@@ -352,6 +353,72 @@ async def test_bill_pdf_404_is_still_a_missing_bill(
 
     assert other.seen == []
     assert resolver.in_cooldown(missing.origin) is False
+
+
+# -- Billing GraphQL: a rejected document (fork issue 34) -----------------------
+
+_GRAPHQL_OK = {"data": {"x": {"value": 1}}}
+
+
+def _graphql_ok(_request: web.Request) -> web.StreamResponse:
+    return web.json_response(_GRAPHQL_OK)
+
+
+async def test_billing_graphql_json_400_is_a_rejected_document_on_the_same_host(
+    hosts: Any, session: aiohttp.ClientSession
+) -> None:
+    rejecting = await hosts(_json(400, {"errors": [{"message": 'Cannot query field "isEnrolled"'}]}))
+    other = await hosts(_graphql_ok)
+    resolver = _resolver(rejecting.origin, other.origin)
+
+    with pytest.raises(PGEDocumentRejectedError, match="HTTP 400") as caught:
+        await _billing(session, resolver)
+
+    # Every existing handler of a connection error still catches it.
+    assert isinstance(caught.value, PGEConnectionError)
+    assert not isinstance(caught.value, PGELoginConnectionError)
+    # A refused document is not a dead host: no retry and no failover.
+    assert rejecting.seen == [PGE_API_GRAPHQL_PATH]
+    assert other.seen == []
+    assert resolver.in_cooldown(rejecting.origin) is False
+
+
+async def test_billing_graphql_400_without_json_is_a_host_failure(hosts: Any, session: aiohttp.ClientSession) -> None:
+    sick = await hosts(_text(400))
+    healthy = await hosts(_graphql_ok)
+    resolver = _resolver(sick.origin, healthy.origin)
+
+    assert await PGEBillingApiClient(session, _auth(resolver))._post_graphql("query q { x }", {}, "q") == {
+        "x": {"value": 1}
+    }
+
+    assert sick.seen == [PGE_API_GRAPHQL_PATH]
+    assert healthy.seen == [PGE_API_GRAPHQL_PATH]
+
+
+async def test_billing_graphql_400_without_json_on_the_only_host_is_not_a_rejected_document(
+    hosts: Any, session: aiohttp.ClientSession
+) -> None:
+    only = await hosts(_text(400))
+
+    with pytest.raises(PGEConnectionError, match="HTTP 400") as caught:
+        await _billing(session, _resolver(only.origin))
+
+    assert not isinstance(caught.value, PGEDocumentRejectedError)
+
+
+@pytest.mark.parametrize("status", [500, 404, 422])
+async def test_billing_graphql_other_json_errors_are_not_a_rejected_document(
+    hosts: Any, session: aiohttp.ClientSession, status: int
+) -> None:
+    failing = await hosts(_json(status))
+    other = await hosts(_graphql_ok)
+
+    with pytest.raises(PGEConnectionError, match=f"HTTP {status}") as caught:
+        await _billing(session, _resolver(failing.origin, other.origin))
+
+    assert not isinstance(caught.value, PGEDocumentRejectedError)
+    assert other.seen == []
 
 
 # -- Coordinator: one poll ------------------------------------------------------

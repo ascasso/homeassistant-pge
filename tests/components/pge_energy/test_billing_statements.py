@@ -202,7 +202,7 @@ def _sync_coordinator(*, include_billing: bool = True) -> MagicMock:
     coord.programs_snapshot = None
     coord.tracker_estimates = None
     coord.net_metering_snapshot = None
-    coord.rate_compare_snapshot = None
+    coord.net_metering_rejection_logged = False
     coord.lifetime_return_kwh = None
     # Alert calls (fork issue 202) are covered in test_alert_billing_wiring.py.
     coord.alerts = MagicMock()
@@ -265,7 +265,6 @@ def _fixture_client(
     client._post_graphql = AsyncMock(side_effect=_graphql)
     client.get_programs = AsyncMock(return_value=ProgramsSnapshot())
     client.get_energy_tracker_estimates = AsyncMock(return_value=EnergyTrackerEstimates())
-    client.get_rate_compare = AsyncMock(side_effect=PGEGraphQLError("not applicable"))
     return client
 
 

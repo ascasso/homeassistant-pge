@@ -6,13 +6,14 @@ from datetime import UTC, date, datetime
 from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from custom_components.pge_energy.billing_models import (
     AccountSnapshot,
     BillDetails,
     EnergyTrackerEstimates,
     NetMeteringSnapshot,
     ProgramsSnapshot,
-    RateCompareSnapshot,
 )
 from custom_components.pge_energy.binary_sensor import (
     PGEAutopayBinarySensor,
@@ -225,48 +226,75 @@ class TestPtrAndNetMeteringSensors:
         coord = _coord()
         coord.net_metering_snapshot = NetMeteringSnapshot(
             fetched_at=datetime(2026, 8, 10, 16, tzinfo=UTC),
-            attributes={"isEnrolled": True, "creditBalance": "12.5"},
+            attributes={
+                "is_first_bill_generated": True,
+                "application_status": "SOLAR_ON",
+                "excess_generation": 12.5,
+                "consumption": None,
+            },
         )
         sensor = PGENetMeteringSensor(coord, "key")
         assert sensor.native_value == "enrolled"
         attrs = sensor.extra_state_attributes
-        assert attrs["isEnrolled"] is True
-        assert attrs["creditBalance"] == "12.5"
+        assert attrs["is_first_bill_generated"] is True
+        assert attrs["excess_generation"] == 12.5
+        # A null field is not an attribute.
+        assert "consumption" not in attrs
         assert attrs["fetched_at"].startswith("2026-08-10")
+
+    @pytest.mark.parametrize(
+        ("attributes", "state"),
+        [
+            pytest.param({"is_first_bill_generated": True}, "enrolled", id="first-bill"),
+            pytest.param(
+                {"is_first_bill_generated": True, "application_status": "REVIEW_IN_PROGRESS"},
+                "enrolled",
+                id="first-bill-wins-over-status",
+            ),
+            pytest.param(
+                {"is_first_bill_generated": False, "application_status": "REVIEW_IN_PROGRESS"},
+                "review_in_progress",
+                id="status-lower-cased",
+            ),
+            pytest.param(
+                {"is_first_bill_generated": None, "application_status": "  Application_Received "},
+                "application_received",
+                id="status-stripped",
+            ),
+            pytest.param(
+                {"is_first_bill_generated": False, "application_status": "   "},
+                "not_enrolled",
+                id="blank-status-no-bill",
+            ),
+            pytest.param({"is_first_bill_generated": False}, "not_enrolled", id="no-bill-no-application"),
+            pytest.param({"is_first_bill_generated": None, "application_status": None}, "unknown", id="all-null"),
+            pytest.param({}, "unknown", id="empty"),
+            pytest.param({"application_status": 3}, "unknown", id="non-string-status"),
+        ],
+    )
+    def test_net_metering_state(self, attributes, state):
+        coord = _coord()
+        coord.net_metering_snapshot = NetMeteringSnapshot(attributes=attributes)
+        assert PGENetMeteringSensor(coord, "key").native_value == state
+
+    def test_net_metering_without_snapshot_is_none(self):
+        coord = _coord()
+        coord.net_metering_snapshot = None
+        sensor = PGENetMeteringSensor(coord, "key")
+        assert sensor.native_value is None
+        assert sensor.extra_state_attributes == {}
 
 
 class TestTodVsBasicSavingsSensor:
-    def test_falls_back_to_rate_compare_savings(self):
+    def test_has_no_source_since_rate_compare_was_removed(self):
+        """``getRateCompare`` is gone (fork issue 34): the sensor stays unknown."""
         coord = _coord()
-        coord.rate_compare_snapshot = RateCompareSnapshot(
-            fetched_at=datetime(2026, 8, 10, 16, tzinfo=UTC),
-            attributes={
-                "savings": 25.0,
-                "touTotal": 150.0,
-                "basicTotal": 175.0,
-                "comparisonPeriod": "2026-01 to 2026-07",
-            },
-        )
         sensor = PGETodVsBasicSavingsSensor(coord, "key")
-        assert sensor.native_value == 25.0
+        assert sensor.native_value is None
         attrs = sensor.extra_state_attributes
-        assert attrs["rate_compare_savings"] == 25.0
-        assert attrs["rate_compare_tou_total"] == 150.0
-        assert attrs["rate_compare_basic_total"] == 175.0
-        assert attrs["rate_compare_period"] == "2026-01 to 2026-07"
-        assert attrs["rate_compare_fetched_at"].startswith("2026-08-10")
+        assert not any(key.startswith("rate_compare") for key in attrs)
         assert sensor.native_unit_of_measurement == "USD"
         assert sensor.state_class is None
-
-    def test_no_portal_data_returns_none(self):
-        coord = _coord()
-        coord.rate_compare_snapshot = None
-        assert PGETodVsBasicSavingsSensor(coord, "key").native_value is None
-
-    def test_empty_rate_compare_snapshot_returns_none(self):
-        coord = _coord()
-        coord.rate_compare_snapshot = RateCompareSnapshot()
-        assert PGETodVsBasicSavingsSensor(coord, "key").native_value is None
 
     def test_program_eligibility_attrs(self):
         coord = _coord()

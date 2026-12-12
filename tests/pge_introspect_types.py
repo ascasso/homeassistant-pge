@@ -6,10 +6,7 @@ from pathlib import Path
 import aiohttp
 
 from custom_components.pge_energy.api_host import graphql_url
-from custom_components.pge_energy.billing_api import (
-    GET_NET_METERING_DETAILS,
-    GET_RATE_COMPARE,
-)
+from custom_components.pge_energy.billing_api import GET_NET_METERING_DETAILS
 from custom_components.pge_energy.const import PGE_PORTAL_ORIGIN, PGE_PORTAL_REFERER
 from custom_components.pge_energy.portal_auth import async_login_or_refresh
 
@@ -65,16 +62,18 @@ async def main() -> None:
         "origin": PGE_PORTAL_ORIGIN,
         "referer": PGE_PORTAL_REFERER,
     }
+    # Each name is the operation name of its document, as GraphQL requires.
+    # There is no rate compare probe: the portal has no such query (fork issue 34).
     probes = (
         (
-            "getNetMeteringDetails",
+            "GetNetMeteringDetails",
             GET_NET_METERING_DETAILS,
             {"params": {"encryptedAccountId": "x", "encryptedPremiseId": "y"}},
         ),
-        ("getRateCompare", GET_RATE_COMPARE, {"params": {"accountNumber": "x"}}),
         (
-            "typename-only",
-            "query Q($params: NetMeteringDetailsParams!) { getNetMeteringDetails(params: $params) { __typename } }",
+            "TypenameOnly",
+            "query TypenameOnly($params: NetMeteringDetailsParams!) {"
+            " getNetMeteringDetails(params: $params) { __typename } }",
             {"params": {"encryptedAccountId": "x", "encryptedPremiseId": "y"}},
         ),
     )

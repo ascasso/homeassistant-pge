@@ -32,7 +32,6 @@ from .billing_models import (
     EnergyTrackerEstimates,
     LedgerEvent,
     NetMeteringSnapshot,
-    RateCompareSnapshot,
 )
 from .billing_statements import (
     PreviousStatementScan,
@@ -57,6 +56,7 @@ from .const import (
 from .exceptions import (
     PGEAuthorizationError,
     PGEConnectionError,
+    PGEDocumentRejectedError,
     PGEGraphQLError,
     PGERateLimitError,
     PGESchemaError,
@@ -209,16 +209,8 @@ async def async_run_billing_sync(
                 coordinator.net_metering_snapshot = net_metering
                 store.net_metering_snapshot = net_metering.to_dict()
 
-        # 5b) Rate compare (TOD vs Basic aggregate diagnostic)
-        if account_id:
-            rate_compare = await _async_fetch_rate_compare(
-                client,
-                account_number=account_id,
-                previous=coordinator.rate_compare_snapshot,
-            )
-            if rate_compare is not None:
-                coordinator.rate_compare_snapshot = rate_compare
-                store.rate_compare_snapshot = rate_compare.to_dict()
+        # No rate compare call: PGE rejected ``getRateCompare`` and its portal
+        # no longer has such a query (fork issue 34).
 
         # 6) Lifetime totals + freshness ----------------------------------
         payments, billed = await async_refresh_billing_lifetime_totals(hass, account_key)
@@ -285,7 +277,7 @@ def _persist_warm_snapshots(coordinator: PGECoordinator, store: ImportStoreData)
         store.tracker_estimates = coordinator.tracker_estimates.to_dict()
 
 
-def _snapshot_has_values(snapshot: NetMeteringSnapshot | RateCompareSnapshot) -> bool:
+def _snapshot_has_values(snapshot: NetMeteringSnapshot) -> bool:
     """True when a fetched snapshot carries at least one non-null field.
 
     GraphQL commonly returns requested keys with ``null`` values; such a payload
@@ -350,6 +342,19 @@ async def _async_fetch_net_metering(
     try:
         # GraphQL still uses encryptedAccountId; value is the encrypted account number.
         snapshot = await client.get_net_metering_details(encrypted_account_number, encrypted_premise_id)
+    except PGEDocumentRejectedError as exc:
+        # The same document fails on every sync, so say so once at WARNING
+        # instead of leaving it a silent DEBUG line (fork issue 34).
+        if coordinator.net_metering_rejection_logged:
+            _LOGGER.debug("Net metering details rejected by PGE: %s", exc)
+        else:
+            coordinator.net_metering_rejection_logged = True
+            _LOGGER.warning(
+                "PGE rejected the net metering details request; keeping the last-good values. "
+                "Further rejections are logged at debug level: %s",
+                exc,
+            )
+        return coordinator.net_metering_snapshot
     except (
         PGEGraphQLError,
         PGESchemaError,
@@ -370,42 +375,6 @@ async def _async_fetch_net_metering(
         # A null/absent getNetMeteringDetails payload parses to an empty or
         # all-null snapshot; keep the last-good diagnostic data instead.
         return coordinator.net_metering_snapshot
-    return snapshot
-
-
-async def _async_fetch_rate_compare(
-    client: PGEBillingApiClient,
-    *,
-    account_number: str,
-    previous: RateCompareSnapshot | None,
-) -> RateCompareSnapshot | None:
-    """Best-effort rate comparison; diagnostic only.
-
-    Any failure keeps the last-good snapshot, except one that ends the
-    billing sync (``ends_billing_sync``).
-    """
-    try:
-        snapshot = await client.get_rate_compare(account_number)
-    except (
-        PGEGraphQLError,
-        PGESchemaError,
-        PGEConnectionError,
-        PGERateLimitError,
-        PGEAuthorizationError,
-    ) as exc:
-        if ends_billing_sync(client, exc):
-            raise
-        _LOGGER.debug("Rate compare unavailable: %s", exc)
-        return previous
-    except Exception as exc:  # noqa: BLE001
-        if ends_billing_sync(client, exc):
-            raise
-        _LOGGER.debug("Rate compare fetch failed: %s", exc)
-        return previous
-    if not snapshot.attributes or not _snapshot_has_values(snapshot):
-        # A null/absent getRateCompare payload parses to an empty or
-        # all-null snapshot; keep the last-good comparison instead.
-        return previous
     return snapshot
 
 
