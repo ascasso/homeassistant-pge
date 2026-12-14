@@ -16,6 +16,7 @@ from .alert_manager import AlertManager, alert_reason
 from .api import PGEApiClient
 from .api_host import resolver_from_client
 from .auth import PGEAuthManager
+from .backfill import async_retry_failed_ranges, older_retry_day
 from .bill_pdf_sync import bill_pdf_summary_at_load
 from .billing_models import (
     AccountSnapshot,
@@ -38,8 +39,10 @@ from .const import (
     CONF_ACCOUNT_ID,
     CONF_ACCOUNT_KEY,
     CONF_CORRECTION_WINDOW,
+    CONF_INCLUDE_BILLING,
     CONF_INCLUDE_COST,
     DEFAULT_CORRECTION_WINDOW,
+    DEFAULT_INCLUDE_BILLING,
     DEFAULT_INCLUDE_COST,
     DOMAIN,
     RELOAD_REFRESH_COOLDOWN_SECONDS,
@@ -50,7 +53,7 @@ from .const import (
     SYNC_STATUS_FAILED,
     SYNC_STATUS_REFRESHING,
 )
-from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
+from .day_validation import awaiting_publication, clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
 from .exceptions import (
     PGEAuthenticationError,
     PGECaptchaUnsupportedError,
@@ -93,11 +96,12 @@ from .store import (
 )
 from .sync_progress import (
     apply_progress_math,
+    failed_only_for_days,
     idle_snapshot,
     snapshot_from_store_fields,
     snapshot_to_store_fields,
 )
-from .time_util import iter_local_days, local_day_bounds, today_local
+from .time_util import PGE_TZ, iter_local_days, local_day_bounds, today_local
 from .tod_pricing import TodPricingCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -242,6 +246,8 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._backfill_abort_generation: int | None = None
         self._orphaned_tasks: set[asyncio.Task] = set()
         self._catchup_retry = False
+        self._last_retry_day = ""
+        self.last_poll_at: datetime | None = None
         self._import_store = ImportStoreData(account_key=self.account_key)
 
         correction_window = int(get_entry_option(entry, CONF_CORRECTION_WINDOW, DEFAULT_CORRECTION_WINDOW))
@@ -395,10 +401,20 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """True while a manual refresh or history backfill is running."""
         return self._refresh_job_active or self.backfill_in_progress
 
+    def day_failure_counts(self) -> tuple[int, int]:
+        """Return current correction failures and older gaps, independent of the hourly retry depth."""
+        if not self._import_store.failed_local_dates:
+            return 0, 0
+        dates = self._import_store.unresolved_dates()
+        first = datetime.now(UTC) - timedelta(days=self.correction_window_days)
+        cutoff = first.astimezone(PGE_TZ).date().isoformat()
+        historical = sum(iso < cutoff for iso in dates)
+        return len(dates) - historical, historical
+
     @property
     def failed_ranges(self) -> list[tuple[datetime, datetime]]:
         ranges: list[tuple[datetime, datetime]] = []
-        for iso in self._import_store.failed_local_dates:
+        for iso in sorted(self._import_store.unresolved_dates()):
             day = date.fromisoformat(iso)
             day_start, day_end = local_day_bounds(day)
             ranges.append((day_start, day_end))
@@ -1075,6 +1091,8 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     # bill PDF index, PTR state, snapshots and the rest stay,
                     # and every holder of the object sees the reset at once.
                     reset_import_progress(self._import_store)
+                    self._last_retry_day = ""
+                    self._catchup_retry = False
                     self._checkpoint = ImportCheckpoint(
                         last_imported_start=None,
                         last_imported_end=None,
@@ -1224,6 +1242,16 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Home Assistant's own path: it takes the entry's reauth lock, skips a
         # second flow while one is open, and creates the repair issue.
         self.entry.async_start_reauth(self.hass)
+
+    async def async_note_retry_auth_error(self, exc: PGEAuthenticationError) -> None:
+        """A manual retry is not a poll, but a revoked session still needs the user's attention."""
+        if isinstance(exc, PGECaptchaUnsupportedError):
+            self._last_api_error = self._captcha_failure_message(exc)
+            return
+        self._last_api_error = self._auth_failure_message(exc)
+        if not isinstance(exc, PGETokenRejectedError):
+            self._request_reauth(alert_reason(exc, auth_failed=True))
+            await self._async_flush_alerts()
 
     async def _async_soft_fail_poll(
         self,
@@ -1478,6 +1506,8 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else:
                 self._reauth_requested = False
                 self.alerts.note_auth_recovered()
+            # Renewals during correction and the final historical retry use the same failure policy as sign-in.
+            return await self._async_collect_usage(tracking=tracking)
         except PGEMfaUnsupportedError as exc:
             # MFA is unsupported permanently — surface reauth/setup failure.
             self._note_mfa_unsupported(exc)
@@ -1521,6 +1551,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 hard_exc=exc,
             )
 
+    async def _async_collect_usage(self, *, tracking: bool) -> dict[str, Any]:
         now = datetime.now(UTC)
         window_start = now - timedelta(days=self.correction_window_days)
         # Always re-fetch the full correction window so backfilled days still
@@ -1550,52 +1581,13 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             iso = day.isoformat()
             try:
                 response = await self.async_get_usage_with_auth_retry(day_start, request_end)
-            except PGEMfaUnsupportedError as exc:
-                # A 401 renewal inside this loop never reaches the poll-start
-                # handler. MFA is permanent, so fail the same way it does there
-                # instead of soft-failing as an ordinary credential error.
-                self._note_mfa_unsupported(exc)
-                if tracking:
-                    self.fail_sync_job(str(exc))
-                    await self.async_persist_sync_progress()
-                raise ConfigEntryAuthFailed(str(exc)) from exc
-            except PGECaptchaUnsupportedError as exc:
-                return await self._async_soft_fail_poll(
-                    self._captcha_failure_message(exc),
-                    tracking=tracking,
-                    auth_failed=False,
-                    hard_exc=exc,
-                )
-            except PGEPasswordRejectedError as exc:
-                return await self._async_soft_fail_password_rejected(exc, tracking=tracking)
-            except PGETokenRejectedError as exc:
-                return await self._async_soft_fail_token_rejected(exc, tracking=tracking)
-            except PGEAuthenticationError as exc:
-                return await self._async_soft_fail_poll(
-                    self._auth_failure_message(exc),
-                    tracking=tracking,
-                    auth_failed=True,
-                    hard_exc=exc,
-                )
-            except PGERateLimitError as exc:
-                return await self._async_soft_fail_poll(
-                    f"Rate limited: {exc}",
-                    tracking=tracking,
-                    hard_exc=exc,
-                )
-            except PGELoginConnectionError as exc:
-                # A renewal after a 401 failed to log in. Not this day's
-                # failure, and the next day would log in again (fork issue 130).
-                return await self._async_soft_fail_poll(
-                    str(exc),
-                    tracking=tracking,
-                    hard_exc=exc,
-                )
+            except PGELoginConnectionError:
+                # Not a failure of this day. Stop before another request tries to log in again.
+                raise
             except (PGEConnectionError, PGEGraphQLError, PGESchemaError) as exc:
                 self._last_api_error = str(exc)
                 failed_days.append(iso)
-                if iso not in self._import_store.failed_local_dates:
-                    self._import_store.failed_local_dates.append(iso)
+                self._import_store.record_failure(iso)
                 await self.async_save_store(critical=False)
                 days_finished += 1
                 if tracking:
@@ -1613,10 +1605,11 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # Do NOT skip import: overnight polls often see gap/empty before PGE
                 # finishes publishing. Skipping left stale daily midnight lumps and
                 # blocked repair because the day stayed in completed_local_dates.
-                self._last_api_error = f"{iso}:{reason}"
-                failed_days.append(iso)
-                if iso not in self._import_store.failed_local_dates:
-                    self._import_store.failed_local_dates.append(iso)
+                waiting = awaiting_publication(day, reason)
+                if not waiting:
+                    self._last_api_error = f"{iso}:{reason}"
+                    failed_days.append(iso)
+                self._import_store.record_failure(iso, awaiting=waiting)
                 if iso in self._import_store.completed_local_dates:
                     self._import_store.completed_local_dates.remove(iso)
                 if clipped:
@@ -1627,7 +1620,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self.update_sync_progress(
                         done=days_finished,
                         message=f"Correction {days_finished}/{len(days)}",
-                        error=f"{iso}:{reason}",
+                        error=None if waiting else f"{iso}:{reason}",
                     )
                     await self.async_persist_sync_progress()
                 continue
@@ -1653,7 +1646,6 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
                 await self.async_persist_sync_progress()
 
-        self._failed_days_this_poll = list(failed_days)
         # Merge successful days into the retained tip — never replace wholesale so a
         # failed newer day keeps its last-known intervals across memory + Store.
         if all_intervals:
@@ -1720,6 +1712,20 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if all_intervals or not failed_days:
             await async_run_billing_sync(self.hass, self)
 
+        # An old gap is not a current poll failure. A rejected session or throttle still stops the poll.
+        # Do not consult a historical billing error when billing is disabled.
+        billing_failed = self.billing_freshness.last_error and get_entry_option(
+            self.entry, CONF_INCLUDE_BILLING, DEFAULT_INCLUDE_BILLING
+        )
+        if all_intervals and not failed_days and not billing_failed and not self.retired:
+            retry = older_retry_day(self, days[0], days[-1], self._last_retry_day)
+            if retry is not None:
+                self._last_retry_day = retry
+                await async_retry_failed_ranges(self.hass, self, only_day=retry)
+                if retry not in self._import_store.failed_local_dates:
+                    await self.async_refresh_lifetime_totals()
+
+        self._failed_days_this_poll = list(failed_days)
         if failed_days and not all_intervals:
             return await self._async_soft_fail_poll(
                 f"API error on {failed_days[0]}: {self._last_api_error}",
@@ -1735,10 +1741,13 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self.async_persist_sync_progress()
         else:
             self._last_api_error = None
-            self._last_successful_update = now
+            if self._import_store.pending_publication is None:
+                self._last_successful_update = now
             if tracking:
                 self.complete_sync_job(message="Refresh done")
                 await self.async_persist_sync_progress()
+            else:
+                await self.async_clear_resolved_day_errors()
 
         # Keep tip/billing sensor fields warm across HA restarts / failed boot polls.
         await self.async_persist_sensor_snapshots(critical=False)
@@ -1752,6 +1761,8 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # The only return of a poll that ran and was not a soft-fail, a
         # partial one with failed days included: it ends the usage alert
         # streak (fork issue 202).
+        if not self.retired:
+            self.last_poll_at = datetime.now(UTC)
         self.alerts.note_poll_succeeded()
         return {
             "intervals": all_intervals,
@@ -1761,6 +1772,17 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "acct_type": acct_type,
             "failed_days": failed_days,
         }
+
+    async def async_clear_resolved_day_errors(self) -> None:
+        """A retry can repair a failed correction, but must not dismiss an unrelated job or login error."""
+        current, historical = self.day_failure_counts()
+        if current:
+            return
+        if (self._last_api_error or "").startswith("failed_days="):
+            self._last_api_error = None
+        if not historical and failed_only_for_days(self._sync_progress):
+            self.complete_sync_job(message="Refresh done")
+            await self.async_persist_sync_progress()
 
     def update_checkpoint(
         self,
@@ -1777,8 +1799,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def add_failed_range(self, start: datetime, end: datetime) -> None:
         iso = start.astimezone(UTC).date().isoformat()
-        if iso not in self._import_store.failed_local_dates:
-            self._import_store.failed_local_dates.append(iso)
+        self._import_store.record_failure(iso)
 
     def set_backfill_state(
         self,

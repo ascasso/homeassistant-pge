@@ -82,11 +82,16 @@ def validate_hourly_day(
             return False, "gap"
         expected = start + timedelta(hours=1)
     if expected != day_end:
-        return False, "gap"
+        return False, "incomplete_tail"
 
     if any(not energy_available(iv) for iv in intervals):
         return True, "complete_with_gap"
     return True, "complete"
+
+
+def awaiting_publication(day: date, reason: str) -> bool:
+    """Only a successful empty or contiguous prefix response for yesterday can be normal publication lag."""
+    return reason in {"empty_closed_day", "incomplete_tail"} and day == today_local() - timedelta(days=1)
 
 
 def is_invalid_closed_day(ok_complete: bool, reason: str) -> bool:

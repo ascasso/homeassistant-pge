@@ -263,6 +263,7 @@ async def test_backfill_range_keeps_failures_outside_job_range():
 
     store = ImportStoreData(account_key="key")
     store.failed_local_dates = ["2019-03-04"]  # older failure, outside this job
+    store.completed_local_dates = ["2019-03-04"]  # a later correction failed after a successful import
     coord = _coordinator(store)
     coord.sync_progress.status = "idle"
     coord.begin_sync_job = MagicMock()

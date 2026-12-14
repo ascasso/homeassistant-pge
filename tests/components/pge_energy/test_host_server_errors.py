@@ -29,7 +29,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from homeassistant.core import HomeAssistant
 
-import custom_components.pge_energy as pge_integration
 from custom_components.pge_energy import backfill, bill_pdf, bill_pdf_sync, portal_auth
 from custom_components.pge_energy.api import PGEApiClient
 from custom_components.pge_energy.api_host import PREFERRED_RECHECK_SECONDS, PROBE_IDP_TOKEN, ApiHostResolver
@@ -1382,7 +1381,7 @@ async def test_retry_of_failed_days_stops_at_a_login_that_fails(hosts: Any, cogn
     coord.client.get_usage = AsyncMock(side_effect=AssertionError("no token, no request"))
 
     with patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock(return_value=True)):
-        await pge_integration._async_retry_failed_ranges(coord.hass, coord)
+        await backfill.async_retry_failed_ranges(coord.hass, coord)
 
     # The stored token is expired, so the first day logs in, meets the outage, and the retry stops.
     assert idp.flows == ["USER_PASSWORD_AUTH"]

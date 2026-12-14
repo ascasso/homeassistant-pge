@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-import custom_components.pge_energy as pge_root
 from custom_components.pge_energy import auth as auth_module
 from custom_components.pge_energy import backfill
 from custom_components.pge_energy.auth import PGEAuthManager
@@ -283,7 +282,7 @@ async def test_fetch_hourly_day_propagates_auth_and_rate_limit():
             await async_fetch_hourly_day(coord, today_local() - timedelta(days=1))
     coord.async_get_usage_with_auth_retry = AsyncMock(side_effect=PGEConnectionError("down"))
     day, intervals = await async_fetch_hourly_day(coord, today_local() - timedelta(days=1))
-    assert intervals == []
+    assert intervals is None
 
 
 @pytest.mark.asyncio
@@ -317,13 +316,16 @@ async def test_retry_failed_ranges_stops_at_first_auth_error(monkeypatch):
     days = [(today_local() - timedelta(days=d)).isoformat() for d in range(2, 12)]
     coord.import_store.failed_local_dates = list(days)
     fetch = AsyncMock(side_effect=PGEAuthenticationError("401"))
-    monkeypatch.setattr(pge_root, "async_fetch_hourly_day", fetch)
+    monkeypatch.setattr(backfill, "async_fetch_hourly_day", fetch)
     monkeypatch.setattr("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock())
 
-    await pge_root._async_retry_failed_ranges(MagicMock(), coord)
+    await backfill.async_retry_failed_ranges(MagicMock(), coord)
 
     assert fetch.await_count == 1
     assert coord.import_store.failed_local_dates == days
+    coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
+    assert coord.import_store.alert_state.auth.count == 1
+    assert coord.import_store.alert_state.usage.count == 0
 
 
 @pytest.mark.asyncio
@@ -332,9 +334,9 @@ async def test_retry_failed_ranges_stops_at_rate_limit(monkeypatch):
     days = [(today_local() - timedelta(days=d)).isoformat() for d in range(2, 6)]
     coord.import_store.failed_local_dates = list(days)
     fetch = AsyncMock(side_effect=PGERateLimitError("429"))
-    monkeypatch.setattr(pge_root, "async_fetch_hourly_day", fetch)
+    monkeypatch.setattr(backfill, "async_fetch_hourly_day", fetch)
 
-    await pge_root._async_retry_failed_ranges(MagicMock(), coord)
+    await backfill.async_retry_failed_ranges(MagicMock(), coord)
 
     assert fetch.await_count == 1
 

@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
-from .const import SYNC_PHASE_IDLE, SYNC_STATUS_IDLE
+from .const import SYNC_PHASE_IDLE, SYNC_STATUS_FAILED, SYNC_STATUS_IDLE
 from .models import SyncProgressSnapshot
+
+
+def failed_only_for_days(snapshot: SyncProgressSnapshot) -> bool:
+    """Recognize persisted day-only outcomes, never interrupted jobs or deferred recorder imports."""
+    if snapshot.status != SYNC_STATUS_FAILED or not snapshot.error:
+        return False
+    if snapshot.error.startswith("failed_days="):
+        return True
+    return re.fullmatch(r"Incomplete days=([1-9]\d*) failed=\1", snapshot.error) is not None
 
 
 def compute_percent(done: int, total: int) -> int:

@@ -748,8 +748,6 @@ async def test_batch_checkpoint_transaction_holds_import_lock(monkeypatch, resol
 @pytest.mark.asyncio
 async def test_retry_rebinds_store_replaced_by_reset_during_fetch(monkeypatch):
     """A retry must mutate/persist the CURRENT store, not a pre-reset capture."""
-    import custom_components.pge_energy as pge_root
-
     coord = SimpleNamespace(
         retired=False,
         _is_stale_backfill_generation=lambda: False,
@@ -790,14 +788,14 @@ async def test_retry_rebinds_store_replaced_by_reset_during_fetch(monkeypatch):
         import_stores.append(kwargs["coarse_record"])
         return SimpleNamespace(cost_failed_days=[])
 
-    monkeypatch.setattr(pge_root, "async_fetch_hourly_day", _fetch)
-    monkeypatch.setattr(pge_root, "clip_hourly_to_local_day", lambda day, iv, **k: iv)
-    monkeypatch.setattr(pge_root, "validate_hourly_day", lambda *a, **k: (True, ""))
-    monkeypatch.setattr(pge_root, "is_invalid_closed_day", lambda ok, reason: not ok)
-    monkeypatch.setattr(pge_root, "async_import_with_baseline", _rec_import)
+    monkeypatch.setattr(backfill, "async_fetch_hourly_day", _fetch)
+    monkeypatch.setattr(backfill, "clip_hourly_to_local_day", lambda day, iv, **k: iv)
+    monkeypatch.setattr(backfill, "validate_hourly_day", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(backfill, "is_invalid_closed_day", lambda ok, reason: not ok)
+    monkeypatch.setattr(backfill, "async_import_with_baseline", _rec_import)
     bind_save(coord, _rec_save)
 
-    await pge_root._async_retry_failed_ranges(MagicMock(), coord)
+    await backfill.async_retry_failed_ranges(MagicMock(), coord)
 
     # The transaction mutated and persisted the CURRENT store object.
     assert saved_ids and all(sid == id(new_store) for sid in saved_ids)
@@ -996,8 +994,6 @@ def _retry_interval(day_start: datetime, resolution: UsageResolution = UsageReso
 @pytest.mark.asyncio
 async def test_retry_stops_after_import_failure_keeping_marker(monkeypatch):
     """An import failure stops the retry loop; the day stays failed and sets no marker."""
-    import custom_components.pge_energy as pge_root
-
     coord = SimpleNamespace(
         retired=False,
         _is_stale_backfill_generation=lambda: False,
@@ -1021,14 +1017,14 @@ async def test_retry_stops_after_import_failure_keeping_marker(monkeypatch):
         imported.append(intervals[0].start.date().isoformat())
         raise RuntimeError("recorder exploded mid-import")
 
-    monkeypatch.setattr(pge_root, "async_fetch_hourly_day", _fetch)
-    monkeypatch.setattr(pge_root, "clip_hourly_to_local_day", lambda d, iv, **k: iv)
-    monkeypatch.setattr(pge_root, "validate_hourly_day", lambda *a, **k: (True, ""))
-    monkeypatch.setattr(pge_root, "is_invalid_closed_day", lambda ok, reason: not ok)
-    monkeypatch.setattr(pge_root, "async_import_with_baseline", _boom)
+    monkeypatch.setattr(backfill, "async_fetch_hourly_day", _fetch)
+    monkeypatch.setattr(backfill, "clip_hourly_to_local_day", lambda d, iv, **k: iv)
+    monkeypatch.setattr(backfill, "validate_hourly_day", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(backfill, "is_invalid_closed_day", lambda ok, reason: not ok)
+    monkeypatch.setattr(backfill, "async_import_with_baseline", _boom)
     bind_save(coord, AsyncMock())
 
-    await pge_root._async_retry_failed_ranges(MagicMock(), coord)
+    await backfill.async_retry_failed_ranges(MagicMock(), coord)
 
     # The second day was never attempted: the recorder write just failed.
     assert fetched == ["2024-01-01"]
@@ -1042,8 +1038,6 @@ async def test_retry_stops_after_import_failure_keeping_marker(monkeypatch):
 @pytest.mark.asyncio
 async def test_retry_skips_when_recovery_marker_already_pending(monkeypatch):
     """Retries must not run while another importer's recovery marker is unrepaired."""
-    import custom_components.pge_energy as pge_root
-
     coord = SimpleNamespace(
         retired=False,
         _is_stale_backfill_generation=lambda: False,
@@ -1064,14 +1058,14 @@ async def test_retry_skips_when_recovery_marker_already_pending(monkeypatch):
         return day, [_retry_interval(start)]
 
     record_import = AsyncMock(return_value=SimpleNamespace(cost_failed_days=[]))
-    monkeypatch.setattr(pge_root, "async_fetch_hourly_day", _fetch)
-    monkeypatch.setattr(pge_root, "clip_hourly_to_local_day", lambda d, iv, **k: iv)
-    monkeypatch.setattr(pge_root, "validate_hourly_day", lambda *a, **k: (True, ""))
-    monkeypatch.setattr(pge_root, "is_invalid_closed_day", lambda ok, reason: not ok)
-    monkeypatch.setattr(pge_root, "async_import_with_baseline", record_import)
+    monkeypatch.setattr(backfill, "async_fetch_hourly_day", _fetch)
+    monkeypatch.setattr(backfill, "clip_hourly_to_local_day", lambda d, iv, **k: iv)
+    monkeypatch.setattr(backfill, "validate_hourly_day", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(backfill, "is_invalid_closed_day", lambda ok, reason: not ok)
+    monkeypatch.setattr(backfill, "async_import_with_baseline", record_import)
     bind_save(coord, AsyncMock())
 
-    await pge_root._async_retry_failed_ranges(MagicMock(), coord)
+    await backfill.async_retry_failed_ranges(MagicMock(), coord)
 
     # Fetch is lock-free and still ran, but the transaction never replaced the
     # pending marker and nothing was imported.
@@ -1178,7 +1172,10 @@ async def test_gapped_hourly_frontier_skips_coarse_tiers(monkeypatch):
 
     store = coord.import_store
     assert frontier.isoformat() not in store.completed_local_dates
-    assert frontier.isoformat() in store.failed_local_dates
+    assert store.pending_publication == frontier.isoformat()
+    assert not store.unresolved_dates()
+    assert coord.sync_progress.status == "complete"
+    assert coord.sync_progress.error is None
     assert older.isoformat() in store.completed_local_dates
     coarse_frontier = [
         iv
