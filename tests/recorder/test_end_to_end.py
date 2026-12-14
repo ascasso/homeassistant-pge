@@ -1143,6 +1143,53 @@ async def _refresh(e2e: EndToEnd, freezer: FrozenDateTimeFactory) -> None:
     )
 
 
+async def test_poll_repairs_an_aged_out_failure_during_publication_lag(e2e: EndToEnd, freezer: FrozenDateTimeFactory):
+    """The panel and sensors follow a pending day, a verified retry, then the arrival of the remaining hours."""
+    await _open_refresh_breaker(e2e, freezer)
+    coord = e2e.coordinator
+    store = coord.import_store
+    # July 20 was recorded but a later correction failed. At midnight it falls outside the two-day window.
+    old = HOURLY_DAYS[1]
+    store.failed_local_dates.append(old.isoformat())
+    last_success = coord.freshness.last_successful_update
+    freezer.tick(timedelta(hours=13))
+    before = len(e2e.backend.usage_requests("HOURLY"))
+    subscription = MagicMock()
+    subscription.subscriptions = {}
+    websocket_sync_subscribe(e2e.hass, subscription, {"id": 7, "type": f"{DOMAIN}/sync/subscribe"})
+    try:
+        await coord.async_refresh()
+        await _settle(e2e.hass)
+        requests = e2e.backend.usage_requests("HOURLY")[before:]
+        assert len(requests) == 4
+        assert any(_start(r).startswith(old.isoformat()) for r in requests)
+        (waiting,) = subscription.send_message.call_args.args[0]["event"]["entries"]
+        assert waiting["pending_publication"] == "2026-07-22"
+        assert waiting["failed_days"] == 0
+        assert waiting["last_api_error"] is None
+        assert last_success and datetime.fromisoformat(waiting["last_poll_at"]) > last_success
+        assert coord.freshness.last_successful_update == last_success
+        assert e2e.state("sensor", "failed_days").state == "0"
+        assert old.isoformat() not in store.failed_local_dates
+        assert "2026-07-22" not in store.completed_local_dates
+        assert _as_rows(await _statistics(e2e.hass, _external("consumption"))) == _approx_rows(
+            _cumulative(_expected_consumption_rows())
+        )
+
+        e2e.backend.published_end = _midnight(date(2026, 7, 23))
+        await _refresh(e2e, freezer)
+        (recovered,) = subscription.send_message.call_args.args[0]["event"]["entries"]
+        assert recovered["pending_publication"] is None
+        assert recovered["failed_days"] == 0
+        assert recovered["last_api_error"] is None
+        assert coord.freshness.last_successful_update > last_success
+        assert "2026-07-22" in store.completed_local_dates
+        expected = float(day_kwh(date(2026, 7, 22)))
+        assert float(e2e.state("sensor", "yesterday_energy").state) == pytest.approx(expected)
+    finally:
+        subscription.subscriptions[7]()
+
+
 async def test_account_changes_send_one_alert_each(e2e: EndToEnd, freezer: FrozenDateTimeFactory) -> None:
     """New bill, Auto Pay and program alerts: once each, none at install, none again after a reload."""
     hass, backend, entry = e2e.hass, e2e.backend, e2e.entry

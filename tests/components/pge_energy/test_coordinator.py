@@ -12,12 +12,13 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.pge_energy import store as store_mod
 from custom_components.pge_energy.alert_state import AlertState, FailureStreak
-from custom_components.pge_energy.billing_models import TodSavingsSummary, TodSummarySnapshot
+from custom_components.pge_energy.billing_models import BillingFreshness, TodSavingsSummary, TodSummarySnapshot
 from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
 from custom_components.pge_energy.exceptions import (
     PGEAuthenticationError,
     PGECaptchaUnsupportedError,
     PGEConnectionError,
+    PGERateLimitError,
     PGESchemaError,
     PGETokenRejectedError,
 )
@@ -744,6 +745,232 @@ async def test_incomplete_yesterday_still_imports_and_demotes_completed():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["empty", "prefix", "hole", "transport", "ack"])
+async def test_only_unpublished_yesterday_is_waiting(failure):
+    coord = _make_coordinator()
+    today = today_local()
+    yesterday = today - timedelta(days=1)
+    iso = yesterday.isoformat()
+    # Yesterday may have been waiting when a real failure occurred on a subsequent poll.
+    coord.import_store.record_failure(iso, awaiting=True)
+    coord.async_save_store = AsyncMock()
+    coord.async_refresh_lifetime_totals = AsyncMock()
+    coord._refresh_job_active = True
+    last_ok = datetime.now(UTC) - timedelta(hours=5)
+    coord._last_successful_update = last_ok
+
+    async def fetch(start, end):
+        day = start.date()
+        intervals = _full_day_intervals(day) if day < today else []
+        if day == yesterday:
+            if failure == "transport":
+                raise PGEConnectionError("timeout")
+            if failure == "hole":
+                del intervals[5]
+            else:
+                intervals = [] if failure == "empty" else intervals[:3]
+        return UsageResponse(UsageResolution.HOURLY, intervals, None, None, None, None)
+
+    coord.async_get_usage_with_auth_retry = fetch
+    result = ImportBaselineResult(24, cost_failed_days=(iso,) if failure == "ack" else ())
+    with (
+        patch("custom_components.pge_energy.coordinator.async_import_with_baseline", AsyncMock(return_value=result)),
+        patch("custom_components.pge_energy.coordinator.async_run_billing_sync", AsyncMock()),
+    ):
+        data = await coord._async_update_data()
+
+    waiting = failure in {"empty", "prefix"}
+    assert coord.last_poll_at > last_ok
+    assert coord.freshness.last_successful_update == last_ok
+    assert coord.update_interval == timedelta(hours=2)
+    assert coord.import_store.pending_publication == (iso if waiting else None)
+    assert coord.sync_progress.status == ("complete" if waiting else "failed")
+    assert data["failed_days"] == ([] if waiting else [iso])
+    assert coord.freshness.last_api_error == (None if waiting else f"failed_days={iso}")
+    assert coord.failed_ranges == ([] if waiting else [local_day_bounds(yesterday)])
+    assert iso not in coord.import_store.completed_local_dates
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [PGEAuthenticationError("expired"), PGERateLimitError("slow down")])
+async def test_failed_poll_does_not_claim_a_new_usage_check(error):
+    coord = _make_coordinator()
+    coord._recent_intervals = _full_day_intervals(today_local() - timedelta(days=1))
+    checked = datetime.now(UTC) - timedelta(hours=4)
+    coord.last_poll_at = checked
+    coord.auth_manager.ensure_valid_token.side_effect = error
+
+    result = await coord._async_update_data()
+
+    assert result["stale"]
+    assert coord.last_poll_at == checked
+    coord.client.get_usage.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "reauth"),
+    [
+        (PGEAuthenticationError("refresh refused"), True),
+        (PGETokenRejectedError("fresh bearer refused"), False),
+        (PGECaptchaUnsupportedError("captcha"), False),
+        (PGERateLimitError("slow down"), False),
+    ],
+)
+async def test_historical_retry_stop_uses_poll_policy_after_successful_import(error, reauth):
+    coord = _make_coordinator()
+    coord.entry.options = {"include_billing": False}
+    coord.async_save_store = AsyncMock()
+    coord.async_refresh_lifetime_totals = AsyncMock()
+    today = today_local()
+    old = today - timedelta(days=9)
+    coord.import_store.failed_local_dates = [old.isoformat()]
+    prior = datetime.now(UTC) - timedelta(hours=4)
+    coord.last_poll_at = coord._last_successful_update = prior
+
+    async def fetch(start, end, resolution=UsageResolution.HOURLY):
+        if start.date() == old:
+            raise error
+        rows = _full_day_intervals(start.date()) if start.date() < today else []
+        return UsageResponse(resolution, rows, None, None, None, None)
+
+    coord.async_get_usage_with_auth_retry = fetch
+    with patch(
+        "custom_components.pge_energy.coordinator.async_import_with_baseline",
+        AsyncMock(return_value=ImportBaselineResult(48)),
+    ):
+        result = await coord._async_update_data()
+
+    assert result["stale"]
+    assert coord.last_poll_at == coord.freshness.last_successful_update == prior
+    assert coord.freshness.last_api_error
+    assert coord.import_store.failed_local_dates == [old.isoformat()]
+    assert (today - timedelta(days=1)).isoformat() in coord.import_store.completed_local_dates
+    assert coord.import_store.alert_state.usage.count == 1
+    assert coord.import_store.alert_state.auth.count == int(reauth)
+    assert coord.entry.async_start_reauth.call_count == int(reauth)
+
+
+@pytest.mark.asyncio
+async def test_older_retries_rotate_without_overwriting_the_tip_or_dropping_unverified_days():
+    coord = _make_coordinator()
+    coord.entry.options = {"hourly_backfill_days": 10, "include_billing": False}
+    # A billing error restored from the Store must not block retries after disabling billing.
+    coord.billing_freshness = BillingFreshness(last_success=datetime.now(UTC), last_error="old billing outage")
+    coord.async_save_store = AsyncMock()
+    coord.async_refresh_lifetime_totals = AsyncMock()
+    today = today_local()
+    stale, good, too_old = (today - timedelta(days=n) for n in (10, 8, 11))
+    coord.import_store.failed_local_dates = [day.isoformat() for day in (too_old, good, stale)]
+    requested = []
+
+    async def fetch(start, end, resolution=UsageResolution.HOURLY):
+        day = start.date()
+        requested.append(day)
+        rows = _full_day_intervals(day)
+        if day == stale:
+            rows = rows[:3]
+        elif day == today:
+            rows = rows[:1]
+        return UsageResponse(UsageResolution.HOURLY, rows, Decimal(day.day), None, None, None)
+
+    coord.async_get_usage_with_auth_retry = fetch
+    retry_import = AsyncMock(return_value=ImportBaselineResult(24))
+    with (
+        patch(
+            "custom_components.pge_energy.coordinator.async_import_with_baseline",
+            AsyncMock(return_value=ImportBaselineResult(49)),
+        ),
+        patch("custom_components.pge_energy.backfill.async_import_with_baseline", retry_import),
+    ):
+        for expected in (stale, good):
+            clear_refresh_admission(coord.entry.entry_id)
+            requested.clear()
+            data = await coord._async_update_data()
+            assert [d for d in requested if d in (stale, good, too_old)] == [expected]
+            assert requested.count(today - timedelta(days=1)) == 1
+            assert data["total_kwh"] == today.day
+            assert all(iv.start.date() not in {good, stale} for iv in coord.recent_intervals)
+            assert coord.freshness.last_successful_update is not None
+            assert coord.freshness.last_api_error is None
+            if expected == stale:
+                retry_import.assert_not_awaited()
+
+    retry_import.assert_awaited_once()
+    assert retry_import.await_args.args[2] == _full_day_intervals(good)
+
+    assert coord.import_store.failed_local_dates == [too_old.isoformat(), stale.isoformat()]
+    assert good.isoformat() in coord.import_store.completed_local_dates
+    assert coord.day_failure_counts() == (0, 2)
+    assert coord.billing_freshness.last_error == "old billing outage"
+
+
+@pytest.mark.asyncio
+async def test_old_failure_survives_recorder_refusal_and_waits_while_backfill_runs():
+    coord = _make_coordinator()
+    coord.async_save_store = AsyncMock()
+    coord.async_refresh_lifetime_totals = AsyncMock()
+    old = today_local() - timedelta(days=8)
+    iso = old.isoformat()
+    coord.import_store.failed_local_dates = [iso]
+    requested = []
+
+    async def fetch(start, end, resolution=UsageResolution.HOURLY):
+        requested.append(start.date())
+        rows = _full_day_intervals(start.date()) if start.date() < today_local() else []
+        return UsageResponse(UsageResolution.HOURLY, rows, None, None, None, None)
+
+    coord.async_get_usage_with_auth_retry = fetch
+    recorder = AsyncMock(return_value=ImportBaselineResult(48))
+    retry_import = AsyncMock(return_value=ImportBaselineResult(24, cost_failed_days=(iso,)))
+    with (
+        patch("custom_components.pge_energy.coordinator.async_import_with_baseline", recorder),
+        patch("custom_components.pge_energy.backfill.async_import_with_baseline", retry_import),
+        patch("custom_components.pge_energy.coordinator.async_run_billing_sync", AsyncMock()),
+    ):
+        coord._backfill_in_progress = True
+        await coord._async_update_data()
+        assert old not in requested
+        coord._backfill_in_progress = False
+        clear_refresh_admission(coord.entry.entry_id)
+        data = await coord._async_update_data()
+    assert requested.count(old) == 1
+    assert coord.import_store.failed_local_dates == [iso]
+    assert iso not in coord.import_store.completed_local_dates
+    assert data["failed_days"] == []
+    assert coord.import_store.unresolved_dates() == {iso}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("summary", ["failed_days=2022-03-01", "Incomplete days=1 failed=1"])
+async def test_repaired_last_historical_gap_does_not_reactivate_a_stale_failed_job(summary):
+    coord = _make_coordinator()
+    coord.async_save_store = AsyncMock()
+    coord._sync_progress = SyncProgressSnapshot(status="failed", error=summary)
+    coord.import_store.failed_local_dates = ["2022-03-01"]
+    await coord.async_clear_resolved_day_errors()
+    assert coord.sync_progress.status == "failed"  # preserve the actual job result while the gap remains
+
+    coord.import_store.failed_local_dates.clear()
+    await coord.async_clear_resolved_day_errors()
+    assert coord.sync_progress.status == "complete"
+    assert coord.sync_progress.error is None
+
+
+def test_waiting_survives_reload_but_only_for_one_pacific_day():
+    yesterday = (today_local() - timedelta(days=1)).isoformat()
+    store = ImportStoreData.from_dict({"failed_local_dates": [yesterday]})
+    assert store.unresolved_dates() == {yesterday}  # No proof of publication lag in a pre-upgrade Store.
+    store.record_failure(yesterday, awaiting=True)
+    loaded = ImportStoreData.from_dict(store.to_dict())
+    assert loaded.pending_publication == yesterday
+    assert not loaded.unresolved_dates()
+    with patch.object(store_mod, "today_local", return_value=today_local() + timedelta(days=1)):
+        assert loaded.pending_publication is None
+        assert loaded.unresolved_dates() == {yesterday}
+
+
+@pytest.mark.asyncio
 async def test_complete_yesterday_clears_catchup_retry():
     coord = _make_coordinator()
     coord._catchup_retry = True
@@ -963,6 +1190,7 @@ _RESET_FIELDS = {
     "target_end",
     "completed_local_dates",
     "failed_local_dates",
+    "pending_publication_date",
     "dirty_from",
     "last_commit",
     "last_imported_start",

@@ -8,6 +8,7 @@ import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
+from typing import TYPE_CHECKING
 
 from homeassistant.core import HomeAssistant
 
@@ -28,10 +29,9 @@ from .const import (
     SYNC_PHASE_MONTHLY,
     SYNC_STATUS_BACKFILLING,
 )
-from .coordinator import PGECoordinator
-from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
+from .day_validation import awaiting_publication, clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
 from .exceptions import PGEAuthenticationError, PGELoginConnectionError, PGERateLimitError
-from .import_transaction import async_import_locked
+from .import_transaction import ImportOutcome, async_import_locked
 from .models import UsageInterval, UsageResolution
 from .options import (
     compute_hourly_date_range,
@@ -44,6 +44,9 @@ from .statistics import async_import_with_baseline
 from .store import ImportStoreData
 from .time_util import PGE_TZ, is_fall_back_day, iter_local_days, local_day_bounds, today_local
 from .usage_direction import explicit_gap_intervals, importable_energy_intervals
+
+if TYPE_CHECKING:
+    from .coordinator import PGECoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -260,11 +263,6 @@ def _mark_completed(store: ImportStoreData, days: list[date] | list[str]) -> int
     return newly
 
 
-def _mark_failed(store: ImportStoreData, iso: str) -> None:
-    if iso not in store.failed_local_dates:
-        store.failed_local_dates.append(iso)
-
-
 async def _async_save_checkpoint(coordinator: PGECoordinator) -> None:
     """Progress and tier saves: enqueued through the debounced writer.
 
@@ -296,7 +294,7 @@ async def _async_note_completed(
 
 
 async def _async_note_failed(coordinator: PGECoordinator, iso: str, error: str) -> None:
-    _mark_failed(coordinator.import_store, iso)
+    coordinator.import_store.record_failure(iso)
     coordinator.update_sync_progress(error=error)
     await coordinator.async_persist_sync_progress()
 
@@ -446,8 +444,8 @@ async def _async_flush_chunk(
 async def async_fetch_hourly_day(
     coordinator: PGECoordinator,
     day: date,
-) -> tuple[date, list[UsageInterval]]:
-    """Fetch one local day at HOURLY resolution (empty list on transport failure).
+) -> tuple[date, list[UsageInterval] | None]:
+    """Fetch one local day; distinguish transport failure (None) from an empty answer.
 
     Authentication, rate-limit and login errors propagate
     (``BACKFILL_STOP_ERRORS``): callers stop instead of moving on to the next
@@ -465,8 +463,85 @@ async def async_fetch_hourly_day(
         raise
     except Exception as exc:
         _LOGGER.warning("Hourly backfill fetch failed for %s: %s", day, exc)
-        return day, []
+        return day, None
     return day, list(response.intervals)
+
+
+def older_retry_day(coordinator: PGECoordinator, first: date, today: date, after: str) -> str | None:
+    """Pick one outstanding date before the correction window, within the user's hourly history."""
+    failed = coordinator.import_store.failed_local_dates
+    if not failed or coordinator.backfill_in_progress:
+        return None
+    start, end = resolve_history_bounds(coordinator.entry, today=today)
+    bounds = compute_hourly_date_range(start, end, _hourly_days(coordinator))
+    if bounds is None or bounds[0] >= first:
+        return None
+    oldest, cutoff = bounds[0].isoformat(), first.isoformat()
+    # Take the next date after the cursor, wrapping so a permanent gap cannot starve other dates.
+    return min(
+        (iso for iso in failed if oldest <= iso < cutoff),
+        key=lambda iso: (iso <= after, iso),
+        default=None,
+    )
+
+
+async def async_retry_failed_ranges(
+    hass: HomeAssistant,
+    coordinator: PGECoordinator,
+    *,
+    only_day: str | None = None,
+) -> None:
+    """Retry the manual queue or the one historical date selected by a poll."""
+    store = coordinator.import_store
+    failed = [only_day] if only_day else list(store.failed_local_dates)
+    include_cost = _include_cost(coordinator)
+    for iso in failed:
+        if coordinator.retired:
+            return
+        day = date.fromisoformat(iso)
+        try:
+            _, intervals = await async_fetch_hourly_day(coordinator, day)
+        except BACKFILL_STOP_ERRORS as exc:
+            if only_day is not None:
+                # The enclosing poll must handle reauth and cooldowns, not report a successful poll.
+                raise
+            _LOGGER.warning("Retry of failed days stopped at %s: %s", iso, type(exc).__name__)
+            if isinstance(exc, PGEAuthenticationError) and not coordinator.retired:
+                await coordinator.async_note_retry_auth_error(exc)
+            return
+        if coordinator.retired:
+            return
+        if only_day and (iso not in store.failed_local_dates or coordinator.backfill_in_progress):
+            return
+        clipped = clip_hourly_to_local_day(day, intervals or [])
+        ok_complete, reason = validate_hourly_day(day, clipped, clip_boundary=False)
+        if intervals is None or is_invalid_closed_day(ok_complete, reason):
+            if iso in store.failed_local_dates:
+                waiting = intervals is not None and awaiting_publication(day, reason)
+                store.record_failure(iso, awaiting=waiting)
+            _LOGGER.debug("Retry day %s still incomplete (%s)", iso, reason)
+            continue
+        if not clipped:
+            continue
+        attempt = await async_import_locked(
+            hass,
+            coordinator.entry.entry_id,
+            coordinator,
+            clipped,
+            include_cost=include_cost,
+            import_statistics=async_import_with_baseline,
+            complete_days=[iso] if ok_complete else (),
+        )
+        if attempt.outcome is ImportOutcome.OK:
+            continue
+        # Every other outcome stops: the day stays failed for a later retry.
+        if attempt.outcome is ImportOutcome.RECOVERY_PENDING:
+            await coordinator.async_repair_dirty_if_needed()
+        elif attempt.outcome is ImportOutcome.FATAL:
+            _LOGGER.warning("Retry import failed for %s: %s; the day stays failed", iso, attempt.error)
+        else:
+            _LOGGER.warning("Retry of failed days deferred at %s (%s); will retry", iso, attempt.outcome)
+        return
 
 
 async def _async_backfill_hourly(
@@ -489,10 +564,7 @@ async def _async_backfill_hourly(
 
     async def _bounded(day: date) -> tuple[date, list[UsageInterval] | None]:
         async with sem:
-            day_out, intervals = await async_fetch_hourly_day(coordinator, day)
-            # Distinguish transport failure (empty + failed earlier) from empty API day.
-            # async_fetch_hourly_day returns [] for both; treat empty as invalid closed day.
-            return day_out, intervals
+            return await async_fetch_hourly_day(coordinator, day)
 
     coordinator.update_sync_progress(phase=SYNC_PHASE_HOURLY)
     chunk = _Chunk(UsageResolution.HOURLY)
@@ -525,6 +597,9 @@ async def _async_backfill_hourly(
                 clipped = clip_hourly_to_local_day(day, intervals)
                 ok_complete, reason = validate_hourly_day(day, clipped, clip_boundary=False)
                 if is_invalid_closed_day(ok_complete, reason):
+                    if awaiting_publication(day, reason):
+                        store.record_failure(iso, awaiting=True)
+                        continue
                     _LOGGER.warning(
                         "Hourly backfill day %s invalid (%s) — will try daily/monthly",
                         iso,
@@ -1018,19 +1093,20 @@ async def async_backfill_range(
     # keep their failure record — it drives the `retry_failed_ranges` service.
     in_job = {d.isoformat() for d in days}
     completed = set(store.completed_local_dates)
-    store.failed_local_dates = [iso for iso in store.failed_local_dates if iso not in completed]
+    store.failed_local_dates = [iso for iso in store.failed_local_dates if iso not in in_job or iso not in completed]
     await coordinator.async_save_store()
 
-    if not remaining:
-        # Every in-job day is completed, so the filter above already cleared their failures.
+    if not remaining or (len(remaining) == 1 and remaining[0].isoformat() == store.pending_publication):
+        # The correction poll owns the unfinished tail. Do not mark it complete or resume the whole history job.
         store.target_start = None
         store.target_end = None
         await coordinator.async_save_store()
-        coordinator.complete_sync_job(message="Backfill done")
+        coordinator.complete_sync_job(message="History checked" if remaining else "Backfill done")
         await coordinator.async_persist_sync_progress()
     else:
-        failed_in_job = [iso for iso in store.failed_local_dates if iso in in_job]
-        message = f"Incomplete days={len(remaining)} failed={len(failed_in_job)}"
+        failed_in_job = store.unresolved_dates() & in_job
+        incomplete_count = len(remaining) - int(store.pending_publication in in_job)
+        message = f"Incomplete days={incomplete_count} failed={len(failed_in_job)}"
         if daily_report.deferred:
             message += "; daily import deferred"
         coordinator.fail_sync_job(message)

@@ -892,14 +892,7 @@ FAILED_DAYS_LISTED = 31
 
 
 class PGEFailedDaysSensor(PGEBaseEntity, SensorEntity):
-    """How many Pacific days are on the failed list (fork issue 202).
-
-    No device class and no state class, so it records no statistics. The
-    list is the import Store's ``failed_local_dates``, a short list of ISO
-    dates, so reading it on every state write is cheap. Publication lag puts
-    recent days on it for a while; an automation that wants only a long
-    outage reads ``oldest``.
-    """
+    """Unresolved Pacific days, excluding yesterday while PGE is still publishing its hours."""
 
     _attr_translation_key = "failed_days"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
@@ -914,7 +907,7 @@ class PGEFailedDaysSensor(PGEBaseEntity, SensorEntity):
         return True
 
     def _dates(self) -> list[str]:
-        return sorted({iso for iso in self.coordinator.import_store.failed_local_dates if isinstance(iso, str)})
+        return sorted(self.coordinator.import_store.unresolved_dates())
 
     @property
     def native_value(self) -> int:
