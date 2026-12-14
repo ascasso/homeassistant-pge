@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
 import voluptuous as vol
 from homeassistant import config_entries
+from homeassistant.config_entries import ConfigFlowResult
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import aiohttp_client
 from homeassistant.helpers.selector import (
     BooleanSelector,
@@ -28,7 +30,7 @@ from homeassistant.helpers.selector import (
 from . import portal_auth
 from .api import PGEApiClient
 from .api_host import HostOverrideError, parse_host_override
-from .auth import PGEAuthManager, generate_stable_account_key
+from .auth import PGEAuthManager, generate_stable_account_key, get_login_budget
 from .billing_api import PGEBillingApiClient
 from .const import (
     AUTH_MODE_CREDENTIAL,
@@ -44,6 +46,7 @@ from .const import (
     CONF_BILL_PDF_ROLLING_COUNT,
     CONF_CAPTURE_GRAPHQL_DIAGNOSTICS,
     CONF_CORRECTION_WINDOW,
+    CONF_DEVICE_KEY,
     CONF_DOWNLOAD_BILL_PDFS,
     CONF_EMAIL,
     CONF_ENCRYPTED_ACCOUNT_NUMBER,
@@ -94,6 +97,7 @@ from .const import (
 )
 from .exceptions import (
     PGEAuthenticationError,
+    PGEAuthorizationError,
     PGECaptchaUnsupportedError,
     PGEConnectionError,
     PGEMfaUnsupportedError,
@@ -157,6 +161,104 @@ STEP_REAUTH_DATA_SCHEMA = vol.Schema(
 )
 
 
+_SMS_CODE = "code"
+_USE_DIFFERENT_CREDENTIALS = "use_different_credentials"
+_SMS_CODE_SCHEMA = vol.Schema(
+    {
+        vol.Optional(_SMS_CODE): _PASSWORD_SELECTOR,
+        vol.Optional(_USE_DIFFERENT_CREDENTIALS, default=False): BooleanSelector(),
+    }
+)
+
+
+def _form_errors(error: str | None) -> dict[str, str]:
+    return {"base": error} if error else {}
+
+
+def _login_error(err: Exception) -> str:
+    if isinstance(err, PGEMfaUnsupportedError):
+        return "mfa_unsupported"
+    if isinstance(err, PGECaptchaUnsupportedError):
+        return "captcha_unsupported"
+    if isinstance(err, portal_auth.DeviceConfirmationError):
+        return "device_confirmation_failed"
+    if isinstance(err, PGEAuthenticationError):
+        return "invalid_auth"
+    if isinstance(err, PGEConnectionError):
+        return "cannot_connect"
+    if isinstance(err, PGERateLimitError):
+        return "rate_limited"
+    # Provider errors can include credentials. Never log their content or traceback.
+    _LOGGER.error("Unexpected error during PGE sign-in")
+    return "unknown"
+
+
+@dataclass(frozen=True)
+class _PendingSmsLogin:
+    email: str
+    account_id: str | None
+    challenge: portal_auth.SmsMfaRequiredError = field(repr=False)
+
+
+class _InteractiveSignIn:
+    """Keep only the pending challenge and account context between forms."""
+
+    def __init__(self) -> None:
+        self.pending: _PendingSmsLogin | None = None
+        self._signing_in = False
+
+    async def async_login(
+        self, *, email: str, password: str, account_id: str | None = None
+    ) -> portal_auth.PortalAuthResult | str | None:
+        if self._signing_in:
+            return "sign_in_pending"
+        if self.pending is not None:
+            return None
+        self._signing_in = True
+        try:
+            return await portal_auth.async_login_or_refresh(
+                email=email, password=password, refresh_credential=None, use_srp=True
+            )
+        except portal_auth.SmsMfaRequiredError as challenge:
+            # The traceback can retain the initiating password via frame locals.
+            challenge.__traceback__ = None
+            challenge.__context__ = None
+            challenge.__cause__ = None
+            self.pending = _PendingSmsLogin(email, account_id, challenge)
+            return None
+        except Exception as err:
+            return _login_error(err)
+        finally:
+            self._signing_in = False
+
+    async def async_submit_code(self, user_input: dict[str, Any] | None) -> portal_auth.PortalAuthResult | str | None:
+        pending = self.pending
+        if pending is None:
+            return "sms_code_expired"
+        if user_input is None:
+            return None
+        if user_input.get(_USE_DIFFERENT_CREDENTIALS):
+            self.pending = None
+            return None
+        code = user_input.get(_SMS_CODE)
+        if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code):
+            return "invalid_sms_code_format"
+
+        self.pending = None
+        try:
+            return await portal_auth.async_submit_sms_code(pending.challenge, code)
+        except portal_auth.InvalidSmsCodeError:
+            self.pending = pending
+            return "invalid_sms_code"
+        except portal_auth._NotSentError:
+            self.pending = pending
+            return "cannot_connect"
+        except portal_auth.ExpiredSmsCodeError:
+            return "sms_code_expired"
+        except Exception as err:
+            return _login_error(err)
+
+
 def _normalize_account_id(value: str) -> str:
     return value.strip()
 
@@ -205,7 +307,7 @@ async def _validate_usage_for_account(
     encrypted_person_id: str,
     account_id: str,
     account_key: str,
-) -> None:
+) -> bool:
     session = aiohttp_client.async_get_clientsession(hass)
     auth = PGEAuthManager(
         token=token,
@@ -215,7 +317,8 @@ async def _validate_usage_for_account(
     )
     client = PGEApiClient(session, auth_manager=auth)
     start, end = _yesterday_hourly_window()
-    await client.get_usage(UsageResolution.HOURLY, start, end, account_key)
+    response = await client.get_usage(UsageResolution.HOURLY, start, end, account_key)
+    return any(interval.kwh is not None for interval in response.intervals)
 
 
 async def _async_discover_billing_ids(
@@ -258,20 +361,105 @@ async def _async_discover_billing_ids(
     return out
 
 
+async def _async_check_account_usage(
+    hass: HomeAssistant,
+    *,
+    result: portal_auth.PortalAuthResult,
+    encrypted_person_id: str,
+    account_id: str,
+    account_key: str,
+) -> str | None:
+    try:
+        has_usage = await _validate_usage_for_account(
+            hass,
+            token=result.access_token,
+            encrypted_person_id=encrypted_person_id,
+            account_id=account_id,
+            account_key=account_key,
+        )
+        if not result.account_ids and not has_usage:
+            return "account_not_found"
+    except PGEAuthorizationError:
+        return "account_not_found"
+    except ValueError:
+        return "cannot_connect"
+    except Exception as err:
+        return _login_error(err)
+    return None
+
+
+def _note_interactive_login(hass: HomeAssistant, email: str, result: portal_auth.PortalAuthResult) -> None:
+    # Preserve the normal short/unknown-expiry grace window across the immediate entry reload.
+    # Never infer freshness from merely restoring a token from disk.
+    if budget := get_login_budget(hass, email):
+        budget.note_issued(result.access_token)
+
+
+async def _async_prepare_credential_update(
+    hass: HomeAssistant,
+    entry: config_entries.ConfigEntry,
+    *,
+    email: str,
+    result: portal_auth.PortalAuthResult,
+) -> dict[str, Any] | str:
+    account_id = str(entry.data.get(CONF_ACCOUNT_ID, ""))
+    if _resolve_discovered_account_id(account_id, result.account_ids) is None:
+        return "account_not_found"
+    if not result.refresh_credential:
+        return "no_refresh_credential"
+
+    _note_interactive_login(hass, email, result)
+    account_key = str(entry.data.get(CONF_ACCOUNT_KEY, ""))
+    encrypted_person_id = result.encrypted_person_id or str(entry.data.get(CONF_ENCRYPTED_PERSON_ID, ""))
+    if not result.account_ids:
+        # Empty discovery can be a soft API failure. Verify access without changing the entry's identity.
+        error = await _async_check_account_usage(
+            hass,
+            result=result,
+            encrypted_person_id=encrypted_person_id,
+            account_id=account_id,
+            account_key=account_key,
+        )
+        if error:
+            return error
+
+    update_data = {
+        **entry.data,
+        CONF_EMAIL: email,
+        CONF_BEARER_TOKEN: result.access_token,
+        CONF_AUTH_MODE: AUTH_MODE_CREDENTIAL,
+        CONF_REFRESH_CREDENTIAL: result.refresh_credential,
+        CONF_PASSWORD_REJECTED: False,
+    }
+    update_data.pop(CONF_PASSWORD, None)
+    if result.device_key:
+        update_data[CONF_DEVICE_KEY] = result.device_key
+    else:
+        update_data.pop(CONF_DEVICE_KEY, None)
+    if result.encrypted_person_id:
+        update_data[CONF_ENCRYPTED_PERSON_ID] = result.encrypted_person_id
+    if result.expires_at is not None:
+        update_data[CONF_TOKEN_EXPIRES_AT] = result.expires_at.isoformat()
+    else:
+        update_data.pop(CONF_TOKEN_EXPIRES_AT, None)
+    update_data.update(
+        await _async_discover_billing_ids(
+            hass,
+            token=result.access_token,
+            encrypted_person_id=encrypted_person_id,
+            account_id=account_id,
+            account_key=account_key,
+            token_expires_at=result.expires_at,
+        )
+    )
+    return update_data
+
+
 class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     VERSION = 2
 
     def __init__(self) -> None:
-        self._token: str | None = None
-        self._encrypted_person_id: str | None = None
-        self._account_id: str | None = None
-        self._account_key: str | None = None
-        self._email: str | None = None
-        self._password: str | None = None
-        self._refresh_credential: str | None = None
-        self._token_expires_at: datetime | None = None
-        self._auth_mode = AUTH_MODE_CREDENTIAL
-        self._accounts: list[str] = []
+        self._sign_in = _InteractiveSignIn()
 
     @staticmethod
     @callback
@@ -280,190 +468,121 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> config_entries.OptionsFlow:
         return PGEOptionsFlow()
 
-    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         return await self.async_step_credential(user_input)
 
-    async def async_step_credential(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        errors: dict[str, str] = {}
+    async def async_step_credential(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if user_input is None:
+            return self._credential_form(reauth=False)
 
-        if user_input is not None:
-            self._email = user_input[CONF_EMAIL]
-            self._password = user_input[CONF_PASSWORD]
-            self._auth_mode = AUTH_MODE_CREDENTIAL
-            provided_account = _normalize_account_id(str(user_input.get(CONF_ACCOUNT_ID, "")))
-            try:
-                result = await portal_auth.async_login_or_refresh(
-                    email=self._email,
-                    password=self._password,
-                    refresh_credential=None,
-                )
-            except PGEMfaUnsupportedError:
-                errors["base"] = "mfa_unsupported"
-            except PGECaptchaUnsupportedError:
-                errors["base"] = "captcha_unsupported"
-            except PGEAuthenticationError:
-                errors["base"] = "invalid_auth"
-            except PGEConnectionError:
-                # PGE or Cognito did not answer usefully: not the password (fork issue 102).
-                errors["base"] = "cannot_connect"
-            except PGERateLimitError:
-                # A throttle or a password-attempt lockout: wait, do not retype (fork issue 113).
-                errors["base"] = "rate_limited"
-            except Exception:
-                _LOGGER.exception("Unexpected exception during credential setup")
-                errors["base"] = "unknown"
-            else:
-                self._token = result.access_token
-                self._encrypted_person_id = result.encrypted_person_id or ""
-                self._refresh_credential = result.refresh_credential
-                self._token_expires_at = result.expires_at
-                self._accounts = result.account_ids
-                resolved = _resolve_discovered_account_id(provided_account, self._accounts)
-                if resolved is None:
-                    errors["base"] = "account_not_found" if self._accounts else "no_accounts"
-                else:
-                    self._account_id = resolved
-                    self._account_key = generate_stable_account_key(resolved)
-                    try:
-                        return await self._async_finish_credential_entry()
-                    except PGEAuthenticationError:
-                        errors["base"] = "invalid_auth"
-                    except (PGEConnectionError, ValueError):
-                        errors["base"] = "cannot_connect"
-                    except PGERateLimitError:
-                        errors["base"] = "rate_limited"
-                    except Exception:
-                        _LOGGER.exception("Unexpected exception validating selected account")
-                        errors["base"] = "unknown"
+        email = user_input[CONF_EMAIL]
+        account_id = _normalize_account_id(str(user_input.get(CONF_ACCOUNT_ID, "")))
+        result = await self._sign_in.async_login(email=email, password=user_input[CONF_PASSWORD], account_id=account_id)
+        if result is None:
+            return await self.async_step_sms_code()
+        if isinstance(result, str):
+            return self._credential_form(reauth=False, error=result)
+        return await self._async_finish_setup(email, account_id, result)
 
-        return self.async_show_form(
-            step_id="credential",
-            data_schema=STEP_USER_DATA_SCHEMA,
-            errors=errors,
-        )
-
-    async def async_step_reauth(self, entry_data: dict[str, Any]) -> FlowResult:
-        self._auth_mode = AUTH_MODE_CREDENTIAL
-        self._account_id = entry_data.get(CONF_ACCOUNT_ID)
-        self._account_key = entry_data.get(CONF_ACCOUNT_KEY)
-        self._encrypted_person_id = entry_data.get(CONF_ENCRYPTED_PERSON_ID)
+    async def async_step_reauth(self, entry_data: dict[str, Any]) -> ConfigFlowResult:
         return await self.async_step_reauth_credential()
 
-    async def async_step_reauth_credential(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        errors: dict[str, str] = {}
-        if user_input is not None:
-            try:
-                result = await portal_auth.async_login_or_refresh(
-                    email=user_input[CONF_EMAIL],
-                    password=user_input[CONF_PASSWORD],
-                    refresh_credential=None,
-                )
-            except PGEMfaUnsupportedError:
-                errors["base"] = "mfa_unsupported"
-            except PGECaptchaUnsupportedError:
-                errors["base"] = "captcha_unsupported"
-            except PGEAuthenticationError:
-                errors["base"] = "invalid_auth"
-            except PGEConnectionError:
-                # PGE or Cognito did not answer usefully: not the password (fork issue 102).
-                errors["base"] = "cannot_connect"
-            except PGERateLimitError:
-                # A throttle or a password-attempt lockout: wait, do not retype (fork issue 113).
-                errors["base"] = "rate_limited"
-            except Exception:
-                _LOGGER.exception("Unexpected exception during credential reauth")
-                errors["base"] = "unknown"
-            else:
-                entry = self._get_reauth_entry()
-                update_data = {
-                    **entry.data,
-                    CONF_EMAIL: user_input[CONF_EMAIL],
-                    CONF_BEARER_TOKEN: result.access_token,
-                    CONF_AUTH_MODE: AUTH_MODE_CREDENTIAL,
-                }
-                if result.encrypted_person_id:
-                    update_data[CONF_ENCRYPTED_PERSON_ID] = result.encrypted_person_id
-                if result.expires_at is not None:
-                    update_data[CONF_TOKEN_EXPIRES_AT] = result.expires_at.isoformat()
-                if result.refresh_credential:
-                    update_data[CONF_REFRESH_CREDENTIAL] = result.refresh_credential
-                if user_input.get(CONF_PASSWORD):
-                    update_data[CONF_PASSWORD] = user_input[CONF_PASSWORD]
-                # PGE just accepted these credentials, so a remembered reject no
-                # longer applies. Explicit False: the entry copy above carries it.
-                update_data[CONF_PASSWORD_REJECTED] = False
-                billing_ids = await _async_discover_billing_ids(
-                    self.hass,
-                    token=result.access_token,
-                    encrypted_person_id=result.encrypted_person_id or update_data.get(CONF_ENCRYPTED_PERSON_ID, ""),
-                    account_id=str(entry.data.get(CONF_ACCOUNT_ID, "")),
-                    account_key=str(entry.data.get(CONF_ACCOUNT_KEY, "")),
-                    token_expires_at=result.expires_at,
-                )
-                update_data.update(billing_ids)
-                # Never change account_key / unique id on reauth.
-                self.hass.config_entries.async_update_entry(entry, data=update_data)
-                await self.hass.config_entries.async_reload(entry.entry_id)
-                return self.async_abort(reason="reauth_successful")
+    async def async_step_reauth_credential(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if user_input is None:
+            return self._credential_form(reauth=True)
 
+        email = user_input[CONF_EMAIL]
+        result = await self._sign_in.async_login(email=email, password=user_input[CONF_PASSWORD])
+        if result is None:
+            return await self.async_step_sms_code()
+        if isinstance(result, str):
+            return self._credential_form(reauth=True, error=result)
+        return await self._async_finish_reauth(email, result)
+
+    async def async_step_sms_code(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        pending = self._sign_in.pending
+        result = await self._sign_in.async_submit_code(user_input)
+        if self._sign_in.pending is not None:
+            return self.async_show_form(
+                step_id="sms_code",
+                data_schema=_SMS_CODE_SCHEMA,
+                errors=_form_errors(result if isinstance(result, str) else None),
+            )
+
+        if pending is None:
+            return self._credential_form(reauth=self.context.get("source") == "reauth", error="sms_code_expired")
+        if result is None or isinstance(result, str):
+            return self._credential_form(reauth=pending.account_id is None, error=result)
+        if pending.account_id is None:
+            return await self._async_finish_reauth(pending.email, result)
+        return await self._async_finish_setup(pending.email, pending.account_id, result)
+
+    def _credential_form(self, *, reauth: bool, error: str | None = None) -> ConfigFlowResult:
         return self.async_show_form(
-            step_id="reauth_credential",
-            data_schema=STEP_REAUTH_DATA_SCHEMA,
-            errors=errors,
+            step_id="reauth_credential" if reauth else "credential",
+            data_schema=STEP_REAUTH_DATA_SCHEMA if reauth else STEP_USER_DATA_SCHEMA,
+            errors=_form_errors(error),
         )
 
-    async def _async_finish_credential_entry(self) -> FlowResult:
-        assert self._email is not None
-        assert self._token is not None
-        assert self._account_id is not None
-        assert self._account_key is not None
-        assert self._encrypted_person_id is not None
+    async def _async_finish_setup(
+        self, email: str, provided_account: str, result: portal_auth.PortalAuthResult
+    ) -> ConfigFlowResult:
+        account_id = _resolve_discovered_account_id(provided_account, result.account_ids)
+        if account_id is None:
+            return self._credential_form(
+                reauth=False, error="account_not_found" if result.account_ids else "no_accounts"
+            )
+        if not result.refresh_credential:
+            return self._credential_form(reauth=False, error="no_refresh_credential")
 
-        await _validate_usage_for_account(
+        _note_interactive_login(self.hass, email, result)
+        account_key = generate_stable_account_key(account_id)
+        encrypted_person_id = result.encrypted_person_id or ""
+        error = await _async_check_account_usage(
             self.hass,
-            token=self._token,
-            encrypted_person_id=self._encrypted_person_id,
-            account_id=self._account_id,
-            account_key=self._account_key,
+            result=result,
+            encrypted_person_id=encrypted_person_id,
+            account_id=account_id,
+            account_key=account_key,
         )
+        if error:
+            return self._credential_form(reauth=False, error=error)
+
+        await self.async_set_unique_id(_account_unique_id(account_id))
+        self._abort_if_unique_id_configured()
         billing_ids = await _async_discover_billing_ids(
             self.hass,
-            token=self._token,
-            encrypted_person_id=self._encrypted_person_id,
-            account_id=self._account_id,
-            account_key=self._account_key,
-            token_expires_at=self._token_expires_at,
+            token=result.access_token,
+            encrypted_person_id=encrypted_person_id,
+            account_id=account_id,
+            account_key=account_key,
+            token_expires_at=result.expires_at,
         )
-        await self.async_set_unique_id(_account_unique_id(self._account_id))
-        self._abort_if_unique_id_configured()
-        return self._create_entry(billing_ids=billing_ids)
-
-    def _create_entry(self, *, billing_ids: dict[str, str] | None = None) -> FlowResult:
-        assert self._account_id is not None
-        assert self._account_key is not None
-        assert self._email is not None
         data: dict[str, Any] = {
             CONF_AUTH_MODE: AUTH_MODE_CREDENTIAL,
-            CONF_ACCOUNT_ID: self._account_id,
-            CONF_ACCOUNT_KEY: self._account_key,
-            CONF_ENCRYPTED_PERSON_ID: self._encrypted_person_id,
-            CONF_BEARER_TOKEN: self._token,
-            CONF_EMAIL: self._email,
+            CONF_ACCOUNT_ID: account_id,
+            CONF_ACCOUNT_KEY: account_key,
+            CONF_ENCRYPTED_PERSON_ID: encrypted_person_id,
+            CONF_BEARER_TOKEN: result.access_token,
+            CONF_EMAIL: email,
+            CONF_REFRESH_CREDENTIAL: result.refresh_credential,
+            **billing_ids,
         }
-        if self._token_expires_at is not None:
-            data[CONF_TOKEN_EXPIRES_AT] = self._token_expires_at.isoformat()
-        if self._refresh_credential:
-            data[CONF_REFRESH_CREDENTIAL] = self._refresh_credential
-        if self._password:
-            # Keep password as fallback when Cognito refresh expires/fails.
-            data[CONF_PASSWORD] = self._password
-        if billing_ids:
-            data.update(billing_ids)
+        if result.device_key:
+            data[CONF_DEVICE_KEY] = result.device_key
+        if result.expires_at is not None:
+            data[CONF_TOKEN_EXPIRES_AT] = result.expires_at.isoformat()
 
-        return self.async_create_entry(
-            title=pge_display_name(self._account_id),
-            data=data,
-        )
+        return self.async_create_entry(title=pge_display_name(account_id), data=data)
+
+    async def _async_finish_reauth(self, email: str, result: portal_auth.PortalAuthResult) -> ConfigFlowResult:
+        entry = self._get_reauth_entry()
+        update_data = await _async_prepare_credential_update(self.hass, entry, email=email, result=result)
+        if isinstance(update_data, str):
+            return self._credential_form(reauth=True, error=update_data)
+        self.hass.config_entries.async_update_entry(entry, data=update_data)
+        await self.hass.config_entries.async_reload(entry.entry_id)
+        return self.async_abort(reason="reauth_successful")
 
 
 class OptionalNumberSelector(NumberSelector):
@@ -736,13 +855,16 @@ def _panel_options_schema(settings: PanelSettings) -> vol.Schema:
 class PGEOptionsFlow(config_entries.OptionsFlow):
     """Configure sync settings and optionally update credentials."""
 
-    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+    def __init__(self) -> None:
+        self._sign_in = _InteractiveSignIn()
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         return self.async_show_menu(
             step_id="init",
             menu_options=["settings", "panel", "credentials", "manual_sync"],
         )
 
-    async def async_step_panel(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+    async def async_step_panel(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Integration-wide panel chrome (domain Store; does not touch entry options)."""
         errors: dict[str, str] = {}
         previous = await async_load_panel_settings(self.hass)
@@ -781,7 +903,7 @@ class PGEOptionsFlow(config_entries.OptionsFlow):
             errors=errors,
         )
 
-    async def async_step_manual_sync(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+    async def async_step_manual_sync(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         # Imported here only to break package↔config_flow import cycles at module load.
         import custom_components.pge_energy as pge_pkg
 
@@ -856,7 +978,7 @@ class PGEOptionsFlow(config_entries.OptionsFlow):
             description_placeholders={"link": link},
         )
 
-    async def async_step_settings(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+    async def async_step_settings(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
             mode = str(user_input[CONF_HISTORY_MODE])
@@ -920,72 +1042,48 @@ class PGEOptionsFlow(config_entries.OptionsFlow):
             errors=errors,
         )
 
-    async def async_step_credentials(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        errors: dict[str, str] = {}
+    async def async_step_credentials(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if user_input is None:
+            return self._credentials_form()
+
+        email = user_input[CONF_EMAIL]
+        result = await self._sign_in.async_login(email=email, password=user_input[CONF_PASSWORD])
+        if result is None:
+            return await self.async_step_sms_code()
+        if isinstance(result, str):
+            return self._credentials_form(error=result)
+        return await self._async_finish_credentials(email, result)
+
+    async def async_step_sms_code(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        pending = self._sign_in.pending
+        result = await self._sign_in.async_submit_code(user_input)
+        if self._sign_in.pending is not None:
+            return self.async_show_form(
+                step_id="sms_code",
+                data_schema=_SMS_CODE_SCHEMA,
+                errors=_form_errors(result if isinstance(result, str) else None),
+            )
+        if pending is None:
+            return self._credentials_form(error="sms_code_expired")
+        if result is None or isinstance(result, str):
+            return self._credentials_form(error=result)
+        return await self._async_finish_credentials(pending.email, result)
+
+    async def _async_finish_credentials(self, email: str, result: portal_auth.PortalAuthResult) -> ConfigFlowResult:
+        entry = self.config_entry
+        update_data = await _async_prepare_credential_update(self.hass, entry, email=email, result=result)
+        if isinstance(update_data, str):
+            return self._credentials_form(error=update_data)
+
+        account_id = str(entry.data.get(CONF_ACCOUNT_ID, ""))
+        self.hass.config_entries.async_update_entry(entry, data=update_data, title=pge_display_name(account_id))
+        await self.hass.config_entries.async_reload(entry.entry_id)
+        return self.async_abort(reason="credentials_updated")
+
+    def _credentials_form(self, *, error: str | None = None) -> ConfigFlowResult:
         entry = self.config_entry
         account_id = str(entry.data.get(CONF_ACCOUNT_ID, ""))
-        if user_input is not None:
-            try:
-                result = await portal_auth.async_login_or_refresh(
-                    email=user_input[CONF_EMAIL],
-                    password=user_input[CONF_PASSWORD],
-                    refresh_credential=None,
-                )
-            except PGEMfaUnsupportedError:
-                errors["base"] = "mfa_unsupported"
-            except PGECaptchaUnsupportedError:
-                errors["base"] = "captcha_unsupported"
-            except PGEAuthenticationError:
-                errors["base"] = "invalid_auth"
-            except PGEConnectionError:
-                # PGE or Cognito did not answer usefully: not the password (fork issue 102).
-                errors["base"] = "cannot_connect"
-            except PGERateLimitError:
-                # A throttle or a password-attempt lockout: wait, do not retype (fork issue 113).
-                errors["base"] = "rate_limited"
-            except Exception:
-                _LOGGER.exception("Unexpected exception during options credential update")
-                errors["base"] = "unknown"
-            else:
-                update_data = {
-                    **entry.data,
-                    CONF_EMAIL: user_input[CONF_EMAIL],
-                    CONF_BEARER_TOKEN: result.access_token,
-                    CONF_AUTH_MODE: AUTH_MODE_CREDENTIAL,
-                }
-                if result.encrypted_person_id:
-                    update_data[CONF_ENCRYPTED_PERSON_ID] = result.encrypted_person_id
-                if result.expires_at is not None:
-                    update_data[CONF_TOKEN_EXPIRES_AT] = result.expires_at.isoformat()
-                if result.refresh_credential:
-                    update_data[CONF_REFRESH_CREDENTIAL] = result.refresh_credential
-                if user_input.get(CONF_PASSWORD):
-                    # Persist alongside refresh so renew can fall back to password login.
-                    update_data[CONF_PASSWORD] = user_input[CONF_PASSWORD]
-                # PGE just accepted these credentials, so a remembered reject no
-                # longer applies. Explicit False: the entry copy above carries it.
-                update_data[CONF_PASSWORD_REJECTED] = False
-                billing_ids = await _async_discover_billing_ids(
-                    self.hass,
-                    token=result.access_token,
-                    encrypted_person_id=result.encrypted_person_id or update_data.get(CONF_ENCRYPTED_PERSON_ID, ""),
-                    account_id=account_id,
-                    account_key=str(entry.data.get(CONF_ACCOUNT_KEY, "")),
-                    token_expires_at=result.expires_at,
-                )
-                update_data.update(billing_ids)
-                # Never change account_id / account_key / unique_id from options.
-                self.hass.config_entries.async_update_entry(
-                    entry,
-                    data=update_data,
-                    title=pge_display_name(account_id),
-                )
-                await self.hass.config_entries.async_reload(entry.entry_id)
-                return self.async_abort(reason="credentials_updated")
-
         email_default = str(entry.data.get(CONF_EMAIL) or "")
-        password_default = str(entry.data.get(CONF_PASSWORD) or "")
-        password_stored = bool(password_default)
         return self.async_show_form(
             step_id="credentials",
             data_schema=vol.Schema(
@@ -996,18 +1094,9 @@ class PGEOptionsFlow(config_entries.OptionsFlow):
                     vol.Required(CONF_EMAIL, default=email_default): TextSelector(
                         TextSelectorConfig(type=TextSelectorType.EMAIL)
                     ),
-                    # Prefill stored password so the field shows dots and the
-                    # reveal control can show the saved value when toggled.
-                    vol.Required(CONF_PASSWORD, default=password_default): _PASSWORD_SELECTOR,
+                    vol.Required(CONF_PASSWORD): _PASSWORD_SELECTOR,
                 }
             ),
-            description_placeholders={
-                "account_id": account_id,
-                "password_status": (
-                    "Password is saved and pre-filled below (masked). Use the eye icon to reveal or edit it."
-                    if password_stored
-                    else "Enter the PGE account password. After submit it stays saved and will be pre-filled next time."
-                ),
-            },
-            errors=errors,
+            description_placeholders={"account_id": account_id},
+            errors=_form_errors(error),
         )

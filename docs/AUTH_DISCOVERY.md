@@ -4,20 +4,28 @@ Protocol notes for the unofficial Portland General Electric portal login chain u
 
 ## Happy path
 
-1. Cognito `InitiateAuth` with `USER_PASSWORD_AUTH` (public client id from portal bundle).
+1. HA uses `USER_SRP_AUTH` and answers `PASSWORD_VERIFIER` with the canonical pool identity.
+   If Cognito requests SMS, the interactive form collects the code for the pending session. When the result
+   includes `NewDeviceMetadata`, HA calls [ConfirmDevice](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_ConfirmDevice.html)
+   with the Cognito access token, device key and a fresh verifier. It doesn't request trusted-device sign-in.
+   The CLI retains its non-interactive `USER_PASSWORD_AUTH` path.
 2. Exchange Cognito `IdToken` at Apigee `pg-token-implicit-aws/token` → short-lived bearer + `expires_at`. Only on a listed host or the operator pin ([DATA_CONTRACT.md](DATA_CONTRACT.md#endpoint)).
 3. GraphQL account discovery with the Apigee bearer:
    - `getAccountInfo` → encrypted person id + each group's `defaultAccount` number.
    - `getAccountDetailList` (`groupId: ALL_ACCTS`, `accountStatus: ACTIVE`) → full ACTIVE account list for the login, via a minimal document (`totalCount`, `accounts { accountNumber encryptedPersonId }`). Gated on `accountMeta.totalAccounts`: skipped when the group defaults already cover every account (single-account logins avoid the extra round-trip); unknown `totalAccounts` still enumerates.
    - Merge (union, defaults first) so non-default accounts on a shared login are selectable in config flow. Soft-fail transient detail-list errors and keep `getAccountInfo` defaults; MFA/CAPTCHA challenges on the detail-list call fail closed.
    - Token exchange and discovery read a status the same way, whatever the body (fork issue 113). Only HTTP 401 is an auth failure. A 429 is a `PGERateLimitError` with the `Retry-After` delay (default 60 s, cap 300 s), which sets the per-email login cooldown; it is raised after Cognito accepted the password, so it is never a password reject. A 403 or a JSON 4xx is a connection error. None of these opens reauth or fails over. A host failure (no answer, a redirect, a 5xx, a non-JSON body) fails over: in discovery it marks the host failed and repeats the token exchange on the next host, so a bearer only goes to the host that issued it.
-4. Runtime renewal prefers password re-login when stored. When the Cognito password step fails, what happens next depends on the failure. Throttle and lockout, MFA, and CAPTCHA propagate without a second Cognito call. A Cognito HTTP 429 or 403 is read by status, whatever the body (fork issue 125): a 429 is a throttle with the `Retry-After` delay (default 60 s, cap 300 s), and a 403 (an AWS WAF block, as text or `ForbiddenException`) is a `PGEConnectionError`. Neither is retried, tried with the refresh credential, a password reject, or a reauth prompt; the `REFRESH_TOKEN_AUTH` flow reads them the same way. A Cognito outage (HTTP 5xx, read by status whatever the body since fork issue 130; `InternalErrorException`; a non-JSON answer) is a `PGEConnectionError` and propagates without a refresh: the poll keeps its data and opens no reauth, and the forms show `cannot_connect`. The password step is sent again only when the connection could not be opened (DNS, refused, TLS, connect timeout: up to 5 attempts with backoff), because then the password never left; an answer of any status, a timeout, or a dropped connection after the request went out is not retried, because Cognito may have counted the attempt. In the auth manager a login connection error becomes `PGELoginConnectionError`, which stops a backfill, a failed-day retry, a poll's correction loop, and the bill PDF sync instead of a new login per day or bill. A definite password reject falls back to `REFRESH_TOKEN_AUTH` and is remembered (see Rejected password below). Any other refusal by the Cognito password step (a locked or disabled account, a risk block, an unclassified Cognito error) logs one warning with the integration-written cause and falls back to `REFRESH_TOKEN_AUTH` without being remembered, so the password is tried again at the next renewal. A failure after Cognito accepted the password (missing IdToken, Apigee token exchange, account discovery) propagates without a refresh, because a refresh would fail the same way.
-
-MFA / CAPTCHA challenges fail closed at setup and in the options flow (`PGEMfaUnsupportedError` / `PGECaptchaUnsupportedError`). A runtime poll that raises `PGECaptchaUnsupportedError` keeps already downloaded data and does not ask for the password again. That is containment, not CAPTCHA support. A usage 401 whose renewal returns MFA raises `ConfigEntryAuthFailed` and does not use the password soft-fail reauth.
+4. For [device-bound refresh](https://docs.aws.amazon.com/cognito/latest/developerguide/troubleshooting.html#troubleshoot_invalid_refresh_token),
+   HA sends the confirmed `DEVICE_KEY` with `REFRESH_TOKEN` in `REFRESH_TOKEN_AUTH`. An unbound
+   entry sends only its refresh token. A definitive Cognito rejection stops
+   further renewal attempts by that manager. A replacement session requires interactive sign-in. Transient
+   errors do not invalidate the stored session. A runtime challenge never opens an SMS dialog on its own:
+   HA requests reauthentication for MFA, while CAPTCHA stops the attempt without prompting for a password.
+   The CLI remains non-interactive; it can also accept an explicitly supplied password.
 
 ## Rejected password
 
-`PGEPasswordRejectedError` (a subclass of `PGEAuthenticationError`) marks a definite reject: sending the same password again cannot succeed and counts toward Cognito's password lockout. Only the `USER_PASSWORD_AUTH` call raises it, and only for these Cognito answers:
+`PGEPasswordRejectedError` marks a definite rejection of a password or SRP proof, not a failed SMS or renewal:
 
 | Cognito answer | Meaning |
 | --- | --- |
@@ -28,13 +36,15 @@ MFA / CAPTCHA challenges fail closed at setup and in the options flow (`PGEMfaUn
 
 Not a definite reject: `"Password attempts exceeded"` (stays a rate limit), throttle, MFA, CAPTCHA, a pre-authentication hook that reports a locked account (`UserLambdaValidationException` with "lock"), `NotAuthorizedException` for a disabled user or a sign-in blocked by Cognito's risk checks, any other Cognito error, and every failure after Cognito accepted the password. Rate limits, MFA, and CAPTCHA propagate as their own classes. A locked or disabled account, a risk block, and an unclassified Cognito error are plain `PGEAuthenticationError`: with a refresh credential the login continues on it (`password_rejected` stays false, no reauth prompt, data keeps flowing; a pre-authentication hook does not block the refresh flow), and without one the error propagates unchanged and the poll takes the ordinary authentication-failure path. If the refresh credential fails too, the error is a plain `PGEAuthenticationError` that keeps both causes, for example `PGE account appears locked; the refresh credential failed too: PGE refresh credential rejected`. A failure after Cognito accepted the password propagates without a refresh. In the `REFRESH_TOKEN_AUTH` flow `NotAuthorizedException` means the refresh token is invalid and is reported as `PGE refresh credential rejected`, never as a password reject.
 
-What the integration does after a definite reject:
+Home Assistant setup, reauthentication and Update credentials validate the typed password without a
+refresh credential. A wrong password is `invalid_auth`. Entry setup removes any legacy password and
+`password_rejected` flag. The runtime manager uses only the refresh credential and its associated device
+key. It remembers a rejected refresh, keeps the last downloaded data and requests interactive sign-in
+instead of retrying the same revoked session.
 
-- `async_login_or_refresh` calls `on_password_rejected` as soon as Cognito rejects the password, then tries the refresh credential once and returns `password_rejected=True` on the result. The early call matters when the refresh ends in a connection error, a throttle, or a challenge: that error keeps its own type, and the reject is still remembered. Without a refresh credential the reject propagates. If the refresh credential fails too, it raises `PGEPasswordRejectedError` naming both failures, so the reject is never lost.
-- `PGEAuthManager` remembers the reject (`password_rejected` property) and stops sending the stored password: renewals use only the refresh credential, and with none left they raise `PGEPasswordRejectedError` without any network call.
-- The flag is persisted in the config entry data as `password_rejected` (an explicit `true`/`false`, because the entry merge cannot delete a key), so a restart does not send the rejected password again. The coordinator sets `PGEAuthManager.on_password_rejected` to its entry write, so the flag is saved the moment the reject is known, from a poll, a backfill, or a billing request alike. Setup passes it to the manager. The reauth flow and Configure → Update credentials write `false` after PGE accepts the new password, and their reload builds a manager that sends the new password.
-- The coordinator starts the reauth flow once and logs one WARNING naming the cause (entry id prefix only, no email, account number, or secret) while polls continue on the refresh credential. The reauth debounce is not reset by a refresh-credential token while the reject is remembered. When the refresh credential fails too, the poll takes the ordinary authentication-failure path: retained data stays, and the cause is in the log and sync status.
-- The setup, reauth, and Update credentials forms always validate the typed password without a refresh credential, so a wrong password there is still `invalid_auth`, whatever the edited entry remembers.
+The separate noninteractive client path can still be given a password. `async_login_or_refresh` calls
+`on_password_rejected` before trying a supplied refresh credential, so a subsequent network error or
+throttle does not lose the original rejection. `PGEAuthManager` then stops sending the rejected password.
 
 Sanitized DEBUG diagnostics log discovery counts and account-number last-4 digits only (never full numbers, encrypted ids, or tokens).
 

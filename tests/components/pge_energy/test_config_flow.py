@@ -1,9 +1,12 @@
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
+from custom_components.pge_energy import portal_auth
+from custom_components.pge_energy.auth import PGEAuthManager
 from custom_components.pge_energy.config_flow import (
     STEP_USER_DATA_SCHEMA,
     PGEConfigFlow,
@@ -28,8 +31,10 @@ from custom_components.pge_energy.const import (
     CONF_BILL_PDF_ROLLING_COUNT,
     CONF_CAPTURE_GRAPHQL_DIAGNOSTICS,
     CONF_CORRECTION_WINDOW,
+    CONF_DEVICE_KEY,
     CONF_DOWNLOAD_BILL_PDFS,
     CONF_EMAIL,
+    CONF_ENCRYPTED_PERSON_ID,
     CONF_HISTORY_MODE,
     CONF_HISTORY_START_DATE,
     CONF_HOURLY_BACKFILL_DAYS,
@@ -38,8 +43,10 @@ from custom_components.pge_energy.const import (
     CONF_INCLUDE_DIAGNOSTICS,
     CONF_MANUAL_SYNC_ACTION,
     CONF_PASSWORD,
+    CONF_PASSWORD_REJECTED,
     CONF_POLLING_INTERVAL,
     CONF_POLLING_INTERVAL_UNIT,
+    CONF_REFRESH_CREDENTIAL,
     CONF_SYNC_LOCAL_TIME,
     CONF_TOD_RATE_BASIC_SERVICE,
     CONF_TOD_RATE_MID_PEAK,
@@ -51,18 +58,17 @@ from custom_components.pge_energy.const import (
     PollingIntervalUnit,
 )
 from custom_components.pge_energy.coordinator import PGECoordinator
-from custom_components.pge_energy.exceptions import PGEAuthenticationError
-from custom_components.pge_energy.portal_auth import PortalAuthResult
+from custom_components.pge_energy.exceptions import PGEAuthenticationError, PGEAuthorizationError, PGERateLimitError
+from custom_components.pge_energy.portal_auth import (
+    ExpiredSmsCodeError,
+    InvalidSmsCodeError,
+    PortalAuthResult,
+    SmsMfaRequiredError,
+)
 from tests.loaded_entries import add_loaded_entry
 
 
 class TestPGEConfigFlow:
-    def test_flow_init(self):
-        flow = PGEConfigFlow()
-        assert flow._token is None
-        assert flow._encrypted_person_id is None
-        assert flow._account_id is None
-
     @pytest.mark.asyncio
     async def test_validate_usage_success(self):
         mock_hass = MagicMock()
@@ -135,39 +141,6 @@ class TestPGEConfigFlow:
         assert result["step_id"] == "credential"
 
     @pytest.mark.asyncio
-    async def test_credential_setup_uses_provided_account_number(self):
-        flow = PGEConfigFlow()
-        flow.hass = MagicMock()
-        login = PortalAuthResult(
-            access_token="tok",
-            encrypted_person_id="enc",
-            account_ids=["1122334455", "9999999999"],
-            expires_at=None,
-            refresh_credential="refresh",
-        )
-        with (
-            patch(
-                "custom_components.pge_energy.config_flow.portal_auth.async_login_or_refresh",
-                AsyncMock(return_value=login),
-            ),
-            patch.object(
-                flow,
-                "_async_finish_credential_entry",
-                AsyncMock(return_value={"type": "create_entry"}),
-            ) as finish,
-        ):
-            result = await flow.async_step_credential(
-                {
-                    CONF_EMAIL: "user@example.com",
-                    CONF_PASSWORD: "secret",
-                    CONF_ACCOUNT_ID: "1122334455",
-                }
-            )
-        assert result["type"] == "create_entry"
-        assert flow._account_id == "1122334455"
-        finish.assert_awaited_once()
-
-    @pytest.mark.asyncio
     async def test_credential_setup_rejects_unknown_account_number(self):
         flow = PGEConfigFlow()
         flow.hass = MagicMock()
@@ -193,72 +166,28 @@ class TestPGEConfigFlow:
         assert result["errors"]["base"] == "account_not_found"
 
     @pytest.mark.asyncio
-    async def test_credential_setup_accepts_non_default_discovered_account(self):
-        """Issue #20: non-default account on the login resolves when discovery merged it."""
-        flow = PGEConfigFlow()
-        flow.hass = MagicMock()
-        login = PortalAuthResult(
-            access_token="tok",
-            encrypted_person_id="enc",
-            account_ids=["1122334455", "9988776655"],
-            expires_at=None,
-            refresh_credential="refresh",
-        )
-        with (
-            patch(
-                "custom_components.pge_energy.config_flow.portal_auth.async_login_or_refresh",
-                AsyncMock(return_value=login),
-            ),
-            patch.object(
-                flow,
-                "_async_finish_credential_entry",
-                AsyncMock(return_value={"type": "create_entry"}),
-            ) as finish,
+    @pytest.mark.parametrize("device_key", [None, "new-device"])
+    async def test_non_mfa_setup_saves_refresh_for_the_selected_account(self, fake_account_io, device_key):
+        """A non-default account resolves without MFA when PGE issues a refresh credential."""
+        flow, step, _, form_input = _interactive_flow("setup")
+        with patch(
+            "custom_components.pge_energy.config_flow.portal_auth.async_login_or_refresh",
+            AsyncMock(return_value=_successful_login(device_key=device_key)),
         ):
-            result = await flow.async_step_credential(
-                {
-                    CONF_EMAIL: "user@example.com",
-                    CONF_PASSWORD: "secret",
-                    CONF_ACCOUNT_ID: "9988-776-655",
-                }
-            )
+            result = await step(form_input)
+
         assert result["type"] == "create_entry"
-        assert flow._account_id == "9988776655"
-        finish.assert_awaited_once()
-
-    def test_create_credential_entry(self):
-        flow = PGEConfigFlow()
-        flow._token = "test_token"
-        flow._encrypted_person_id = "test_enc"
-        flow._account_id = "test_acct"
-        flow._account_key = "ffffffff00000000"
-        flow._email = "user@example.com"
-        flow._password = "secret"
-        flow._auth_mode = AUTH_MODE_CREDENTIAL
-
-        result = flow._create_entry()
+        assert result["data"][CONF_ACCOUNT_ID] == "1071234567"
         assert result["data"][CONF_AUTH_MODE] == AUTH_MODE_CREDENTIAL
-        assert result["data"][CONF_EMAIL] == "user@example.com"
-        assert result["data"][CONF_PASSWORD] == "secret"
-        assert result["data"][CONF_BEARER_TOKEN] == "test_token"
-        assert result["data"][CONF_ACCOUNT_ID] == "test_acct"
-
-    def test_create_credential_entry_keeps_password_with_refresh(self):
-        from custom_components.pge_energy.const import CONF_REFRESH_CREDENTIAL
-
-        flow = PGEConfigFlow()
-        flow._token = "test_token"
-        flow._encrypted_person_id = "test_enc"
-        flow._account_id = "test_acct"
-        flow._account_key = "ffffffff00000000"
-        flow._email = "user@example.com"
-        flow._password = "secret"
-        flow._refresh_credential = "durable-refresh"
-        flow._auth_mode = AUTH_MODE_CREDENTIAL
-
-        result = flow._create_entry()
+        assert result["data"][CONF_EMAIL] == form_input[CONF_EMAIL]
+        assert result["data"][CONF_BEARER_TOKEN] == "new-token"
         assert result["data"][CONF_REFRESH_CREDENTIAL] == "durable-refresh"
-        assert result["data"][CONF_PASSWORD] == "secret"
+        if device_key is None:
+            assert CONF_DEVICE_KEY not in result["data"]
+        else:
+            assert result["data"][CONF_DEVICE_KEY] == device_key
+        assert CONF_PASSWORD not in result["data"]
+        flow.async_set_unique_id.assert_awaited_once_with("pge_account_1071234567")
 
 
 class TestPGEOptionsFlow:
@@ -839,57 +768,313 @@ class TestPGEOptionsFlow:
         assert result["type"] == "form"
         assert result["step_id"] == "credentials"
         assert result["description_placeholders"]["account_id"] == "1071234567"
-        assert "saved and pre-filled" in result["description_placeholders"]["password_status"]
-        flat_keys = {getattr(field, "schema", field) for field in result["data_schema"].schema}
-        assert CONF_ACCOUNT_ID in flat_keys
-        assert CONF_EMAIL in flat_keys
-        assert CONF_PASSWORD in flat_keys
-        # Stored password is the form default so the UI can mask/reveal it.
-        password_marker = next(
-            field for field in result["data_schema"].schema if getattr(field, "schema", field) == CONF_PASSWORD
-        )
-        assert password_marker.default() == "saved-secret"
+        account_marker = next(field for field in result["data_schema"].schema if field == CONF_ACCOUNT_ID)
+        assert result["data_schema"].schema[account_marker].config["read_only"]
+        password_marker = next(field for field in result["data_schema"].schema if field == CONF_PASSWORD)
+        assert not callable(password_marker.default)
+        assert "saved-secret" not in repr(result)
 
-    @pytest.mark.asyncio
-    async def test_options_credentials_persists_password_with_refresh(self):
-        from custom_components.pge_energy.const import CONF_REFRESH_CREDENTIAL
-        from custom_components.pge_energy.portal_auth import PortalAuthResult
 
+def _interactive_flow(kind):
+    entry = MagicMock()
+    entry.entry_id = "entry1"
+    entry.options = {CONF_POLLING_INTERVAL: 4}
+    entry.data = {
+        CONF_ACCOUNT_ID: "1071234567",
+        CONF_ACCOUNT_KEY: "abcd1234abcd1234",
+        CONF_EMAIL: "old@example.com",
+        CONF_PASSWORD: "old-password",
+        CONF_PASSWORD_REJECTED: True,
+        CONF_REFRESH_CREDENTIAL: "old-refresh",
+        CONF_DEVICE_KEY: "old-device",
+    }
+    form_input = {CONF_EMAIL: "user@example.com", CONF_PASSWORD: "typed-password"}
+    if kind == "options":
         flow = PGEOptionsFlow()
-        entry = MagicMock()
-        entry.entry_id = "entry1"
-        entry.options = {}
-        entry.data = {
-            CONF_ACCOUNT_ID: "1071234567",
-            CONF_EMAIL: "user@example.com",
-            CONF_ACCOUNT_KEY: "abcd1234abcd1234",
-        }
-        flow.hass = MagicMock()
-        flow.hass.config_entries.async_update_entry = MagicMock()
-        flow.hass.config_entries.async_reload = AsyncMock()
-        flow.handler = "entry1"
-        flow.hass.config_entries.async_get_known_entry = MagicMock(return_value=entry)
+        flow.handler = entry.entry_id
+        credentials = flow.async_step_credentials
+        # Even submitted account numbers that differ from the read-only form cannot switch entries.
+        form_input[CONF_ACCOUNT_ID] = "5551234567"
+    else:
+        flow = PGEConfigFlow()
+        flow.context = {"source": "user"}
+        if kind == "reauth":
+            flow.context = {"source": "reauth", "entry_id": entry.entry_id}
+            credentials = flow.async_step_reauth_credential
+        else:
+            flow.async_set_unique_id = AsyncMock()
+            flow._abort_if_unique_id_configured = MagicMock()
+            credentials = flow.async_step_credential
+            form_input[CONF_ACCOUNT_ID] = "107-123-4567"
 
-        login = PortalAuthResult(
-            access_token="new-token",
-            encrypted_person_id="enc",
-            account_ids=["1071234567"],
-            expires_at=None,
-            refresh_credential="durable-refresh",
-        )
-        with patch(
-            "custom_components.pge_energy.config_flow.portal_auth.async_login_or_refresh",
-            AsyncMock(return_value=login),
-        ):
-            result = await flow.async_step_credentials(
-                {
-                    CONF_ACCOUNT_ID: "1071234567",
-                    CONF_EMAIL: "user@example.com",
-                    CONF_PASSWORD: "secret",
-                }
-            )
+    flow.flow_id = "credential-flow"
+    flow.hass = MagicMock()
+    flow.hass.data = {}
+    flow.hass.config_entries.async_get_known_entry.return_value = entry
+    flow.hass.config_entries.async_reload = AsyncMock()
+    return flow, credentials, entry, form_input
+
+
+def _successful_login(*, refresh_credential="durable-refresh", account_ids=None, device_key=None):
+    return PortalAuthResult(
+        access_token="new-token",
+        encrypted_person_id="enc",
+        account_ids=["5551234567", "1071234567"] if account_ids is None else account_ids,
+        expires_at=None,
+        refresh_credential=refresh_credential,
+        device_key=device_key,
+    )
+
+
+@pytest.fixture
+def fake_account_io():
+    with (
+        patch("custom_components.pge_energy.config_flow._validate_usage_for_account", AsyncMock()) as validate_usage,
+        patch("custom_components.pge_energy.config_flow._async_discover_billing_ids", AsyncMock(return_value={})),
+    ):
+        yield validate_usage
+
+
+async def test_overlapping_sign_ins_send_one_text():
+    flow, step, _, form_input = _interactive_flow("setup")
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def login_once(**kwargs):
+        started.set()
+        await resume.wait()
+        raise SmsMfaRequiredError(username="user", session="pending")
+
+    with patch.object(portal_auth, "async_login_or_refresh", side_effect=login_once) as login:
+        first = asyncio.create_task(step(form_input))
+        await started.wait()
+        try:
+            assert (await step(form_input))["errors"] == {"base": "sign_in_pending"}
+        finally:
+            resume.set()
+        assert (await first)["step_id"] == "sms_code"
+        login.assert_awaited_once()
+
+
+async def test_unsent_code_can_be_resubmitted_without_another_text(fake_account_io):
+    flow, step, _, form_input = _interactive_flow("setup")
+    challenge = SmsMfaRequiredError(username="user", session="pending")
+    with (
+        patch.object(portal_auth, "async_login_or_refresh", side_effect=challenge) as login,
+        patch.object(
+            portal_auth,
+            "async_submit_sms_code",
+            side_effect=[portal_auth._NotSentError("offline"), _successful_login()],
+        ),
+    ):
+        await step(form_input)
+        retry = await flow.async_step_sms_code({"code": "012345"})
+        assert retry["step_id"] == "sms_code"
+        assert retry["errors"] == {"base": "cannot_connect"}
+        assert (await flow.async_step_sms_code({"code": "012345"}))["type"] == "create_entry"
+        login.assert_awaited_once()
+
+
+@pytest.mark.parametrize("kind", ["setup", "reauth", "options"])
+async def test_empty_discovery_and_empty_usage_do_not_prove_account_access(kind, fake_account_io):
+    flow, step, _, form_input = _interactive_flow(kind)
+    fake_account_io.return_value = False
+    with patch.object(portal_auth, "async_login_or_refresh", return_value=_successful_login(account_ids=[])):
+        result = await step(form_input)
+    assert result["errors"] == {"base": "account_not_found"}
+    flow.hass.config_entries.async_update_entry.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["setup", "reauth", "options"])
+async def test_sms_sign_in_retries_mismatch_then_saves_bound_refresh(kind, fake_account_io):
+    flow, step, entry, form_input = _interactive_flow(kind)
+    challenge = SmsMfaRequiredError(username="test-username", session="private-session")
+    login = AsyncMock(side_effect=challenge)
+    submit = AsyncMock(side_effect=[InvalidSmsCodeError("mismatch"), _successful_login(device_key="new-device")])
+    with (
+        patch("custom_components.pge_energy.config_flow.portal_auth.async_login_or_refresh", login),
+        patch("custom_components.pge_energy.config_flow.portal_auth.async_submit_sms_code", submit),
+    ):
+        form = await step(form_input)
+        assert form["type"] == "form"
+        assert form["step_id"] == "sms_code"
+        assert "private-session" not in repr(form)
+        assert "typed-password" not in repr(form)
+        assert challenge.__traceback__ is None
+        assert challenge.__context__ is None
+
+        for invalid_code in (123456, "12345", "１２３４５６", "123456\n"):
+            invalid = await flow.async_step_sms_code({"code": invalid_code})
+            assert invalid["step_id"] == "sms_code"
+            assert invalid["errors"] == {"base": "invalid_sms_code_format"}
+        submit.assert_not_awaited()
+
+        wrong = await flow.async_step_sms_code({"code": "999999"})
+        assert wrong["step_id"] == "sms_code"
+        assert wrong["errors"] == {"base": "invalid_sms_code"}
+        flow.hass.config_entries.async_update_entry.assert_not_called()
+
+        leading_zero_code = form["data_schema"]({"code": "012345"})
+        result = await flow.async_step_sms_code(leading_zero_code)
+
+    login.assert_awaited_once_with(
+        email=form_input[CONF_EMAIL], password=form_input[CONF_PASSWORD], refresh_credential=None, use_srp=True
+    )
+    assert submit.await_args_list == [call(challenge, "999999"), call(challenge, "012345")]
+    if kind == "setup":
+        assert result["type"] == "create_entry"
+        saved = result["data"]
+    else:
         assert result["type"] == "abort"
-        assert result["reason"] == "credentials_updated"
-        update_kwargs = flow.hass.config_entries.async_update_entry.call_args.kwargs
-        assert update_kwargs["data"][CONF_PASSWORD] == "secret"
-        assert update_kwargs["data"][CONF_REFRESH_CREDENTIAL] == "durable-refresh"
+        assert result["reason"] == ("credentials_updated" if kind == "options" else "reauth_successful")
+        update = flow.hass.config_entries.async_update_entry
+        update.assert_called_once()
+        assert update.call_args.args == (entry,)
+        assert "options" not in update.call_args.kwargs
+        assert "unique_id" not in update.call_args.kwargs
+        saved = update.call_args.kwargs["data"]
+        assert saved[CONF_ACCOUNT_KEY] == entry.data[CONF_ACCOUNT_KEY]
+        assert saved[CONF_PASSWORD_REJECTED] is False
+        flow.hass.config_entries.async_reload.assert_awaited_once_with(entry.entry_id)
+    assert saved[CONF_ACCOUNT_ID] == "1071234567"
+    assert saved[CONF_EMAIL] == "user@example.com"
+    assert saved[CONF_REFRESH_CREDENTIAL] == "durable-refresh"
+    assert saved[CONF_DEVICE_KEY] == "new-device"
+    # Even if the exchange omitted expiry, the newly built manager must use the
+    # interactive bearer rather than require a second login before reading usage.
+    manager = PGEAuthManager(
+        token=saved[CONF_BEARER_TOKEN],
+        email=saved[CONF_EMAIL],
+        encrypted_person_id=saved[CONF_ENCRYPTED_PERSON_ID],
+        account_id=saved[CONF_ACCOUNT_ID],
+        hass=flow.hass,
+    )
+    assert await manager.ensure_valid_token() == "new-token"
+    assert CONF_PASSWORD not in saved
+    assert "code" not in saved
+    assert "session" not in saved
+    assert not any(secret in repr(saved) for secret in ("typed-password", "private-session", "test-username", "012345"))
+
+
+@pytest.mark.parametrize("kind", ["reauth", "options"])
+async def test_unbound_sign_in_replaces_both_parts_of_old_binding(kind, fake_account_io):
+    flow, step, _, form_input = _interactive_flow(kind)
+    with patch.object(portal_auth, "async_login_or_refresh", return_value=_successful_login()):
+        result = await step(form_input)
+
+    assert result["type"] == "abort"
+    saved = flow.hass.config_entries.async_update_entry.call_args.kwargs["data"]
+    assert saved[CONF_REFRESH_CREDENTIAL] == "durable-refresh"
+    assert CONF_DEVICE_KEY not in saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "credential_step"),
+    [("setup", "credential"), ("reauth", "reauth_credential"), ("options", "credentials")],
+)
+@pytest.mark.parametrize(
+    ("input_data", "provider_error", "form_error"),
+    [
+        ({"use_different_credentials": True}, None, None),
+        ({"code": "012345"}, ExpiredSmsCodeError("expired"), "sms_code_expired"),
+        ({"code": "012345"}, PGERateLimitError("throttled"), "rate_limited"),
+        ({"code": "012345"}, portal_auth.DeviceConfirmationError("private-session"), "device_confirmation_failed"),
+        ({"code": "012345"}, RuntimeError("echoing secret 012345 and private-session"), "unknown"),
+    ],
+    ids=["back", "expired", "throttled", "device-confirmation", "unexpected"],
+)
+async def test_sms_failure_or_back_discards_challenge(
+    kind, credential_step, input_data, provider_error, form_error, caplog
+):
+    flow, step, _, form_input = _interactive_flow(kind)
+    challenge = SmsMfaRequiredError(username="test-username", session="private-session")
+    login = AsyncMock(side_effect=challenge)
+    submit = AsyncMock(side_effect=provider_error)
+    with (
+        patch("custom_components.pge_energy.config_flow.portal_auth.async_login_or_refresh", login),
+        patch("custom_components.pge_energy.config_flow.portal_auth.async_submit_sms_code", submit),
+    ):
+        await step(form_input)
+        back = await flow.async_step_sms_code(input_data)
+        assert back["step_id"] == credential_step
+        assert back["errors"] == ({"base": form_error} if form_error else {})
+        replay = await flow.async_step_sms_code({"code": "012345"})
+        assert replay["step_id"] == credential_step
+        assert replay["errors"] == {"base": "sms_code_expired"}
+
+    login.assert_awaited_once()
+    if provider_error is None:
+        submit.assert_not_awaited()
+    else:
+        submit.assert_awaited_once_with(challenge, "012345")
+    flow.hass.config_entries.async_update_entry.assert_not_called()
+    flow.hass.config_entries.async_reload.assert_not_awaited()
+    assert "012345" not in caplog.text
+    assert "private-session" not in caplog.text
+    assert not [record for record in caplog.records if record.exc_info]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "credential_step"),
+    [("setup", "credential"), ("reauth", "reauth_credential"), ("options", "credentials")],
+)
+@pytest.mark.parametrize("use_sms", [False, True])
+async def test_sign_in_requires_a_refresh_credential(kind, credential_step, use_sms):
+    flow, step, entry, form_input = _interactive_flow(kind)
+    successful_login = _successful_login(refresh_credential=None)
+    challenge = SmsMfaRequiredError(username="test-username", session="private-session")
+    login = AsyncMock(side_effect=challenge) if use_sms else AsyncMock(return_value=successful_login)
+    with (
+        patch("custom_components.pge_energy.config_flow.portal_auth.async_login_or_refresh", login),
+        patch(
+            "custom_components.pge_energy.config_flow.portal_auth.async_submit_sms_code",
+            AsyncMock(return_value=successful_login),
+        ),
+    ):
+        result = await step(form_input)
+        if use_sms:
+            assert result["step_id"] == "sms_code"
+            result = await flow.async_step_sms_code({"code": "012345"})
+
+    assert result["step_id"] == credential_step
+    assert result["errors"] == {"base": "no_refresh_credential"}
+    flow.hass.config_entries.async_update_entry.assert_not_called()
+    flow.hass.config_entries.async_reload.assert_not_awaited()
+    assert entry.data[CONF_REFRESH_CREDENTIAL] == "old-refresh"
+    assert entry.data[CONF_DEVICE_KEY] == "old-device"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "credential_step"), [("reauth", "reauth_credential"), ("options", "credentials")])
+async def test_credential_updates_reject_a_login_for_a_different_account(kind, credential_step):
+    flow, step, _, form_input = _interactive_flow(kind)
+    with patch(
+        "custom_components.pge_energy.config_flow.portal_auth.async_login_or_refresh",
+        AsyncMock(return_value=_successful_login(account_ids=["5551234567"])),
+    ):
+        result = await step(form_input)
+
+    assert result["step_id"] == credential_step
+    assert result["errors"] == {"base": "account_not_found"}
+    flow.hass.config_entries.async_update_entry.assert_not_called()
+    flow.hass.config_entries.async_reload.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["reauth", "options"])
+async def test_empty_discovery_does_not_allow_updating_an_inaccessible_account(kind, fake_account_io):
+    flow, step, entry, form_input = _interactive_flow(kind)
+    fake_account_io.side_effect = PGEAuthorizationError("forbidden")
+    with patch(
+        "custom_components.pge_energy.config_flow.portal_auth.async_login_or_refresh",
+        AsyncMock(return_value=_successful_login(account_ids=[])),
+    ):
+        result = await step(form_input)
+
+    assert result["errors"] == {"base": "account_not_found"}
+    fake_account_io.assert_awaited_once()
+    assert fake_account_io.await_args.kwargs["account_id"] == entry.data[CONF_ACCOUNT_ID]
+    flow.hass.config_entries.async_update_entry.assert_not_called()
+    flow.hass.config_entries.async_reload.assert_not_awaited()

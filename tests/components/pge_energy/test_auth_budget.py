@@ -133,7 +133,7 @@ async def test_consecutive_rejections_open_cooldown_then_allow_one_probe(clock):
         clock.advance(TOKEN_RENEWAL_COOLDOWN_SECONDS / 2)
         with pytest.raises(PGETokenRejectedError):
             await mgr.force_renew(rejected_token=token)
-        # A forced login at the start of a job is paused as well.
+        # An explicit forced login is paused as well.
         with pytest.raises(PGETokenRejectedError):
             await mgr.ensure_valid_token(force=True)
         assert login.await_count == TOKEN_RENEWAL_MAX_UNACCEPTED

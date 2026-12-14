@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import logging
 import time
+from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -38,7 +39,9 @@ from .const import (
     CONF_ACCOUNT_ID,
     CONF_ACCOUNT_KEY,
     CONF_CORRECTION_WINDOW,
+    CONF_DEVICE_KEY,
     CONF_INCLUDE_COST,
+    CONF_REFRESH_CREDENTIAL,
     DEFAULT_CORRECTION_WINDOW,
     DEFAULT_INCLUDE_COST,
     DOMAIN,
@@ -216,6 +219,10 @@ def _parse_store_dt(raw: str | None) -> datetime | None:
         return None
 
 
+def _auth_binding(data: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    return data.get(CONF_REFRESH_CREDENTIAL), data.get(CONF_DEVICE_KEY)
+
+
 class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
     config_entry: ConfigEntry
 
@@ -227,6 +234,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         client: PGEApiClient,
     ) -> None:
         self.entry = entry
+        self._persisted_auth_binding = _auth_binding(entry.data)
         self.auth_manager = auth_manager
         self.client = client
         self.account_key = entry.data.get(CONF_ACCOUNT_KEY) or auth_manager.account_key
@@ -1094,12 +1102,18 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         if self.auth_manager.auth_mode != "credential":
             return
-        merged = {**self.entry.data, **self.auth_manager.persistable_auth_data()}
-        if merged == dict(self.entry.data):
+        saved = self.entry.data
+        if _auth_binding(saved) != self._persisted_auth_binding:
+            # A credential flow saved a new session before unloading this coordinator.
+            # Do not mix this manager's bearer or rotating credentials with it.
+            return
+        merged = {**saved, **self.auth_manager.persistable_auth_data()}
+        if merged == saved:
             return
         # Token fields live in entry data. The update listener reloads only when
         # options change, so this write does not schedule another setup.
         self.hass.config_entries.async_update_entry(self.entry, data=merged)
+        self._persisted_auth_binding = _auth_binding(merged)
 
     def note_cognito_rate_limited(self, until: datetime) -> None:
         """Record a login cooldown (Cognito or PGE API) in the Store; the save runs in the background.
@@ -1464,12 +1478,8 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # oldest days first. Fetch is lock-free; import_lock serializes recorder
         # writes with backfill chunks (never hass.async_block_till_done).
         tracking = self._refresh_job_active
-        backfill_running = self._backfill_in_progress or self._backfill_reserved
         try:
-            # Short-lived bearer: force a fresh login at the start of each poll
-            # unless backfill already holds a live token (avoid extra Cognito load).
-            force_login = self.auth_manager.auth_mode == "credential" and not backfill_running
-            await self.auth_manager.ensure_valid_token(force=force_login)
+            await self.auth_manager.ensure_valid_token()
             self.persist_auth_to_entry()
             if self.auth_manager.password_rejected:
                 # This token came from the refresh credential. Keep the reauth
