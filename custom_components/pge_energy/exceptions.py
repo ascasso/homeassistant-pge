@@ -6,6 +6,10 @@ class PGEAuthenticationError(PGEError):
     pass
 
 
+class PGERefreshRejectedError(PGEAuthenticationError):
+    """The refresh credential is no longer usable. Interactive sign-in is required."""
+
+
 class PGETokenRejectedError(PGEAuthenticationError):
     """PGE rejected a token this process just obtained, or forced renewals are paused.
 
@@ -86,7 +90,7 @@ class PGESchemaError(PGEError):
 
 
 class PGEMfaUnsupportedError(PGEAuthenticationError):
-    """Account requires MFA — unsupported by this integration."""
+    """A challenge requires interactive sign-in or an unsupported verification method."""
 
 
 class PGECaptchaUnsupportedError(PGEAuthenticationError):
