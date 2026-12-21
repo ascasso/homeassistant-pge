@@ -369,7 +369,14 @@ async def _async_check_account_usage(
     encrypted_person_id: str,
     account_id: str,
     account_key: str,
+    require_usage: bool,
 ) -> str | None:
+    """Check the login can read the account's usage.
+
+    ``require_usage``: discovery did not list the account (an empty list, or
+    a reauth whose list lacks it), so only usage data proves access. An
+    answer with no usage then means ``account_not_found``.
+    """
     try:
         has_usage = await _validate_usage_for_account(
             hass,
@@ -378,7 +385,7 @@ async def _async_check_account_usage(
             account_id=account_id,
             account_key=account_key,
         )
-        if not result.account_ids and not has_usage:
+        if require_usage and not has_usage:
             return "account_not_found"
     except PGEAuthorizationError:
         return "account_not_found"
@@ -411,7 +418,7 @@ async def _async_prepare_credential_update(
     code, and the entry then keeps only the device-bound session.
     """
     account_id = str(entry.data.get(CONF_ACCOUNT_ID, ""))
-    if _resolve_discovered_account_id(account_id, result.account_ids) is None:
+    if not _normalize_account_id(account_id):
         return "account_not_found"
     if password is None and not result.refresh_credential:
         return "no_refresh_credential"
@@ -420,14 +427,18 @@ async def _async_prepare_credential_update(
         _note_interactive_login(hass, email, result)
     account_key = str(entry.data.get(CONF_ACCOUNT_KEY, ""))
     encrypted_person_id = result.encrypted_person_id or str(entry.data.get(CONF_ENCRYPTED_PERSON_ID, ""))
-    if not result.account_ids:
-        # Empty discovery can be a soft API failure. Verify access without changing the entry's identity.
+    if _resolve_discovered_account_id(account_id, result.account_ids) is None or not result.account_ids:
+        # Discovery can be partial: when getAccountDetailList soft-fails it
+        # returns only getAccountInfo's group defaults, which can lack a
+        # secondary account, or nothing at all. Verify access with the usage
+        # check instead, without changing the entry's identity.
         error = await _async_check_account_usage(
             hass,
             result=result,
             encrypted_person_id=encrypted_person_id,
             account_id=account_id,
             account_key=account_key,
+            require_usage=True,
         )
         if error:
             return error
@@ -566,6 +577,7 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             encrypted_person_id=encrypted_person_id,
             account_id=account_id,
             account_key=account_key,
+            require_usage=not result.account_ids,
         )
         if error:
             return self._credential_form(reauth=False, error=error)

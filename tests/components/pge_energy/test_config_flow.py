@@ -1109,8 +1109,16 @@ async def test_password_sign_in_without_a_refresh_credential_keeps_the_password(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("kind", "credential_step"), [("reauth", "reauth_credential"), ("options", "credentials")])
-async def test_credential_updates_reject_a_login_for_a_different_account(kind, credential_step):
-    flow, step, _, form_input = _interactive_flow(kind)
+@pytest.mark.parametrize("no_access", [False, PGEAuthorizationError("forbidden")], ids=["no-usage", "forbidden"])
+async def test_credential_updates_reject_a_login_without_access_to_an_unlisted_account(
+    kind, credential_step, no_access, fake_account_io
+):
+    """The entry's account is missing from a non-empty list and the usage check finds no access."""
+    flow, step, entry, form_input = _interactive_flow(kind)
+    if no_access is False:
+        fake_account_io.return_value = False
+    else:
+        fake_account_io.side_effect = no_access
     with patch(
         "custom_components.pge_energy.config_flow.portal_auth.async_login_or_refresh",
         AsyncMock(return_value=_successful_login(account_ids=["5551234567"])),
@@ -1119,8 +1127,45 @@ async def test_credential_updates_reject_a_login_for_a_different_account(kind, c
 
     assert result["step_id"] == credential_step
     assert result["errors"] == {"base": "account_not_found"}
+    fake_account_io.assert_awaited_once()
+    assert fake_account_io.await_args.kwargs["account_id"] == entry.data[CONF_ACCOUNT_ID]
     flow.hass.config_entries.async_update_entry.assert_not_called()
     flow.hass.config_entries.async_reload.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["reauth", "options"])
+async def test_credential_updates_accept_a_secondary_account_missing_from_partial_discovery(kind, fake_account_io):
+    """Review finding 2 on pull request 227: getAccountDetailList soft-failed, so discovery
+    returned only the group default; the secondary account's usage proves access."""
+    flow, step, entry, form_input = _interactive_flow(kind)
+    fake_account_io.return_value = True
+    with patch(
+        "custom_components.pge_energy.config_flow.portal_auth.async_login_or_refresh",
+        AsyncMock(return_value=_successful_login(account_ids=["5551234567"])),
+    ):
+        result = await step(form_input)
+
+    assert result["type"] == "abort"
+    assert result["reason"] == ("credentials_updated" if kind == "options" else "reauth_successful")
+    fake_account_io.assert_awaited_once()
+    assert fake_account_io.await_args.kwargs["account_id"] == entry.data[CONF_ACCOUNT_ID]
+    saved = flow.hass.config_entries.async_update_entry.call_args.kwargs["data"]
+    # The entry keeps its own account and key.
+    assert saved[CONF_ACCOUNT_ID] == "1071234567"
+    assert saved[CONF_ACCOUNT_KEY] == entry.data[CONF_ACCOUNT_KEY]
+
+
+@pytest.mark.asyncio
+async def test_listed_account_needs_no_usage_check(fake_account_io):
+    flow, step, _, form_input = _interactive_flow("reauth")
+    with patch(
+        "custom_components.pge_energy.config_flow.portal_auth.async_login_or_refresh",
+        AsyncMock(return_value=_successful_login()),
+    ):
+        result = await step(form_input)
+    assert result["reason"] == "reauth_successful"
+    fake_account_io.assert_not_awaited()
 
 
 @pytest.mark.asyncio
