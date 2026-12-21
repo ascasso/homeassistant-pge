@@ -5,11 +5,13 @@ import dataclasses
 import logging
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
+import custom_components.pge_energy as pge
 from custom_components.pge_energy import store as store_mod
 from custom_components.pge_energy.alert_state import AlertState, FailureStreak
 from custom_components.pge_energy.billing_models import BillingFreshness, TodSavingsSummary, TodSummarySnapshot
@@ -26,6 +28,7 @@ from custom_components.pge_energy.models import SyncProgressSnapshot, UsageInter
 from custom_components.pge_energy.statistics import ImportBaselineResult
 from custom_components.pge_energy.store import ImportStoreData
 from custom_components.pge_energy.time_util import local_day_bounds, today_local
+from tests.loaded_entries import add_loaded_entry
 
 
 def _full_day_intervals(day: date, account_key: str = "key") -> list[UsageInterval]:
@@ -939,6 +942,43 @@ async def test_old_failure_survives_recorder_refusal_and_waits_while_backfill_ru
     assert iso not in coord.import_store.completed_local_dates
     assert data["failed_days"] == []
     assert coord.import_store.unresolved_dates() == {iso}
+
+
+@pytest.mark.asyncio
+async def test_manual_retry_recorder_failure_on_waiting_yesterday_stays_a_failure():
+    """PGE now serves the whole day but the import fails: the day is a failure, not waiting."""
+    coord = _make_coordinator()
+    coord.entry.options = {}
+    coord.async_save_store = AsyncMock()
+    yesterday = today_local() - timedelta(days=1)
+    iso = yesterday.isoformat()
+    coord.import_store.record_failure(iso, awaiting=True)
+    coord._sync_progress = SyncProgressSnapshot(status="failed", error=f"failed_days={iso}")
+    coord._last_api_error = f"failed_days={iso}"
+
+    async def fetch(start, end, resolution=UsageResolution.HOURLY):
+        return UsageResponse(UsageResolution.HOURLY, _full_day_intervals(start.date()), None, None, None, None)
+
+    coord.async_get_usage_with_auth_retry = fetch
+    handlers = {}
+    with patch(
+        "custom_components.pge_energy.async_register_admin_service",
+        side_effect=lambda _hass, _domain, name, handler, _schema: handlers.setdefault(name, handler),
+    ):
+        pge._async_setup_services(coord.hass)
+    add_loaded_entry(coord.hass, coord)
+    with patch(
+        "custom_components.pge_energy.backfill.async_import_with_baseline",
+        AsyncMock(side_effect=RuntimeError("recorder write failed")),
+    ):
+        await handlers["retry_failed_ranges"](SimpleNamespace(data={"entry_id": coord.entry.entry_id}))
+
+    assert coord.import_store.pending_publication is None
+    assert coord.import_store.unresolved_dates() == {iso}
+    assert coord.day_failure_counts() == (1, 0)
+    assert iso not in coord.import_store.completed_local_dates
+    assert coord.sync_progress.status == "failed"
+    assert coord.freshness.last_api_error == f"failed_days={iso}"
 
 
 @pytest.mark.asyncio

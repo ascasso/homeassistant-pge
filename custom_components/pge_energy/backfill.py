@@ -535,6 +535,11 @@ async def async_retry_failed_ranges(
         if attempt.outcome is ImportOutcome.OK:
             continue
         # Every other outcome stops: the day stays failed for a later retry.
+        # PGE served the day, so it is no longer waiting for publication: clear
+        # the marker, or a recorder failure on yesterday would count as no
+        # failure at all and the service would report the sync complete.
+        if iso in store.failed_local_dates:
+            store.record_failure(iso)
         if attempt.outcome is ImportOutcome.RECOVERY_PENDING:
             await coordinator.async_repair_dirty_if_needed()
         elif attempt.outcome is ImportOutcome.FATAL:
