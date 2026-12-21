@@ -401,15 +401,19 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """True while a manual refresh or history backfill is running."""
         return self._refresh_job_active or self.backfill_in_progress
 
-    def day_failure_counts(self) -> tuple[int, int]:
-        """Return current correction failures and older gaps, independent of the hourly retry depth."""
+    def _split_failed_dates(self) -> tuple[list[str], list[str]]:
+        """Unresolved dates in the correction window, and older gaps, each sorted."""
         if not self._import_store.failed_local_dates:
-            return 0, 0
-        dates = self._import_store.unresolved_dates()
+            return [], []
         first = datetime.now(UTC) - timedelta(days=self.correction_window_days)
         cutoff = first.astimezone(PGE_TZ).date().isoformat()
-        historical = sum(iso < cutoff for iso in dates)
-        return len(dates) - historical, historical
+        dates = sorted(self._import_store.unresolved_dates())
+        return [iso for iso in dates if iso >= cutoff], [iso for iso in dates if iso < cutoff]
+
+    def day_failure_counts(self) -> tuple[int, int]:
+        """Return current correction failures and older gaps, independent of the hourly retry depth."""
+        current, historical = self._split_failed_dates()
+        return len(current), len(historical)
 
     @property
     def failed_ranges(self) -> list[tuple[datetime, datetime]]:
@@ -1733,6 +1737,11 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 reason=ALERT_REASON_API,
             )
 
+        # Every path from here reaches the poll's final return. Stamp the check
+        # before the job is marked done, so the panel gets one message with the
+        # new status and the new poll time, and redraws its charts once.
+        if not self.retired:
+            self.last_poll_at = datetime.now(UTC)
         if failed_days:
             # Partial success: keep structured failures, do not claim clean poll.
             self._last_api_error = f"failed_days={','.join(failed_days)}"
@@ -1761,8 +1770,6 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # The only return of a poll that ran and was not a soft-fail, a
         # partial one with failed days included: it ends the usage alert
         # streak (fork issue 202).
-        if not self.retired:
-            self.last_poll_at = datetime.now(UTC)
         self.alerts.note_poll_succeeded()
         return {
             "intervals": all_intervals,
@@ -1772,6 +1779,30 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "acct_type": acct_type,
             "failed_days": failed_days,
         }
+
+    async def async_settle_retry_day_errors(self) -> None:
+        """After a manual retry: report the current failures it left, as a poll does, or clear the resolved ones.
+
+        A retry that left a day failed (a recorder failure on a day PGE now
+        serves whole, say) must not leave a ``complete`` status with no error.
+        A login or API error recorded meanwhile, a running job, and another
+        job's own failure are kept as they are.
+        """
+        current, _ = self._split_failed_dates()
+        if not current:
+            await self.async_clear_resolved_day_errors()
+            return
+        if self._last_api_error and not self._last_api_error.startswith("failed_days="):
+            return
+        self._last_api_error = f"failed_days={','.join(current)}"
+        status = self._sync_progress.status
+        if status in (SYNC_STATUS_BACKFILLING, SYNC_STATUS_REFRESHING):
+            return
+        if status == SYNC_STATUS_FAILED and not failed_only_for_days(self._sync_progress):
+            return
+        self.update_sync_progress(message="Retry done")
+        self.fail_sync_job(self._last_api_error)
+        await self.async_persist_sync_progress()
 
     async def async_clear_resolved_day_errors(self) -> None:
         """A retry can repair a failed correction, but must not dismiss an unrelated job or login error."""

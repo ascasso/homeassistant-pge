@@ -36,7 +36,9 @@
   the same Pacific boundary the poll uses, not the hourly history limit. Keep legacy dates retryable and never clear one
   simply because its hours are already in recorder. A backfill job drops the failure record only of a day it fetched and
   completed: a day already complete at the job's start is skipped, and keeps its record when a later correction fetch
-  of it failed. See [the poll contract](docs/DATA_CONTRACT.md#home-assistant-consumption-of-this-contract).
+  of it failed; a retry of such a day that gets an incomplete answer drops the record and keeps the stored day. A manual
+  retry that leaves a current date failed reports it like a poll (`async_settle_retry_day_errors`), so the status is
+  never `complete` with a failed day and no error. See [the poll contract](docs/DATA_CONTRACT.md#home-assistant-consumption-of-this-contract).
 
 - This repo (`homeassistant-pge`) is a Home Assistant custom integration under `custom_components/pge_energy` (PGE Energy / Portland General Electric), prepped for public HACS distribution.
 - Local live HA for browser UAT is started with `./scripts/start.sh` (via `scripts/dev_ha_live_server.py`) at `http://127.0.0.1:8123`; stop with `./scripts/stop.sh`; run dirs live under `outputs/ha_live/` (gitignored). On bare `./scripts/start.sh` HA (no Supervisor), `homeassistant.restart` from the UI can kill the process without bringing it back—use `./scripts/stop.sh` then `./scripts/start.sh`.

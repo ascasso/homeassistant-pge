@@ -588,7 +588,7 @@ def _async_setup_services(hass: HomeAssistant) -> None:
             return
         await async_retry_failed_ranges(hass, coordinator)
         if not coordinator.retired:
-            await coordinator.async_clear_resolved_day_errors()
+            await coordinator.async_settle_retry_day_errors()
             await coordinator.async_save_store(critical=False)
             coordinator.async_update_listeners()
 

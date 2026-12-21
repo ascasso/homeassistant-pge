@@ -516,6 +516,17 @@ async def async_retry_failed_ranges(
         clipped = clip_hourly_to_local_day(day, intervals or [])
         ok_complete, reason = validate_hourly_day(day, clipped, clip_boundary=False)
         if intervals is None or is_invalid_closed_day(ok_complete, reason):
+            if intervals is not None and iso in store.completed_local_dates and iso in store.failed_local_dates:
+                # A day imported whole whose later correction fetch failed. PGE
+                # now answers with less than the stored day, so there is nothing
+                # to repair: the day keeps its earlier data and leaves the retry
+                # list. A backfill skips a completed day, so nothing else would
+                # ever clear this record.
+                store.failed_local_dates.remove(iso)
+                if store.pending_publication_date == iso:
+                    store.pending_publication_date = None
+                _LOGGER.debug("Retry day %s kept its earlier complete import (%s)", iso, reason)
+                continue
             if iso in store.failed_local_dates:
                 waiting = intervals is not None and awaiting_publication(day, reason)
                 store.record_failure(iso, awaiting=waiting)

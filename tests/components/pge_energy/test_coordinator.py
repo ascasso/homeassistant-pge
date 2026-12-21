@@ -12,6 +12,7 @@ import pytest
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
 import custom_components.pge_energy as pge
+from custom_components.pge_energy import backfill as backfill_mod
 from custom_components.pge_energy import store as store_mod
 from custom_components.pge_energy.alert_state import AlertState, FailureStreak
 from custom_components.pge_energy.billing_models import BillingFreshness, TodSavingsSummary, TodSummarySnapshot
@@ -944,6 +945,16 @@ async def test_old_failure_survives_recorder_refusal_and_waits_while_backfill_ru
     assert coord.import_store.unresolved_dates() == {iso}
 
 
+def _capture_services(hass) -> dict:
+    handlers: dict = {}
+    with patch(
+        "custom_components.pge_energy.async_register_admin_service",
+        side_effect=lambda _hass, _domain, name, handler, _schema: handlers.setdefault(name, handler),
+    ):
+        pge._async_setup_services(hass)
+    return handlers
+
+
 @pytest.mark.asyncio
 async def test_manual_retry_recorder_failure_on_waiting_yesterday_stays_a_failure():
     """PGE now serves the whole day but the import fails: the day is a failure, not waiting."""
@@ -952,20 +963,16 @@ async def test_manual_retry_recorder_failure_on_waiting_yesterday_stays_a_failur
     coord.async_save_store = AsyncMock()
     yesterday = today_local() - timedelta(days=1)
     iso = yesterday.isoformat()
+    # What a poll leaves while yesterday waits for PGE: a complete job and no error.
     coord.import_store.record_failure(iso, awaiting=True)
-    coord._sync_progress = SyncProgressSnapshot(status="failed", error=f"failed_days={iso}")
-    coord._last_api_error = f"failed_days={iso}"
+    coord._sync_progress = SyncProgressSnapshot(status="complete", message="Refresh done")
+    assert coord.freshness.last_api_error is None
 
     async def fetch(start, end, resolution=UsageResolution.HOURLY):
         return UsageResponse(UsageResolution.HOURLY, _full_day_intervals(start.date()), None, None, None, None)
 
     coord.async_get_usage_with_auth_retry = fetch
-    handlers = {}
-    with patch(
-        "custom_components.pge_energy.async_register_admin_service",
-        side_effect=lambda _hass, _domain, name, handler, _schema: handlers.setdefault(name, handler),
-    ):
-        pge._async_setup_services(coord.hass)
+    handlers = _capture_services(coord.hass)
     add_loaded_entry(coord.hass, coord)
     with patch(
         "custom_components.pge_energy.backfill.async_import_with_baseline",
@@ -978,7 +985,97 @@ async def test_manual_retry_recorder_failure_on_waiting_yesterday_stays_a_failur
     assert coord.day_failure_counts() == (1, 0)
     assert iso not in coord.import_store.completed_local_dates
     assert coord.sync_progress.status == "failed"
+    assert coord.sync_progress.error == f"failed_days={iso}"
     assert coord.freshness.last_api_error == f"failed_days={iso}"
+
+    # A later poll that completes the day clears the failure the retry reported.
+    coord.import_store.failed_local_dates.clear()
+    await coord.async_clear_resolved_day_errors()
+    assert coord.sync_progress.status == "complete"
+    assert coord.freshness.last_api_error is None
+
+
+@pytest.mark.asyncio
+async def test_manual_retry_keeps_a_login_error_and_another_jobs_failure():
+    coord = _make_coordinator()
+    coord.async_save_store = AsyncMock()
+    iso = (today_local() - timedelta(days=1)).isoformat()
+    coord.import_store.record_failure(iso)
+    coord._sync_progress = SyncProgressSnapshot(status="failed", error="Backfill could not start: login failed")
+    coord._last_api_error = "Authentication failed: refresh refused [PGEAuthenticationError]"
+    await coord.async_settle_retry_day_errors()
+    assert coord.freshness.last_api_error.startswith("Authentication failed")
+    assert coord.sync_progress.error == "Backfill could not start: login failed"
+
+    coord._last_api_error = None
+    await coord.async_settle_retry_day_errors()
+    assert coord.freshness.last_api_error == f"failed_days={iso}"
+    assert coord.sync_progress.error == "Backfill could not start: login failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["gap", "transport"])
+async def test_retry_of_a_completed_day_keeps_its_data(answer):
+    """A day imported whole and failed by a later correction fetch leaves the list when PGE serves less."""
+    coord = _make_coordinator()
+    coord.entry.options = {}
+    old = today_local() - timedelta(days=20)
+    iso = old.isoformat()
+    coord.import_store.completed_local_dates = [iso]
+    coord.import_store.failed_local_dates = [iso]
+
+    async def fetch(start, end, resolution=UsageResolution.HOURLY):
+        if answer == "transport":
+            raise PGEConnectionError("timeout")
+        return UsageResponse(UsageResolution.HOURLY, _full_day_intervals(old)[:5], None, None, None, None)
+
+    coord.async_get_usage_with_auth_retry = fetch
+    recorder = AsyncMock(return_value=ImportBaselineResult(24))
+    with patch("custom_components.pge_energy.backfill.async_import_with_baseline", recorder):
+        await backfill_mod.async_retry_failed_ranges(coord.hass, coord)
+
+    recorder.assert_not_awaited()
+    assert coord.import_store.completed_local_dates == [iso]
+    # A transport failure says nothing about the day: it stays on the list for a later retry.
+    assert coord.import_store.failed_local_dates == ([iso] if answer == "transport" else [])
+
+
+@pytest.mark.asyncio
+async def test_tracked_poll_marks_the_job_done_with_the_new_poll_time():
+    """One message carries the finished job and the new poll time, so the panel redraws once."""
+    coord = _make_coordinator()
+    coord.async_save_store = AsyncMock()
+    coord.async_refresh_lifetime_totals = AsyncMock()
+    coord._refresh_job_active = True
+    before = datetime.now(UTC) - timedelta(hours=4)
+    coord.last_poll_at = before
+    today = today_local()
+
+    async def fetch(start, end, resolution=UsageResolution.HOURLY):
+        rows = _full_day_intervals(start.date()) if start.date() < today else []
+        return UsageResponse(UsageResolution.HOURLY, rows, None, None, None, None)
+
+    coord.async_get_usage_with_auth_retry = fetch
+    seen = []
+    real_complete = coord.complete_sync_job
+
+    def complete(**kwargs):
+        seen.append(coord.last_poll_at)
+        real_complete(**kwargs)
+
+    coord.complete_sync_job = complete
+    with (
+        patch(
+            "custom_components.pge_energy.coordinator.async_import_with_baseline",
+            AsyncMock(return_value=ImportBaselineResult(48)),
+        ),
+        patch("custom_components.pge_energy.coordinator.async_run_billing_sync", AsyncMock()),
+    ):
+        await coord._async_update_data()
+
+    assert len(seen) == 1
+    assert seen[0] > before
+    assert coord.last_poll_at == seen[0]
 
 
 @pytest.mark.asyncio
