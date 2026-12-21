@@ -36,7 +36,8 @@
   the same Pacific boundary the poll uses, not the hourly history limit. Keep legacy dates retryable and never clear one
   simply because its hours are already in recorder. A backfill job drops the failure record only of a day it fetched and
   completed: a day already complete at the job's start is skipped, and keeps its record when a later correction fetch
-  of it failed; a retry of such a day that gets an incomplete answer drops the record and keeps the stored day. A manual
+  of it failed; a retry of such a day before the correction window that gets an incomplete answer drops the record and
+  keeps the stored day (inside the window the poll decides). A manual
   retry that leaves a current date failed reports it like a poll (`async_settle_retry_day_errors`), so the status is
   never `complete` with a failed day and no error. See [the poll contract](docs/DATA_CONTRACT.md#home-assistant-consumption-of-this-contract).
 

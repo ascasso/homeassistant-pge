@@ -401,12 +401,16 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """True while a manual refresh or history backfill is running."""
         return self._refresh_job_active or self.backfill_in_progress
 
+    def correction_window_first_day(self) -> str:
+        """The first Pacific date (ISO) the poll's correction window re-fetches."""
+        first = datetime.now(UTC) - timedelta(days=self.correction_window_days)
+        return first.astimezone(PGE_TZ).date().isoformat()
+
     def _split_failed_dates(self) -> tuple[list[str], list[str]]:
         """Unresolved dates in the correction window, and older gaps, each sorted."""
         if not self._import_store.failed_local_dates:
             return [], []
-        first = datetime.now(UTC) - timedelta(days=self.correction_window_days)
-        cutoff = first.astimezone(PGE_TZ).date().isoformat()
+        cutoff = self.correction_window_first_day()
         dates = sorted(self._import_store.unresolved_dates())
         return [iso for iso in dates if iso >= cutoff], [iso for iso in dates if iso < cutoff]
 
@@ -1811,9 +1815,27 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         if (self._last_api_error or "").startswith("failed_days="):
             self._last_api_error = None
-        if not historical and failed_only_for_days(self._sync_progress):
-            self.complete_sync_job(message="Refresh done")
-            await self.async_persist_sync_progress()
+        if not failed_only_for_days(self._sync_progress):
+            return
+        if historical and not self._listed_failed_days_resolved():
+            # A job that failed on dates now outside the window stays failed
+            # while they are (``history_only`` on the panel).
+            return
+        self.complete_sync_job(message="Refresh done")
+        await self.async_persist_sync_progress()
+
+    def _listed_failed_days_resolved(self) -> bool:
+        """True when the job's ``failed_days=`` error names only dates that are no longer failing.
+
+        A poll or a manual retry that failed on a current date names it; once a
+        later poll repaired it, older gaps elsewhere are no reason to keep
+        that job failed. A backfill summary names no dates.
+        """
+        error = self._sync_progress.error or ""
+        if not error.startswith("failed_days="):
+            return False
+        listed = {iso for iso in error.removeprefix("failed_days=").split(",") if iso}
+        return bool(listed) and not listed & self._import_store.unresolved_dates()
 
     def update_checkpoint(
         self,

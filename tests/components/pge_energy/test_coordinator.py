@@ -1014,12 +1014,12 @@ async def test_manual_retry_keeps_a_login_error_and_another_jobs_failure():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answer", ["gap", "transport"])
+@pytest.mark.parametrize("answer", ["gap", "transport", "gap_in_window"])
 async def test_retry_of_a_completed_day_keeps_its_data(answer):
     """A day imported whole and failed by a later correction fetch leaves the list when PGE serves less."""
     coord = _make_coordinator()
     coord.entry.options = {}
-    old = today_local() - timedelta(days=20)
+    old = today_local() - timedelta(days=1 if answer == "gap_in_window" else 20)
     iso = old.isoformat()
     coord.import_store.completed_local_dates = [iso]
     coord.import_store.failed_local_dates = [iso]
@@ -1037,7 +1037,8 @@ async def test_retry_of_a_completed_day_keeps_its_data(answer):
     recorder.assert_not_awaited()
     assert coord.import_store.completed_local_dates == [iso]
     # A transport failure says nothing about the day: it stays on the list for a later retry.
-    assert coord.import_store.failed_local_dates == ([iso] if answer == "transport" else [])
+    # Inside the correction window the next poll decides, so the record stays as well.
+    assert coord.import_store.failed_local_dates == ([] if answer == "gap" else [iso])
 
 
 @pytest.mark.asyncio
@@ -1076,6 +1077,23 @@ async def test_tracked_poll_marks_the_job_done_with_the_new_poll_time():
     assert len(seen) == 1
     assert seen[0] > before
     assert coord.last_poll_at == seen[0]
+
+
+@pytest.mark.asyncio
+async def test_repaired_current_day_ends_its_failed_job_despite_older_gaps():
+    coord = _make_coordinator()
+    coord.async_save_store = AsyncMock()
+    yesterday = (today_local() - timedelta(days=1)).isoformat()
+    coord._sync_progress = SyncProgressSnapshot(status="failed", error=f"failed_days={yesterday}")
+    coord.import_store.failed_local_dates = ["2022-03-01", yesterday]
+    await coord.async_clear_resolved_day_errors()
+    assert coord.sync_progress.status == "failed"  # yesterday still fails
+
+    coord.import_store.failed_local_dates.remove(yesterday)  # a later poll repaired it
+    await coord.async_clear_resolved_day_errors()
+    assert coord.sync_progress.status == "complete"
+    assert coord.sync_progress.error is None
+    assert coord.day_failure_counts() == (0, 1)
 
 
 @pytest.mark.asyncio
