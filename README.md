@@ -6,8 +6,7 @@ Home Assistant custom integration for **Portland General Electric (PGE)** — im
 
 > **Not Pacific Gas & Electric (PG&E).** This is for [Portland General Electric](https://portlandgeneral.com/) in Oregon. It does **not** work with California PG&E / Opower integrations.
 >
-> **Unofficial:** The integration supports interactive SMS verification in Home Assistant. CAPTCHA, device attestation and
-> other verification methods are not supported. The portal API may change without notice. Not affiliated with PGE.
+> **Unofficial:** Accounts without MFA run unattended on the stored password. Accounts where PGE texts a sign-in code sign in interactively in Home Assistant and renew with a device-bound session. CAPTCHA and other verification methods are not supported (fail closed). The portal API is unofficial and may change without notice. Not affiliated with or endorsed by Portland General Electric.
 
 **Supported on Home Assistant 2026.11 and later.** Older versions down to 2026.7.0 may still install and work, but they are not tested or supported.
 
@@ -49,20 +48,16 @@ A new release shows up at the top of the Settings page and under Settings → Sy
 
 1. Settings → Devices & Services → **Add Integration** → _Portland General Electric Energy Usage_.
 2. Enter PGE **email**, **password**, and **account number** (one entry per account).
-3. If PGE texts you a verification code, enter all six digits, including leading zeroes, in Home Assistant.
-   If the challenge expires, start sign-in again. Enter codes only in the sign-in form, never in a message or a log.
-4. PGE must issue a refresh token. When it expires or is revoked, use the reauthentication prompt under
-   **Settings → Devices & services** or **Configure → Update credentials**. Do not delete the entry to sign in again.
+3. The same login can own multiple entries with different account numbers; each entry keeps its own credentials.
+4. What happens next depends on the account:
+   - **No MFA:** the password is stored in the entry, and the integration logs in with it unattended, as before.
+   - **SMS verification:** if PGE texts you a code, enter all six digits, including leading zeroes, in Home Assistant. If the challenge expires, start sign-in again. Enter codes only in the sign-in form, never in a message or a log. The password is then **not** stored: Home Assistant is registered as a device and renews with a device-bound refresh token. When that token expires or is revoked, use the reauthentication prompt under **Settings → Devices & services** or **Configure → Update credentials**. Do not delete the entry to sign in again.
+   - CAPTCHA and other challenges stop setup (fail closed).
 5. After setup, the first sync downloads history in the background: hourly for the last 365 days, then daily and monthly back to 2019 by default (Configure → Sync settings). The panel's sync pill shows the progress (open it for the full Sync and diagnostics view); it can take a while.
 
-**Upgrading an existing entry?** Restart Home Assistant after updating. The integration removes the
-previously saved password when the entry loads. If the old session cannot renew, use **Configure → Update
-credentials** once. That sign-in registers Home Assistant as a device when PGE requests it. It does not
-request permission to skip MFA. This applies to accounts without SMS too. Downgrading does not restore
-the removed password; you may need to enter your credentials again.
+**Upgrading an existing entry?** Nothing to do: an entry from an earlier version keeps its stored password and keeps logging in unattended. If PGE later turns on SMS verification for the account, the next background login stops at the challenge without retrying (one text at most), the integration asks you to sign in again, and polls go on with the refresh token meanwhile. Signing in again with the code moves the entry to a device-bound session and removes the stored password.
 
-HA stores session tokens and the confirmed device key, not your password or SMS code.
-Protect your HA configuration and backups: [credentials at rest](SECURITY.md#credentials-at-rest).
+For an account without MFA, the PGE email, password and refresh token are stored unencrypted in Home Assistant's config entry file (`.storage/core.config_entries`), which is part of every Home Assistant backup. Keep backups encrypted and use a PGE password you use nowhere else. For an account with SMS verification, the entry holds the email, the session tokens and the confirmed device key, never the password or the SMS code. Details: [SECURITY.md](SECURITY.md#credentials-at-rest).
 
 Setup validates connectivity with an hourly request for yesterday, then the first sync backfills history.
 
@@ -107,7 +102,7 @@ _Usage — hourly kWh bars with a cost series, grid flow for solar accounts, plu
 ![Multiple accounts — one login, one independent entry per account number](./assets/readme/multi-account.svg)
 
 - **Solar / net-metering** — signed HOURLY grid import/export split into `_consumption` / `_return` (and `_cost` / `_compensation`) for the Energy dashboard and panel.
-- **Background sync** uses the refresh token. Scheduled polls never submit a password or request another SMS.
+- **Unattended login** — accounts without MFA: PGE email/password (Cognito → Apigee), stored locally with automatic token renewal; accounts with SMS verification: a device-bound refresh token, so no scheduled poll ever sends the password or triggers a text. Rate limits soft-fail instead of locking your account.
 - **Resilient by default** — auth or sync failures keep your last-known sensors and recorder history; long backfills self-heal on stall; sync status always reaches a terminal state.
 
 ## How it works
@@ -125,31 +120,31 @@ sequenceDiagram
     participant A as Apigee<br/>(token exchange)
     participant G as GraphQL API<br/>(resolved PGE host)
 
-    U->>C: USER_SRP_AUTH and password proof
+    U->>C: sign-in form: USER_SRP_AUTH and password proof
     opt SMS verification requested
         C-->>U: SMS challenge
         U->>C: User-entered code
-    end
-    C-->>U: ID and refresh tokens
-    opt New device metadata supplied
+        C-->>U: ID and refresh tokens + new device
         U->>C: ConfirmDevice using Cognito access token
-        C-->>U: Device confirmed
     end
     U->>A: ID token
     A-->>U: Bearer token
 
     loop Each poll (Pacific sync clock, default every 4h)
-        opt Renewal needed
-            U->>C: REFRESH_TOKEN_AUTH with device key if bound
-            C-->>U: New ID token
-            U->>A: ID token
-            A-->>U: New bearer token
+        alt No MFA (password stored)
+            U->>C: USER_PASSWORD_AUTH
+            Note over U,C: REFRESH_TOKEN_AUTH only when Cognito refuses the password
+        else SMS account (device-bound), when the token is due
+            U->>C: REFRESH_TOKEN_AUTH with device key
         end
+        C-->>U: New ID token
+        U->>A: ID token
+        A-->>U: New bearer token
         U->>G: Bearer + headers
         G-->>U: Usage and billing
     end
 
-    Note over U,G: Session rejected → interactive sign-in<br/>Rate limit → cooldown<br/>401 → renew once
+    Note over U,G: SMS challenge on a background login → stop, sign in again<br/>CAPTCHA → fail closed<br/>Refresh token rejected → sign in again<br/>Rate limit → soft-fail with cooldown<br/>401 → force renew once, then fail
 ```
 
 ### Data extraction pipeline
@@ -724,8 +719,8 @@ Each alert is a `pge_energy_alert` event on the Home Assistant event bus. The sa
 
 | `alert_type` | Sent when | Payload besides `entry_id`, `account_key`, `source` |
 | --- | --- | --- |
-| `auth_failed` | The integration asks for new credentials: a session was rejected, a poll failed with an authentication error, or PGE requires interactive verification. At once, then not again until `auth_recovered`. `source: login` | `reason` (`password_rejected`, `auth` or `mfa_unsupported`), `since` |
-| `auth_recovered` | A poll has a usable session again after `auth_failed` was sent. `source: login` | `since` (start of the failure run) |
+| `auth_failed` | The integration asks for new credentials: PGE rejected the stored password (polls go on with the refresh credential), a poll failed with an authentication error (a rejected refresh token included), or PGE asked a background login for a verification code. At once, then not again until `auth_recovered`. `source: login` | `reason` (`password_rejected`, `auth` or `mfa_unsupported`), `since` |
+| `auth_recovered` | A poll's login works again, with PGE no longer rejecting the stored password or asking for a code, after `auth_failed` was sent. A token kept from before counts only once PGE accepted a request with it. `source: login` | `since` (start of the failure run) |
 | `sync_failed` | The third usage poll in a row failed. Once per failure run. `source: poll` | `reason`, `failed_polls`, `since` (first failed poll), `last_success` (last clean poll) |
 | `sync_recovered` | A poll that ran returns normally after `sync_failed` was sent; a poll with some failed days counts. `source: poll` | `since`, `failed_polls` |
 | `billing_sync_failed` | The third billing sync in a row failed. Once per failure run. `source: billing` | `reason`, `failed_syncs`, `since`, `last_success` |
@@ -836,7 +831,7 @@ Settings → Devices & Services → PGE Energy → **Configure** (from any accou
 
 - **Sync settings** — polling (value + minutes/hours/days unit, default **every 4 hours**), **Sync clock** (Pacific, default **12:00 AM**), correction window (default 7 days), history mode/start, hourly history days (default 365), auto backfill (default on), **Import cost statistics** and **Include diagnostic sensors** (both default on), **Import billing & programs** (default on), **Download bill PDFs** (default off) with the PDF form (detailed or simplified) and file retention (latest by default, all imported bills, or a rolling count of 12 by default), **Time of Day rates** (optional overrides for the rates shipped with the release, in USD/kWh), backfill concurrency, **API host** (see [Troubleshooting](#troubleshooting)), and the default-off diagnostic capture below.
 - **Panel** — integration-wide chrome for `/pge`: show in sidebar (default on), sidebar title (default `PGE`), icon (default `mdi:transmission-tower`), admin-only (default on), default landing section (default At a glance). Sidebar _order_ stays with Home Assistant's sidebar editor / [Browser Mod](https://github.com/thomasloven/hass-browser_mod).
-- **Update credentials** — sign in, including SMS verification if requested. The account number and statistic IDs stay fixed.
+- **Update credentials** — email/password, plus the SMS code if PGE texts one (the password is then not stored); the account number is read-only and statistic IDs are unchanged.
 - **Manual sync** — force **Refresh now** or **Backfill missing history** (uses your Sync settings). Stays available when the sidebar link is hidden.
 
 Details: [`docs/HA_SETTINGS_HISTORY.md`](docs/HA_SETTINGS_HISTORY.md).
@@ -884,7 +879,7 @@ Time of Day and Basic rates ship with integration releases, in an effective-date
 
 ## Known limitations
 
-- SMS verification requires interaction. CAPTCHA and other unsupported challenges stop sign-in.
+- **SMS verification needs you once per sign-in**: setup, reauth and Update credentials ask for the code; background polls renew with the device-bound refresh token and never trigger a text. **CAPTCHA and other challenges are unsupported** by design (fail closed).
 - Cognito login throttle / temporary password lockout is rate-limited with a shared per-email cooldown and soft-failed — the integration never hammers `InitiateAuth`.
 - **PGE publishes once overnight.** Hourly intervals for a Pacific day appear after midnight; a stuck `Latest available interval` near `01:00` PT during the day is expected. Polling is 4-hourly on a Pacific clock grid by default.
 - Hourly day responses include a +1 boundary hour at `day_end`; the integration clips to `[day_start, day_end)`.

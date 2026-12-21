@@ -391,8 +391,8 @@ Formats: `since`, `last_success` and the stored `last_alert_at` are UTC ISO time
 
 | `alert_type` | `source` | Fields | Sent by |
 | --- | --- | --- | --- |
-| `auth_failed` | `login` | `reason` (`password_rejected`, `auth`, `mfa_unsupported`), `since` | `PGECoordinator._request_reauth` or a challenge requiring interactive sign-in during a poll (`mfa_unsupported`); once per streak |
-| `auth_recovered` | `login` | `since` | The poll starts with a usable session and no active credential rejection, after `auth_failed` |
+| `auth_failed` | `login` | `reason` (`password_rejected`, `auth`, `mfa_unsupported`), `since` | `PGECoordinator._request_reauth` (every reauth request, including each poll while the password stays rejected or PGE asks a background login for an SMS code, `mfa_unsupported`) and the two MFA branches; once per streak |
+| `auth_recovered` | `login` | `since` | The poll-start login succeeded and `auth_manager.password_rejected` and `password_mfa_required` are False, after `auth_failed`. A bearer reused without a login (`token_verified` False) counts only at the first usage request PGE accepts |
 | `sync_failed` | `poll` | `reason`, `failed_polls`, `since`, `last_success` (`freshness.last_successful_update`, or null) | `note_poll_failed` at the `SYNC_FAILURE_ALERT_POLLS` (3) failed poll in a row; once per streak |
 | `sync_recovered` | `poll` | `since`, `failed_polls` (the streak's final count) | `note_poll_succeeded` at the final `return` of a poll that ran (partial polls included), after `sync_failed` |
 | `billing_sync_failed` | `billing` | `reason`, `failed_syncs`, `since`, `last_success` (`billing_freshness.last_success`, or null) | The billing sync's `except`, at the `BILLING_FAILURE_ALERT_SYNCS` (3) failed sync in a row |
