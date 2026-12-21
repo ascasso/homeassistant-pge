@@ -217,7 +217,7 @@ class _InteractiveSignIn:
         self._signing_in = True
         try:
             return await portal_auth.async_login_or_refresh(
-                email=email, password=password, refresh_credential=None, use_srp=True
+                email=email, password=password, refresh_credential=None, use_srp=True, allow_sms_mfa=True
             )
         except portal_auth.SmsMfaRequiredError as challenge:
             # The traceback can retain the initiating password via frame locals.
@@ -401,14 +401,22 @@ async def _async_prepare_credential_update(
     *,
     email: str,
     result: portal_auth.PortalAuthResult,
+    password: str | None,
 ) -> dict[str, Any] | str:
+    """Entry data after a successful sign-in in reauth or Update credentials.
+
+    ``password`` is the typed password when the sign-in needed no SMS code
+    (password mode, as before SMS sign-in existed); it is None after an SMS
+    code, and the entry then keeps only the device-bound session.
+    """
     account_id = str(entry.data.get(CONF_ACCOUNT_ID, ""))
     if _resolve_discovered_account_id(account_id, result.account_ids) is None:
         return "account_not_found"
-    if not result.refresh_credential:
+    if password is None and not result.refresh_credential:
         return "no_refresh_credential"
 
-    _note_interactive_login(hass, email, result)
+    if password is None:
+        _note_interactive_login(hass, email, result)
     account_key = str(entry.data.get(CONF_ACCOUNT_KEY, ""))
     encrypted_person_id = result.encrypted_person_id or str(entry.data.get(CONF_ENCRYPTED_PERSON_ID, ""))
     if not result.account_ids:
@@ -428,11 +436,21 @@ async def _async_prepare_credential_update(
         CONF_EMAIL: email,
         CONF_BEARER_TOKEN: result.access_token,
         CONF_AUTH_MODE: AUTH_MODE_CREDENTIAL,
-        CONF_REFRESH_CREDENTIAL: result.refresh_credential,
+        # PGE just accepted these credentials, so a remembered reject no
+        # longer applies. Explicit False: the entry copy above carries it.
         CONF_PASSWORD_REJECTED: False,
     }
-    update_data.pop(CONF_PASSWORD, None)
-    if result.device_key:
+    if result.refresh_credential:
+        update_data[CONF_REFRESH_CREDENTIAL] = result.refresh_credential
+    else:
+        update_data.pop(CONF_REFRESH_CREDENTIAL, None)
+    if password is not None:
+        # No SMS code was needed: keep the password so renewal stays unattended.
+        update_data[CONF_PASSWORD] = password
+    else:
+        # Signed in with an SMS code: never keep a password a background login could send.
+        update_data.pop(CONF_PASSWORD, None)
+    if result.device_key and password is None:
         update_data[CONF_DEVICE_KEY] = result.device_key
     else:
         update_data.pop(CONF_DEVICE_KEY, None)
@@ -482,7 +500,7 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return await self.async_step_sms_code()
         if isinstance(result, str):
             return self._credential_form(reauth=False, error=result)
-        return await self._async_finish_setup(email, account_id, result)
+        return await self._async_finish_setup(email, account_id, result, password=user_input[CONF_PASSWORD])
 
     async def async_step_reauth(self, entry_data: dict[str, Any]) -> ConfigFlowResult:
         return await self.async_step_reauth_credential()
@@ -497,7 +515,7 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return await self.async_step_sms_code()
         if isinstance(result, str):
             return self._credential_form(reauth=True, error=result)
-        return await self._async_finish_reauth(email, result)
+        return await self._async_finish_reauth(email, result, password=user_input[CONF_PASSWORD])
 
     async def async_step_sms_code(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         pending = self._sign_in.pending
@@ -513,9 +531,10 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self._credential_form(reauth=self.context.get("source") == "reauth", error="sms_code_expired")
         if result is None or isinstance(result, str):
             return self._credential_form(reauth=pending.account_id is None, error=result)
+        # Signed in with an SMS code: the entry keeps the device-bound session, no password.
         if pending.account_id is None:
-            return await self._async_finish_reauth(pending.email, result)
-        return await self._async_finish_setup(pending.email, pending.account_id, result)
+            return await self._async_finish_reauth(pending.email, result, password=None)
+        return await self._async_finish_setup(pending.email, pending.account_id, result, password=None)
 
     def _credential_form(self, *, reauth: bool, error: str | None = None) -> ConfigFlowResult:
         return self.async_show_form(
@@ -525,17 +544,18 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     async def _async_finish_setup(
-        self, email: str, provided_account: str, result: portal_auth.PortalAuthResult
+        self, email: str, provided_account: str, result: portal_auth.PortalAuthResult, *, password: str | None
     ) -> ConfigFlowResult:
         account_id = _resolve_discovered_account_id(provided_account, result.account_ids)
         if account_id is None:
             return self._credential_form(
                 reauth=False, error="account_not_found" if result.account_ids else "no_accounts"
             )
-        if not result.refresh_credential:
+        if password is None and not result.refresh_credential:
             return self._credential_form(reauth=False, error="no_refresh_credential")
 
-        _note_interactive_login(self.hass, email, result)
+        if password is None:
+            _note_interactive_login(self.hass, email, result)
         account_key = generate_stable_account_key(account_id)
         encrypted_person_id = result.encrypted_person_id or ""
         error = await _async_check_account_usage(
@@ -565,19 +585,29 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_ENCRYPTED_PERSON_ID: encrypted_person_id,
             CONF_BEARER_TOKEN: result.access_token,
             CONF_EMAIL: email,
-            CONF_REFRESH_CREDENTIAL: result.refresh_credential,
+            CONF_PASSWORD_REJECTED: False,
             **billing_ids,
         }
-        if result.device_key:
+        if result.refresh_credential:
+            data[CONF_REFRESH_CREDENTIAL] = result.refresh_credential
+        if password is not None:
+            # No SMS code was needed (an account without MFA): keep the password
+            # so the entry renews unattended, as before SMS sign-in existed.
+            data[CONF_PASSWORD] = password
+        elif result.device_key:
             data[CONF_DEVICE_KEY] = result.device_key
         if result.expires_at is not None:
             data[CONF_TOKEN_EXPIRES_AT] = result.expires_at.isoformat()
 
         return self.async_create_entry(title=pge_display_name(account_id), data=data)
 
-    async def _async_finish_reauth(self, email: str, result: portal_auth.PortalAuthResult) -> ConfigFlowResult:
+    async def _async_finish_reauth(
+        self, email: str, result: portal_auth.PortalAuthResult, *, password: str | None
+    ) -> ConfigFlowResult:
         entry = self._get_reauth_entry()
-        update_data = await _async_prepare_credential_update(self.hass, entry, email=email, result=result)
+        update_data = await _async_prepare_credential_update(
+            self.hass, entry, email=email, result=result, password=password
+        )
         if isinstance(update_data, str):
             return self._credential_form(reauth=True, error=update_data)
         self.hass.config_entries.async_update_entry(entry, data=update_data)
@@ -1052,7 +1082,7 @@ class PGEOptionsFlow(config_entries.OptionsFlow):
             return await self.async_step_sms_code()
         if isinstance(result, str):
             return self._credentials_form(error=result)
-        return await self._async_finish_credentials(email, result)
+        return await self._async_finish_credentials(email, result, password=user_input[CONF_PASSWORD])
 
     async def async_step_sms_code(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         pending = self._sign_in.pending
@@ -1067,11 +1097,15 @@ class PGEOptionsFlow(config_entries.OptionsFlow):
             return self._credentials_form(error="sms_code_expired")
         if result is None or isinstance(result, str):
             return self._credentials_form(error=result)
-        return await self._async_finish_credentials(pending.email, result)
+        return await self._async_finish_credentials(pending.email, result, password=None)
 
-    async def _async_finish_credentials(self, email: str, result: portal_auth.PortalAuthResult) -> ConfigFlowResult:
+    async def _async_finish_credentials(
+        self, email: str, result: portal_auth.PortalAuthResult, *, password: str | None
+    ) -> ConfigFlowResult:
         entry = self.config_entry
-        update_data = await _async_prepare_credential_update(self.hass, entry, email=email, result=result)
+        update_data = await _async_prepare_credential_update(
+            self.hass, entry, email=email, result=result, password=password
+        )
         if isinstance(update_data, str):
             return self._credentials_form(error=update_data)
 
@@ -1084,6 +1118,18 @@ class PGEOptionsFlow(config_entries.OptionsFlow):
         entry = self.config_entry
         account_id = str(entry.data.get(CONF_ACCOUNT_ID, ""))
         email_default = str(entry.data.get(CONF_EMAIL) or "")
+        password_default = str(entry.data.get(CONF_PASSWORD) or "")
+        if password_default:
+            password_status = "Password is saved and pre-filled below (masked). Use the eye icon to reveal or edit it."
+            # Prefill stored password so the field shows dots and the reveal
+            # control can show the saved value when toggled.
+            password_field = vol.Required(CONF_PASSWORD, default=password_default)
+        else:
+            password_status = (
+                "No password is saved for this entry. If PGE texts you a sign-in code, "
+                "the password is not saved; otherwise it is saved and pre-filled next time."
+            )
+            password_field = vol.Required(CONF_PASSWORD)
         return self.async_show_form(
             step_id="credentials",
             data_schema=vol.Schema(
@@ -1094,9 +1140,9 @@ class PGEOptionsFlow(config_entries.OptionsFlow):
                     vol.Required(CONF_EMAIL, default=email_default): TextSelector(
                         TextSelectorConfig(type=TextSelectorType.EMAIL)
                     ),
-                    vol.Required(CONF_PASSWORD): _PASSWORD_SELECTOR,
+                    password_field: _PASSWORD_SELECTOR,
                 }
             ),
-            description_placeholders={"account_id": account_id},
+            description_placeholders={"account_id": account_id, "password_status": password_status},
             errors=_form_errors(error),
         )

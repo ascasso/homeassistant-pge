@@ -29,7 +29,10 @@ replaces its bill, ``autopay_enrolled`` its Auto Pay flag),
 in its detail answer, ``usage_error_status`` makes every
 ``GetUsageCompare`` answer that HTTP status, and ``tod_summary`` is the
 ``timeOfDaySummaryInfo`` of the ``getAccountDetails`` answer (null by
-default, fork issue 214).
+default, fork issue 214), and ``sms_code`` turns SMS MFA on for the account:
+every password sign-in, the config flow's SRP one and a background
+``USER_PASSWORD_AUTH`` alike, then answers with an SMS_MFA challenge and
+counts a text in ``sms_sent`` (fork pull request 227).
 """
 
 from __future__ import annotations
@@ -225,9 +228,17 @@ class FakePgeBackend:
     service_start: date
     requests: list[RecordedRequest] = field(default_factory=list)
     unmatched: list[str] = field(default_factory=list)
+    # Checked by ``USER_PASSWORD_AUTH`` (a background login of a password
+    # entry). The SRP proof of the config flow is checked for format only.
+    password: str = ""
     srp_logins: int = 0
+    password_logins: int = 0
     refresh_logins: int = 0
+    # Set: the account has SMS MFA on, so every password sign-in (SRP or
+    # ``USER_PASSWORD_AUTH``) answers with an SMS_MFA challenge and texts the
+    # phone (``sms_sent``). A test may set it after setup, as PGE turning MFA on.
     sms_code: str | None = None
+    sms_sent: int = 0
     sms_verifications: int = 0
     device_confirmed: bool = False
     probes: int = 0
@@ -384,15 +395,43 @@ class FakePgeBackend:
                     },
                 },
             )
+        if flow == "USER_PASSWORD_AUTH":
+            self.password_logins += 1
+            if params.get("USERNAME") != self.email or params.get("PASSWORD") != self.password:
+                return _json(
+                    req,
+                    {"__type": "NotAuthorizedException", "message": "Incorrect username or password."},
+                    status=400,
+                    content_type="application/x-amz-json-1.1",
+                )
+            if self.sms_code is not None:
+                return self._sms_challenge(req)
+            return self._cognito_tokens(req, refresh=False)
         if flow == "REFRESH_TOKEN_AUTH":
-            if not self.device_confirmed or params != {
-                "REFRESH_TOKEN": COGNITO_REFRESH,
-                "DEVICE_KEY": COGNITO_DEVICE_KEY,
-            }:
+            # Assumed model: a refresh credential whose device was confirmed
+            # (after an SMS sign-in) needs that DEVICE_KEY; one whose device was
+            # never confirmed (a password sign-in) is refreshed without one.
+            expected = {"REFRESH_TOKEN": COGNITO_REFRESH}
+            if self.device_confirmed:
+                expected["DEVICE_KEY"] = COGNITO_DEVICE_KEY
+            if params != expected:
                 return _json(req, {"__type": "NotAuthorizedException", "message": "Invalid Refresh Token."}, status=400)
             self.refresh_logins += 1
             return self._cognito_tokens(req, refresh=True)
         return None
+
+    def _sms_challenge(self, req: RecordedRequest) -> AiohttpClientMockResponse:
+        """Cognito texts the code when it answers with the challenge, before any code is sent."""
+        self.sms_sent += 1
+        self._challenge_session = _SMS_SESSION
+        return _json(
+            req,
+            {
+                "ChallengeName": "SMS_MFA",
+                "Session": _SMS_SESSION,
+                "ChallengeParameters": {"USER_ID_FOR_SRP": _SRP_USER},
+            },
+        )
 
     def _respond_to_challenge(self, req: RecordedRequest) -> AiohttpClientMockResponse:
         body = req.json
@@ -407,15 +446,7 @@ class FakePgeBackend:
             assert len(_base64_bytes(answers["PASSWORD_CLAIM_SIGNATURE"])) == 32
             assert answers["TIMESTAMP"].endswith(" UTC " + str(datetime.now(UTC).year))
             if self.sms_code is not None:
-                self._challenge_session = _SMS_SESSION
-                return _json(
-                    req,
-                    {
-                        "ChallengeName": "SMS_MFA",
-                        "Session": _SMS_SESSION,
-                        "ChallengeParameters": {"USER_ID_FOR_SRP": _SRP_USER},
-                    },
-                )
+                return self._sms_challenge(req)
         else:
             assert self._challenge_session == _SMS_SESSION and body["ChallengeName"] == "SMS_MFA"
             assert set(answers) == {"USERNAME", "SMS_MFA_CODE"}
@@ -426,7 +457,7 @@ class FakePgeBackend:
         return self._cognito_tokens(req, refresh=False)
 
     def _cognito_tokens(self, req: RecordedRequest, *, refresh: bool) -> AiohttpClientMockResponse:
-        serial = self.srp_logins + self.refresh_logins
+        serial = self.srp_logins + self.password_logins + self.refresh_logins
         id_token = f"SYNTHETIC_ID_TOKEN_{serial}"
         access_token = f"SYNTHETIC_COGNITO_ACCESS_{serial}"
         self._issued_id_tokens.add(id_token)

@@ -143,8 +143,8 @@ async def test_persistent_401_bounds_logins_for_a_year_of_days():
 
     await _run_year_backfill(coord, login)
 
-    # The stored token has unknown expiry, so startup obtains a new one.
-    # Its immediate 401 is not answered with another login.
+    # Job start logs in once; the token it got is fresh, so the 401 that
+    # follows is not answered with another login.
     assert login.await_count == 1
     # One batch of four days was in flight; nothing after it.
     assert coord.client.get_usage.await_count <= 4

@@ -227,7 +227,10 @@ class PGEAuthManager:
     Design assumption: Apigee bearer tokens expire frequently — often within a
     single sync/backfill job. Credential mode therefore:
 
-    1. HA supplies only a refresh credential. An explicit CLI login may supply a password.
+    1. Prefers email/password login when a password is stored (an account
+       without MFA). An entry that signed in with an SMS code stores no
+       password and renews only with its device-bound refresh credential, so
+       no background login can send a text
     2. Proactively renews when expiry is near; a token with no known expiry
        is assumed to live ``TOKEN_UNKNOWN_EXPIRY_LIFETIME_SECONDS`` from when
        this process obtained it
@@ -426,12 +429,23 @@ class PGEAuthManager:
         return self._refresh_credential
 
     @property
+    def password_mode(self) -> bool:
+        """True for an entry that stores a password (an account without MFA).
+
+        Such an entry logs in again at the start of every sync job, as it
+        always has. An entry that signed in with an SMS code has no stored
+        password: it keeps its bearer until the bearer is due and then renews
+        with the device-bound refresh credential, which never sends a text.
+        """
+        return self._auth_mode == AUTH_MODE_CREDENTIAL and bool(self._password) and not self._device_key
+
+    @property
     def password_rejected(self) -> bool:
         """True while PGE's reject of the stored password is remembered."""
         return self._password_rejected
 
     def persistable_auth_data(self) -> dict[str, Any]:
-        """Return renewal fields, never interactive sign-in secrets."""
+        """Return renewal fields. The current entry owns the password and may have a newer one."""
         data: dict[str, Any] = {
             CONF_BEARER_TOKEN: self._token.access_token,
             CONF_ENCRYPTED_PERSON_ID: self._encrypted_person_id,
@@ -585,11 +599,14 @@ class PGEAuthManager:
     async def ensure_valid_token(self, *, force: bool = False) -> str:
         """Return a usable access token, renewing when needed.
 
-        In credential mode, renew only at or near expiry unless ``force=True``.
-        Neither path renews a token obtained in the last
-        ``TOKEN_FRESH_WINDOW_SECONDS``. Concurrent callers share one renewal
-        via the lock. While forced renewals are paused, a needed login raises
-        ``PGETokenRejectedError`` without any network call.
+        ``force=True`` re-authenticates (use at the start of a sync job for an
+        entry in password mode, ``password_mode``) unless this process
+        obtained the current token less than ``TOKEN_FRESH_WINDOW_SECONDS``
+        ago; a job that starts right after another reuses that token.
+        Otherwise renews when expired or near expiry in credential mode.
+        Concurrent callers share one renewal via the lock. While forced
+        renewals are paused, a needed login raises ``PGETokenRejectedError``
+        without any network call.
         """
         async with self._lock:
             self._raise_if_cognito_rate_limited()
@@ -653,7 +670,13 @@ class PGEAuthManager:
             _LOGGER.debug("Could not persist the PGE password reject: %s", type(exc).__name__)
 
     async def _async_renew_credential(self) -> None:
-        """Renew once under the login lock; a new login replaces the manager."""
+        """Renew access token using stored email/password (preferred) or refresh.
+
+        After a definite password reject the password is not sent again: it
+        cannot succeed, and every wrong attempt counts toward Cognito's
+        password lockout for the owner's account. An entry with a device key
+        signed in with an SMS code and never sends a password.
+        """
         from . import portal_auth
 
         self._raise_if_cognito_rate_limited()

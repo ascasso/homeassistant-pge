@@ -1478,8 +1478,16 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # oldest days first. Fetch is lock-free; import_lock serializes recorder
         # writes with backfill chunks (never hass.async_block_till_done).
         tracking = self._refresh_job_active
+        backfill_running = self._backfill_in_progress or self._backfill_reserved
         try:
-            await self.auth_manager.ensure_valid_token()
+            # Short-lived bearer: an entry with a stored password logs in at the
+            # start of each poll unless backfill already holds a live token
+            # (avoid extra Cognito load). An entry that signed in with an SMS
+            # code reuses its bearer until it is due (``password_mode``).
+            force_login = (
+                self.auth_manager.auth_mode == "credential" and self.auth_manager.password_mode and not backfill_running
+            )
+            await self.auth_manager.ensure_valid_token(force=force_login)
             self.persist_auth_to_entry()
             if self.auth_manager.password_rejected:
                 # This token came from the refresh credential. Keep the reauth

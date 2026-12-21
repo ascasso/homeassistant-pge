@@ -684,18 +684,21 @@ _TRACKED_LOGIN = {
 
 
 @pytest.mark.parametrize("tracked", [False, True])
-async def test_srp_login_does_not_send_password_or_request_trusted_device(tracked, caplog):
+async def test_srp_login_does_not_send_password_or_confirm_a_device_without_sms(tracked, caplog):
+    """With no SMS code the entry stays in password mode: no device is confirmed or kept."""
     caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy.portal_auth")
     result = dict(_TRACKED_LOGIN)
     if not tracked:
         del result["NewDeviceMetadata"]
     responses = [(200, _SRP_CHALLENGE), (200, {"AuthenticationResult": result})]
-    if tracked:
-        responses.append((200, {"UserConfirmationNecessary": False}))
     session = _mock_session_post([*responses, _APIGEE_OK, _DISCOVERY_OK])
     with patch(_CLIENT_SESSION, return_value=session):
         login = await async_login_or_refresh(
-            email="alias@example.com", password="private-password", refresh_credential=None, use_srp=True
+            email="alias@example.com",
+            password="private-password",
+            refresh_credential=None,
+            use_srp=True,
+            allow_sms_mfa=True,
         )
     first, proof, *tail = session.post.call_args_list
     assert first.kwargs["json"]["AuthFlow"] == "USER_SRP_AUTH"
@@ -707,10 +710,8 @@ async def test_srp_login_does_not_send_password_or_request_trusted_device(tracke
     assert answers["PASSWORD_CLAIM_SECRET_BLOCK"] == _SRP_CHALLENGE["ChallengeParameters"]["SECRET_BLOCK"]
     assert len(base64.b64decode(answers["PASSWORD_CLAIM_SIGNATURE"], validate=True)) == 32
     assert "private-password" not in repr(session.post.call_args_list)
-    assert login.device_key == ("synthetic-key" if tracked else None)
-    assert [r.kwargs["headers"].get("X-Amz-Target") for r in tail if r.args == (COGNITO_URL,)] == (
-        ["AWSCognitoIdentityProviderService.ConfirmDevice"] if tracked else []
-    )
+    assert login.device_key is None
+    assert [r.kwargs["headers"].get("X-Amz-Target") for r in tail if r.args == (COGNITO_URL,)] == []
     for private in ("private-password", "synthetic-key", "synthetic-refresh", answers["PASSWORD_CLAIM_SIGNATURE"]):
         assert private not in caplog.text
         assert private not in repr(login)
@@ -722,7 +723,11 @@ async def test_srp_uses_canonical_user_when_sms_has_no_username():
     with patch(_CLIENT_SESSION, return_value=session):
         with pytest.raises(SmsMfaRequiredError) as pending:
             await async_login_or_refresh(
-                email="alias@example.com", password="private-password", refresh_credential=None, use_srp=True
+                email="alias@example.com",
+                password="private-password",
+                refresh_credential=None,
+                use_srp=True,
+                allow_sms_mfa=True,
             )
         with pytest.raises(InvalidSmsCodeError):
             await async_submit_sms_code(pending.value, "012345")
@@ -827,7 +832,9 @@ class TestSmsMfa:
             patch("custom_components.pge_energy.portal_auth.get_resolver", return_value=resolver),
         ):
             with pytest.raises(SmsMfaRequiredError) as pending:
-                await async_login_or_refresh(email=email, password=password, refresh_credential=None)
+                await async_login_or_refresh(
+                    email=email, password=password, refresh_credential=None, allow_sms_mfa=True
+                )
             initiation.__aexit__.assert_awaited_once()
 
             with pytest.raises(InvalidSmsCodeError) as invalid:
