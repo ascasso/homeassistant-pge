@@ -1333,8 +1333,16 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._request_reauth(ALERT_REASON_PASSWORD_REJECTED)
 
     def _note_auth_accepted(self) -> None:
-        """PGE accepted this poll's login or a request sent with its bearer: end the auth streak."""
+        """PGE accepted a usage request of this poll: end the auth streak.
+
+        Not while the password is rejected or PGE asks for a code: either can
+        be learned after the poll started (a renewal later in the poll, or
+        another entry of the login meeting the challenge), and the request
+        then went out on the refresh credential, which needs no new sign-in.
+        """
         self._auth_recovery_pending = False
+        if self.auth_manager.password_rejected or self.auth_manager.password_mfa_required:
+            return
         self._reauth_requested = False
         self.alerts.note_auth_recovered()
 

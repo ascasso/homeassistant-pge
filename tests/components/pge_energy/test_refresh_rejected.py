@@ -174,3 +174,27 @@ async def test_a_renewed_token_pge_rejects_again_sends_no_recovery(fired):
     assert fired.count(ALERT_AUTH_FAILED) == 1
     assert ALERT_AUTH_RECOVERED not in fired
     coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("learned", ["password_rejected", "password_mfa_required"])
+async def test_an_auth_problem_learned_mid_poll_keeps_the_streak_open(fired, learned):
+    """The poll started clean, then the password was rejected (or another entry met an SMS
+    challenge) before the first accepted usage request: no auth_recovered, the prompt stays."""
+    mgr = _sms_manager()
+    coord = _sms_coordinator(mgr)
+    coord.import_store.alert_state.auth = FailureStreak(
+        since=datetime.now(UTC).isoformat(), count=1, alerted=True, reason="auth"
+    )
+    coord._reauth_requested = True
+
+    async def usage(*args):
+        setattr(mgr, f"_{learned}", True)
+        return await _usage(*args)
+
+    coord.client.get_usage = AsyncMock(side_effect=usage)
+    with patch(_LOGIN, AsyncMock()):
+        await _poll(coord)
+
+    assert ALERT_AUTH_RECOVERED not in fired
+    assert coord._reauth_requested is True
