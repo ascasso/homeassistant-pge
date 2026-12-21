@@ -30,8 +30,10 @@ from custom_components.pge_energy.const import (
     CONF_PASSWORD_REJECTED,
     CONF_REFRESH_CREDENTIAL,
 )
+from custom_components.pge_energy.coordinator import clear_refresh_admission
 from custom_components.pge_energy.exceptions import PGEMfaUnsupportedError, PGEPasswordMfaRequiredError
 from custom_components.pge_energy.portal_auth import async_login_or_refresh
+from custom_components.pge_energy.statistics import ImportBaselineResult
 from custom_components.pge_energy.time_util import today_local
 
 from .test_coordinator import _full_day_intervals
@@ -300,8 +302,28 @@ async def test_entries_of_one_login_polling_together_send_one_password(caplog):
 
     first = _shared_coordinator(hass, "entryAabcdef")
     second = _shared_coordinator(hass, "entryBabcdef")
-    with portal.patches(), patch(_PASSWORD_STEP, slow_password_step):
-        polls = asyncio.gather(_poll(first), _poll(second))
+
+    async def poll(coord) -> dict:
+        # The module patches of ``_poll`` are entered once, outside: ``patch``
+        # entered and left by two tasks at once restores the wrong original
+        # and leaves a mock in place for every later test.
+        clear_refresh_admission(coord.entry.entry_id)
+        data = await coord._async_update_data()
+        await asyncio.gather(*coord.reauth_tasks)
+        return data
+
+    base = "custom_components.pge_energy.coordinator"
+    with (
+        portal.patches(),
+        patch(_PASSWORD_STEP, slow_password_step),
+        patch(f"{base}.async_import_with_baseline", AsyncMock(return_value=ImportBaselineResult(1))),
+        patch(f"{base}.async_save_import_state", AsyncMock(return_value=True)),
+        patch(f"{base}.async_run_billing_sync", AsyncMock()),
+    ):
+        polls = asyncio.gather(
+            asyncio.get_running_loop().create_task(poll(first)),
+            asyncio.get_running_loop().create_task(poll(second)),
+        )
         # Let both polls reach the login before Cognito answers.
         for _ in range(50):
             await asyncio.sleep(0)
