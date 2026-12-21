@@ -74,6 +74,7 @@ def _make_coordinator(*, auth_mode: str = "credential", **entry_data) -> PGECoor
     auth.persistable_auth_data = MagicMock(return_value={"bearer_token": "tok"})
     auth.cognito_rate_limit_remaining_seconds = MagicMock(return_value=0.0)
     auth.password_rejected = False
+    auth.password_mfa_required = False
     client = MagicMock()
     coord = PGECoordinator(hass, entry, auth, client)
     # The record of parked totals is built: these tests are not about its migration.

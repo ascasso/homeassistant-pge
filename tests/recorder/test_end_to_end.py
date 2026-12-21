@@ -79,6 +79,7 @@ from custom_components.pge_energy.auth import generate_stable_account_key
 from custom_components.pge_energy.const import (
     CONF_BEARER_TOKEN,
     CONF_DEVICE_KEY,
+    CONF_PASSWORD_MFA_REQUIRED,
     CONF_PASSWORD_REJECTED,
     CONF_REFRESH_CREDENTIAL,
     CONF_TOKEN_EXPIRES_AT,
@@ -100,6 +101,7 @@ from tests.recorder.pge_fake_backend import (
     COGNITO_TARGET,
     PACIFIC,
     FakePgeBackend,
+    RecordedRequest,
     day_amount,
     day_kwh,
     day_temp,
@@ -1457,4 +1459,99 @@ async def test_three_failed_polls_send_sync_failed_once(e2e: EndToEnd, freezer: 
         entity.unsub()
     # Each failed poll logs the soft-fail ERROR (retained data kept).
     e2e.expected_errors.extend(["PGE poll failed (API error on 2026-07-20: "] * 4)
+    await async_wait_recording_done(hass)
+
+
+def _reauth_flows(hass: HomeAssistant) -> list[Any]:
+    return [f for f in hass.config_entries.flow.async_progress_by_handler(DOMAIN) if f["context"]["source"] == "reauth"]
+
+
+async def test_background_sms_challenge_fails_closed_until_the_user_signs_in(
+    e2e: EndToEnd, freezer: FrozenDateTimeFactory, caplog: pytest.LogCaptureFixture
+) -> None:
+    """PGE turns on SMS MFA for a password entry (fork pull request 227).
+
+    The poll's password login meets the challenge: one text, no second Cognito
+    call, one reauth flow and one WARNING. Later polls renew with the refresh
+    credential, never the password. Signing in again with the code moves the
+    entry to the device-bound session and removes the password.
+    """
+    hass, backend, entry = e2e.hass, e2e.backend, e2e.entry
+    coordinator = e2e.coordinator
+    await _open_refresh_breaker(e2e, freezer)
+    assert entry.data["password"] == PASSWORD
+    backend.sms_code = SMS_CODE
+
+    def _cognito_since(count: int) -> list[RecordedRequest]:
+        return [r for r in backend.requests[count:] if r.url.host == COGNITO_HOST]
+
+    def _warnings() -> list[str]:
+        return [
+            r.getMessage()
+            for r in caplog.records
+            if r.levelno == logging.WARNING and "asked for a verification code" in r.getMessage()
+        ]
+
+    # The first poll after PGE turned MFA on.
+    freezer.tick(timedelta(seconds=62))
+    before = len(backend.requests)
+    hourly_before = len(backend.usage_requests("HOURLY"))
+    e2e.expected_errors.append("PGE poll failed (Authentication failed: ")
+    await e2e.call("refresh", {"entry_id": entry.entry_id})
+    await _settle(
+        hass, lambda: coordinator.sync_progress.status == "failed", describe=lambda: coordinator.sync_progress
+    )
+    (login,) = _cognito_since(before)
+    assert login.json["AuthFlow"] == "USER_PASSWORD_AUTH"
+    assert backend.sms_sent == 1
+    assert len(backend.usage_requests("HOURLY")) == hourly_before
+    assert entry.data[CONF_PASSWORD_MFA_REQUIRED] is True
+    assert entry.data["password"] == PASSWORD
+    assert len(_reauth_flows(hass)) == 1
+    assert len(_warnings()) == 1
+    assert e2e.state("binary_sensor", "reauth_required").state == "on"
+    assert _alert_types(e2e) == ["auth_failed"]
+    assert await _statistics(hass, _external("consumption")), "retained history must stay"
+
+    # Later polls: the refresh credential only, so no text and no new prompt.
+    for _ in range(2):
+        before = len(backend.requests)
+        await _refresh(e2e, freezer)
+        assert [r.json["AuthFlow"] for r in _cognito_since(before)] == ["REFRESH_TOKEN_AUTH"]
+        assert backend.sms_sent == 1
+        assert coordinator.sync_progress.status == "complete"
+    assert backend.password_logins == 2  # set-up's sync and the poll that met the challenge
+    assert len(_reauth_flows(hass)) == 1
+    assert len(_warnings()) == 1
+    assert _alert_types(e2e) == ["auth_failed"]
+
+    # The user signs in again: password, then the texted code.
+    (flow,) = _reauth_flows(hass)
+    before = len(backend.requests)
+    result = await hass.config_entries.flow.async_configure(flow["flow_id"], {"email": EMAIL, "password": PASSWORD})
+    assert result["step_id"] == "sms_code"
+    assert backend.sms_sent == 2
+    result = await hass.config_entries.flow.async_configure(flow["flow_id"], {"code": SMS_CODE})
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reauth_successful"
+    await _settle(hass)
+    assert [r.headers["X-Amz-Target"].removeprefix(COGNITO_TARGET) for r in _cognito_since(before)] == [
+        "InitiateAuth",
+        "RespondToAuthChallenge",
+        "RespondToAuthChallenge",
+        "ConfirmDevice",
+    ]
+    assert "password" not in entry.data
+    assert entry.data[CONF_DEVICE_KEY] == COGNITO_DEVICE_KEY
+    assert entry.data[CONF_PASSWORD_MFA_REQUIRED] is False
+    assert entry.data[CONF_PASSWORD_REJECTED] is False
+    assert _reauth_flows(hass) == []
+
+    # The next poll reuses the bearer the sign-in got: no login at all.
+    before = len(backend.requests)
+    await _refresh(e2e, freezer)
+    assert _cognito_since(before) == []
+    assert coordinator.sync_progress.status == "complete"
+    assert e2e.state("binary_sensor", "reauth_required").state == "off"
+    assert backend.password_logins == 2
     await async_wait_recording_done(hass)

@@ -1,0 +1,208 @@
+"""PGE turned on SMS MFA for an entry that stores a password (fork pull request 227).
+
+A background password login that meets an MFA challenge fails closed: no
+retry and no refresh in that call (each password login texts the phone), the
+entry remembers it as ``password_mfa_required`` like a password reject, one
+reauth prompt and one WARNING, and later polls renew only with the refresh
+credential, never with the password.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import logging
+from datetime import timedelta
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from custom_components.pge_energy import alerts as alerts_mod
+from custom_components.pge_energy.const import (
+    ALERT_AUTH_FAILED,
+    ALERT_AUTH_RECOVERED,
+    CONF_PASSWORD,
+    CONF_PASSWORD_MFA_REQUIRED,
+    CONF_PASSWORD_REJECTED,
+    CONF_REFRESH_CREDENTIAL,
+)
+from custom_components.pge_energy.exceptions import PGEMfaUnsupportedError, PGEPasswordMfaRequiredError
+from custom_components.pge_energy.portal_auth import async_login_or_refresh
+from custom_components.pge_energy.time_util import today_local
+
+from .test_coordinator import _full_day_intervals
+from .test_password_reject import (
+    _LOGIN,
+    OLD_PASSWORD,
+    REFRESH,
+    _assert_no_secrets,
+    _coordinator,
+    _entry_data,
+    _manager,
+    _manager_built_by_setup,
+    _Portal,
+    _result,
+)
+from .test_password_reject import _poll as _poll_in_this_task
+from .test_portal_auth import _mock_session_post
+
+_SMS_CHALLENGE = (200, {"ChallengeName": "SMS_MFA", "Session": "sms-SENTINEL-session"})
+
+
+@pytest.fixture(autouse=True)
+def _every_renewal_is_an_hour_later(monkeypatch):
+    """As in ``test_password_reject``: the login budget is not under test."""
+
+    clock = itertools.count(start=0, step=3600)
+    monkeypatch.setattr("custom_components.pge_energy.auth._monotonic", lambda: float(next(clock)))
+
+
+@pytest.fixture
+def fired(monkeypatch) -> list[str]:
+    sent: list[str] = []
+
+    def _record(_hass, alert_type: str, **_payload: Any) -> None:
+        sent.append(alert_type)
+
+    monkeypatch.setattr(alerts_mod, "async_fire_pge_alert", _record)
+    return sent
+
+
+async def _poll(coord) -> dict:
+    """One poll in a task of its own: the alert manager counts one auth failure per task."""
+    return await asyncio.get_running_loop().create_task(_poll_in_this_task(coord))
+
+
+def _mfa_warnings(caplog) -> list[logging.LogRecord]:
+    return [
+        r for r in caplog.records if r.levelno == logging.WARNING and "asked for a verification code" in r.getMessage()
+    ]
+
+
+# --- portal_auth ------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_background_sms_challenge_makes_no_second_cognito_call():
+    """With a refresh credential at hand the call still stops at the challenge."""
+    session = _mock_session_post([_SMS_CHALLENGE])
+    with (
+        patch("custom_components.pge_energy.portal_auth.aiohttp.ClientSession", return_value=session),
+        pytest.raises(PGEPasswordMfaRequiredError) as raised,
+    ):
+        await async_login_or_refresh(email="owner@example.com", password=OLD_PASSWORD, refresh_credential=REFRESH)
+    assert session.post.call_count == 1
+    assert session.post.call_args.kwargs["json"]["AuthFlow"] == "USER_PASSWORD_AUTH"
+    assert "sms-SENTINEL-session" not in repr(raised.value)
+
+
+# --- auth manager -----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_mfa_challenge_stops_password_logins_and_is_persisted_at_once():
+    mgr = _manager()
+    persisted: list[bool] = []
+    mgr.on_password_mfa_required = lambda: persisted.append(mgr.persistable_auth_data()[CONF_PASSWORD_MFA_REQUIRED])
+    login = AsyncMock(side_effect=[PGEPasswordMfaRequiredError("code required"), _result(), _result()])
+    with patch(_LOGIN, login):
+        with pytest.raises(PGEPasswordMfaRequiredError):
+            await mgr.ensure_valid_token(force=True)
+        assert mgr.password_mfa_required is True
+        assert persisted == [True]
+        await mgr.ensure_valid_token(force=True)
+        await mgr.force_renew()
+
+    # The password went out once; later renewals use only the refresh credential.
+    assert [c.kwargs["password"] for c in login.await_args_list] == [OLD_PASSWORD, None, None]
+    assert all(c.kwargs["refresh_credential"] == REFRESH for c in login.await_args_list)
+    assert mgr.password_rejected is False
+
+
+@pytest.mark.asyncio
+async def test_remembered_mfa_challenge_without_refresh_raises_without_network():
+    mgr = _manager(refresh=None)
+    mgr._password_mfa_required = True
+    login = AsyncMock()
+    with patch(_LOGIN, login), pytest.raises(PGEPasswordMfaRequiredError):
+        await mgr.ensure_valid_token(force=True)
+    login.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [({CONF_PASSWORD_MFA_REQUIRED: True}, True), ({CONF_PASSWORD_MFA_REQUIRED: False}, False), ({}, False)],
+    ids=["stored-true", "stored-false", "absent"],
+)
+async def test_setup_passes_the_stored_mfa_flag_to_the_manager(stored, expected):
+    mgr = await _manager_built_by_setup(_entry_data(**stored))
+    assert mgr.password_mfa_required is expected
+    login = AsyncMock(return_value=_result())
+    with patch(_LOGIN, login):
+        await mgr.ensure_valid_token(force=True)
+    assert login.await_args.kwargs["password"] == (None if expected else OLD_PASSWORD)
+
+
+# --- coordinator ------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_background_sms_challenge_fails_closed_with_one_reauth(caplog, fired):
+    caplog.set_level(logging.DEBUG)
+    portal = _Portal(password_error=PGEMfaUnsupportedError("PGE account requires an unsupported MFA challenge"))
+    coord = _coordinator(_manager())
+    prior = _full_day_intervals(today_local() - timedelta(days=1))
+    coord._recent_intervals = list(prior)
+    coord.data = {"intervals": list(prior), "failed_days": []}
+
+    with portal.patches():
+        first = await _poll(coord)
+        # No retry and no refresh in the poll that met the challenge.
+        assert portal.passwords == [OLD_PASSWORD]
+        assert portal.refreshes == []
+        assert first["stale"] is True
+        assert coord.recent_intervals == prior
+        assert coord.entry.data[CONF_PASSWORD_MFA_REQUIRED] is True
+        later = [await _poll(coord) for _ in range(2)]
+
+    # Later polls renew with the refresh credential only, so no text is sent again.
+    assert portal.passwords == [OLD_PASSWORD]
+    assert portal.refreshes == [REFRESH, REFRESH]
+    for data in later:
+        assert data.get("stale") is not True
+        assert data["intervals"]
+    coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
+    assert len(_mfa_warnings(caplog)) == 1
+    # One auth_failed for the whole episode; nothing says it recovered.
+    assert fired.count(ALERT_AUTH_FAILED) == 1
+    assert ALERT_AUTH_RECOVERED not in fired
+    # The password stays as typed until the user signs in with the code.
+    assert coord.entry.data[CONF_PASSWORD] == OLD_PASSWORD
+    assert coord.entry.data[CONF_PASSWORD_REJECTED] is False
+    _assert_no_secrets(caplog, coord)
+
+
+@pytest.mark.asyncio
+async def test_background_sms_challenge_without_refresh_soft_fails_every_poll_with_one_prompt(caplog):
+    caplog.set_level(logging.DEBUG)
+    portal = _Portal(password_error=PGEMfaUnsupportedError("PGE account requires an unsupported MFA challenge"))
+    data = {**_entry_data(), "correction_window": 2}
+    data.pop(CONF_REFRESH_CREDENTIAL)
+    coord = _coordinator(_manager(refresh=None), data=data)
+    prior = _full_day_intervals(today_local() - timedelta(days=1))
+    coord._recent_intervals = list(prior)
+    coord.data = {"intervals": list(prior), "failed_days": []}
+
+    with portal.patches():
+        polls = [await _poll(coord) for _ in range(3)]
+
+    assert portal.passwords == [OLD_PASSWORD]
+    assert portal.refreshes == []
+    assert all(p["stale"] is True for p in polls)
+    assert coord.recent_intervals == prior
+    coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
+    assert len(_mfa_warnings(caplog)) == 1
+    assert "[PGEPasswordMfaRequiredError]" in (coord._last_api_error or "")
+    _assert_no_secrets(caplog, coord)

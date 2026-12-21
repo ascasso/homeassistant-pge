@@ -61,6 +61,7 @@ from .exceptions import (
     PGEGraphQLError,
     PGELoginConnectionError,
     PGEMfaUnsupportedError,
+    PGEPasswordMfaRequiredError,
     PGEPasswordRejectedError,
     PGERateLimitError,
     PGESchemaError,
@@ -306,6 +307,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._reauth_requested = False
         # The password-reject warning is logged once per coordinator.
         self._password_reject_reported = False
+        self._password_mfa_reported = False
 
         super().__init__(
             hass,
@@ -329,6 +331,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # renewal that found it can still fail for another reason, and no
         # other write would follow before a restart.
         auth_manager.on_password_rejected = self.persist_auth_to_entry
+        # The same for an MFA challenge to a background password login: a
+        # restart must not send the password, and so text the phone, again.
+        auth_manager.on_password_mfa_required = self.persist_auth_to_entry
 
     @property
     def has_retained_state(self) -> bool:
@@ -1324,6 +1329,45 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         self._request_reauth(ALERT_REASON_PASSWORD_REJECTED)
 
+    def _warn_password_mfa_required(self) -> None:
+        if self._password_mfa_reported:
+            return
+        self._password_mfa_reported = True
+        _LOGGER.warning(
+            "PGE asked for a verification code when entry %s logged in with the stored password. "
+            "The password is not sent by a background login again, so no further text is sent; "
+            "polls continue on the refresh credential while it works. Sign in again in the "
+            "reauthentication prompt or in Configure > Update credentials, with the code PGE texts you",
+            str(self.entry.entry_id)[:8],
+        )
+
+    def _note_password_mfa_required(self) -> None:
+        """Tell the user once that PGE turned on MFA for this account; one reauth prompt, not one per poll."""
+        self._warn_password_mfa_required()
+        self._request_reauth(ALERT_REASON_MFA_UNSUPPORTED)
+
+    async def _async_soft_fail_password_mfa_required(
+        self,
+        exc: PGEPasswordMfaRequiredError,
+        *,
+        tracking: bool,
+    ) -> dict[str, Any]:
+        """Soft-fail a poll whose login met an MFA challenge (or has no credential left after one).
+
+        Fail closed: no retry and no other login in this poll, because each
+        password login texts the phone. The auth manager already stopped
+        sending the password and wrote that to the entry; the write is
+        repeated here, as for a password reject. Retained data stays.
+        """
+        self.persist_auth_to_entry()
+        self._warn_password_mfa_required()
+        return await self._async_soft_fail_poll(
+            self._auth_failure_message(exc),
+            tracking=tracking,
+            auth_failed=True,
+            hard_exc=exc,
+        )
+
     def _note_mfa_unsupported(self, exc: PGEMfaUnsupportedError) -> None:
         """Count an MFA block for both alert streaks; the caller then raises.
 
@@ -1493,9 +1537,15 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # This token came from the refresh credential. Keep the reauth
                 # latch set, or every poll would open a new prompt.
                 self._note_password_rejected()
+            elif self.auth_manager.password_mfa_required:
+                # The same: the token came from the refresh credential, and the
+                # password is not sent while PGE asks for a code.
+                self._note_password_mfa_required()
             else:
                 self._reauth_requested = False
                 self.alerts.note_auth_recovered()
+        except PGEPasswordMfaRequiredError as exc:
+            return await self._async_soft_fail_password_mfa_required(exc, tracking=tracking)
         except PGEMfaUnsupportedError as exc:
             # MFA is unsupported permanently — surface reauth/setup failure.
             self._note_mfa_unsupported(exc)
@@ -1568,6 +1618,8 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             iso = day.isoformat()
             try:
                 response = await self.async_get_usage_with_auth_retry(day_start, request_end)
+            except PGEPasswordMfaRequiredError as exc:
+                return await self._async_soft_fail_password_mfa_required(exc, tracking=tracking)
             except PGEMfaUnsupportedError as exc:
                 # A 401 renewal inside this loop never reaches the poll-start
                 # handler. MFA is permanent, so fail the same way it does there

@@ -93,6 +93,16 @@ class PGEMfaUnsupportedError(PGEAuthenticationError):
     """A challenge requires interactive sign-in or an unsupported verification method."""
 
 
+class PGEPasswordMfaRequiredError(PGEMfaUnsupportedError):
+    """A background password login met an MFA challenge, or one was met before.
+
+    Cognito texts the phone when it sends an SMS challenge, so the stored
+    password is not sent by a background login again: the user signs in
+    through reauth, with the code, and the entry moves to the device-bound
+    session.
+    """
+
+
 class PGECaptchaUnsupportedError(PGEAuthenticationError):
     """Login requires CAPTCHA/device challenge — unsupported."""
 

@@ -43,6 +43,7 @@ from custom_components.pge_energy.const import (
     CONF_INCLUDE_DIAGNOSTICS,
     CONF_MANUAL_SYNC_ACTION,
     CONF_PASSWORD,
+    CONF_PASSWORD_MFA_REQUIRED,
     CONF_PASSWORD_REJECTED,
     CONF_POLLING_INTERVAL,
     CONF_POLLING_INTERVAL_UNIT,
@@ -813,6 +814,8 @@ def _interactive_flow(kind):
         CONF_EMAIL: "old@example.com",
         CONF_PASSWORD: "old-password",
         CONF_PASSWORD_REJECTED: True,
+        # PGE turned on SMS MFA: a background login met a challenge.
+        CONF_PASSWORD_MFA_REQUIRED: True,
         CONF_REFRESH_CREDENTIAL: "old-refresh",
         CONF_DEVICE_KEY: "old-device",
     }
@@ -967,6 +970,7 @@ async def test_sms_sign_in_retries_mismatch_then_saves_bound_refresh(kind, fake_
         saved = update.call_args.kwargs["data"]
         assert saved[CONF_ACCOUNT_KEY] == entry.data[CONF_ACCOUNT_KEY]
         assert saved[CONF_PASSWORD_REJECTED] is False
+        assert saved[CONF_PASSWORD_MFA_REQUIRED] is False
         flow.hass.config_entries.async_reload.assert_awaited_once_with(entry.entry_id)
     assert saved[CONF_ACCOUNT_ID] == "1071234567"
     assert saved[CONF_EMAIL] == "user@example.com"
@@ -1001,6 +1005,7 @@ async def test_unbound_sign_in_replaces_both_parts_of_old_binding(kind, fake_acc
     # No SMS code was needed: the entry is in password mode again.
     assert saved[CONF_PASSWORD] == form_input[CONF_PASSWORD]
     assert saved[CONF_PASSWORD_REJECTED] is False
+    assert saved[CONF_PASSWORD_MFA_REQUIRED] is False
 
 
 @pytest.mark.asyncio

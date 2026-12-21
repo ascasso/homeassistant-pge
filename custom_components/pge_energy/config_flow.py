@@ -61,6 +61,7 @@ from .const import (
     CONF_INCLUDE_DIAGNOSTICS,
     CONF_MANUAL_SYNC_ACTION,
     CONF_PASSWORD,
+    CONF_PASSWORD_MFA_REQUIRED,
     CONF_PASSWORD_REJECTED,
     CONF_POLLING_INTERVAL,
     CONF_POLLING_INTERVAL_UNIT,
@@ -436,9 +437,10 @@ async def _async_prepare_credential_update(
         CONF_EMAIL: email,
         CONF_BEARER_TOKEN: result.access_token,
         CONF_AUTH_MODE: AUTH_MODE_CREDENTIAL,
-        # PGE just accepted these credentials, so a remembered reject no
-        # longer applies. Explicit False: the entry copy above carries it.
+        # PGE just accepted these credentials, so a remembered reject or MFA
+        # challenge no longer applies. Explicit False: the entry copy above carries it.
         CONF_PASSWORD_REJECTED: False,
+        CONF_PASSWORD_MFA_REQUIRED: False,
     }
     if result.refresh_credential:
         update_data[CONF_REFRESH_CREDENTIAL] = result.refresh_credential
@@ -586,6 +588,7 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_BEARER_TOKEN: result.access_token,
             CONF_EMAIL: email,
             CONF_PASSWORD_REJECTED: False,
+            CONF_PASSWORD_MFA_REQUIRED: False,
             **billing_ids,
         }
         if result.refresh_credential:

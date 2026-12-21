@@ -41,6 +41,7 @@ from .exceptions import (
     PGECaptchaUnsupportedError,
     PGEConnectionError,
     PGEMfaUnsupportedError,
+    PGEPasswordMfaRequiredError,
     PGEPasswordRejectedError,
     PGERateLimitError,
     PGERefreshRejectedError,
@@ -1043,7 +1044,10 @@ async def async_login_or_refresh(
       caller stops sending that password.
     - MFA/CAPTCHA (fail closed) and throttle or lockout (must not be
       amplified): propagate without a second Cognito call. With
-      ``allow_sms_mfa`` an SMS challenge raises ``SmsMfaRequiredError``.
+      ``allow_sms_mfa`` an SMS challenge raises ``SmsMfaRequiredError``;
+      without it an MFA challenge to the password raises
+      ``PGEPasswordMfaRequiredError`` and the refresh credential is not tried
+      in that call.
     - A Cognito outage (HTTP 5xx, ``InternalErrorException``, a non-JSON
       answer) or an HTTP 403 is a ``PGEConnectionError`` and propagates
       without a refresh; an HTTP 429 is a throttle (fork issue 125).
@@ -1083,8 +1087,16 @@ async def async_login_or_refresh(
                     raise
                 password_rejected = True
                 _LOGGER.info("PGE rejected the stored password; falling back to the refresh credential")
-            except (PGEMfaUnsupportedError, PGECaptchaUnsupportedError):
+            except PGECaptchaUnsupportedError:
                 raise
+            except PGEMfaUnsupportedError as exc:
+                if allow_sms_mfa:
+                    raise
+                # A background login: the challenge already texted the phone.
+                # No refresh and no second login here (fail closed).
+                raise PGEPasswordMfaRequiredError(
+                    "PGE asked for a verification code on a background password login; sign in again"
+                ) from exc
             except PGEAuthenticationError as exc:
                 if not refresh_credential:
                     raise
