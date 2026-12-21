@@ -1989,10 +1989,13 @@ class PgeEnergyPanel extends HTMLElement {
       const seen = !!this._syncObserved[entry.entry_id];
       this._syncByEntry[entry.entry_id] = entry;
       this._syncObserved[entry.entry_id] = true;
+      // A poll while a day waits for publication can import new hours without
+      // moving last_successful_update, so a new last_poll_at counts too.
       const finished =
         entry.status === "complete" &&
         (prior?.status !== "complete" ||
-          entry.last_successful_update !== prior?.last_successful_update);
+          entry.last_successful_update !== prior?.last_successful_update ||
+          entry.last_poll_at !== prior?.last_poll_at);
       if (seen && entry.entry_id === this._activeEntryId && finished) {
         refreshGalleries = true;
       }

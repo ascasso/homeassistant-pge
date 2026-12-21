@@ -80,3 +80,23 @@ it("keeps progress visible while the failed-day count is still changing", () => 
     assert.equal(syncPillState({ ...running, last_api_error: "503" }).tone, "critical");
   }
 });
+
+it("redraws open charts after each poll while a day waits for publication", () => {
+  let refreshes = 0;
+  const panel = Object.assign(Object.create(Panel.prototype), {
+    _activeEntryId: "a", _syncByEntry: {}, _syncObserved: {},
+    _primaryReady: true, _bootRendering: false,
+    _maybeRefreshStatements() {}, _clearFetchCache() {}, _renderSync() {},
+    _renderDiagnostics() {}, _renderDataGaps: async () => {},
+    _refreshGalleriesAfterSync: async () => { refreshes += 1; },
+  });
+  const message = (extra = {}) => ({ entries: [{ entry_id: "a", ...waiting, ...extra }] });
+  panel._handleSyncMessage(message()); // the first snapshot after boot draws nothing new
+  assert.equal(refreshes, 0);
+  // last_successful_update stays put while yesterday waits; the poll time moves.
+  const nextPoll = message({ last_poll_at: "2026-12-14T14:02:00Z" });
+  panel._handleSyncMessage(nextPoll);
+  assert.equal(refreshes, 1);
+  panel._handleSyncMessage(nextPoll); // the same message again changes nothing
+  assert.equal(refreshes, 1);
+});
