@@ -720,7 +720,7 @@ Each alert is a `pge_energy_alert` event on the Home Assistant event bus. The sa
 | `alert_type` | Sent when | Payload besides `entry_id`, `account_key`, `source` |
 | --- | --- | --- |
 | `auth_failed` | The integration asks for new credentials: PGE rejected the stored password (polls go on with the refresh credential), a poll failed with an authentication error (a rejected refresh token included), or PGE asked a background login for a verification code. At once, then not again until `auth_recovered`. `source: login` | `reason` (`password_rejected`, `auth` or `mfa_unsupported`), `since` |
-| `auth_recovered` | A poll's login works again, with PGE no longer rejecting the stored password or asking for a code, after `auth_failed` was sent. A token kept from before counts only once PGE accepted a request with it. `source: login` | `since` (start of the failure run) |
+| `auth_recovered` | A poll's login works again, with PGE no longer rejecting the stored password or asking for a code, after `auth_failed` was sent. It is sent only once PGE accepted a usage request in that poll, not when a login merely returned a token. `source: login` | `since` (start of the failure run) |
 | `sync_failed` | The third usage poll in a row failed. Once per failure run. `source: poll` | `reason`, `failed_polls`, `since` (first failed poll), `last_success` (last clean poll) |
 | `sync_recovered` | A poll that ran returns normally after `sync_failed` was sent; a poll with some failed days counts. `source: poll` | `since`, `failed_polls` |
 | `billing_sync_failed` | The third billing sync in a row failed. Once per failure run. `source: billing` | `reason`, `failed_syncs`, `since`, `last_success` |

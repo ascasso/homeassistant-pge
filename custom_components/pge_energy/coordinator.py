@@ -308,8 +308,8 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # The password-reject warning is logged once per coordinator.
         self._password_reject_reported = False
         self._password_mfa_reported = False
-        # Set at poll start when the bearer was handed out without a login: the
-        # first accepted usage request then ends the auth streak (pull request 227).
+        # Set at poll start once a token is in hand: the first usage request
+        # PGE accepts then ends the auth streak (pull request 227).
         self._auth_recovery_pending = False
 
         super().__init__(
@@ -1551,11 +1551,10 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # The same: the token came from the refresh credential, and the
                 # password is not sent while PGE asks for a code.
                 self._note_password_mfa_required()
-            elif self.auth_manager.token_verified:
-                self._note_auth_accepted()
             else:
-                # A bearer kept from the entry was handed out without a login.
-                # Only a request PGE accepts shows the login works again;
+                # A token in hand, from a login or kept from before, does not
+                # show that PGE accepts it: a renewed token can be rejected
+                # again. Only a usage request PGE accepts ends the auth streak;
                 # until then a reauth prompt stays and no auth_recovered goes out.
                 self._auth_recovery_pending = True
         except PGEPasswordMfaRequiredError as exc:

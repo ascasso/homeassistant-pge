@@ -286,11 +286,6 @@ class PGEAuthManager:
         # send, nothing can renew until new credentials are saved (a new
         # manager), so the old bearer is not handed out again either.
         self._refresh_rejected = False
-        # True once PGE accepted the current bearer: it came from a renewal in
-        # this process (the token exchange and account discovery used it), or a
-        # request sent with it was accepted. A bearer loaded from the entry is
-        # not known to work until then.
-        self._token_verified = False
         # Set once PGE definitely rejected the stored password. Renewals then
         # use only the refresh credential until new credentials are saved,
         # which builds a new manager with this False.
@@ -419,12 +414,6 @@ class PGEAuthManager:
 
     def update_token(self, token: str, expires_at: datetime | None = None) -> None:
         self._token = PGEToken(access_token=token, expires_at=expires_at)
-        self._token_verified = False
-
-    @property
-    def token_verified(self) -> bool:
-        """True once PGE accepted the current bearer (see ``__init__``)."""
-        return self._token_verified
 
     def _usable_password(self) -> str | None:
         """The password a renewal may send, or None (rejected, MFA challenge, SMS entry)."""
@@ -576,8 +565,6 @@ class PGEAuthManager:
         """
         if not token:
             return
-        if token == self._token.access_token:
-            self._token_verified = True
         self._login_budget().note_accepted()
 
     def _is_fresh(self, token: str | None) -> bool:
@@ -792,8 +779,6 @@ class PGEAuthManager:
             access_token=result.access_token,
             expires_at=result.expires_at,
         )
-        # The token exchange and account discovery just used it.
-        self._token_verified = True
         if result.encrypted_person_id:
             self._encrypted_person_id = result.encrypted_person_id
         if result.refresh_credential:

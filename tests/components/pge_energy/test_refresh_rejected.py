@@ -36,6 +36,7 @@ from .test_password_reject import (
     REFRESH,
     _coordinator,
     _entry_data,
+    _result,
     _usage,
 )
 from .test_password_reject import _poll as _poll_in_this_task
@@ -149,3 +150,27 @@ async def test_a_kept_bearer_ends_the_auth_streak_only_after_pge_accepts_a_reque
     assert coord._auth_recovery_pending is False
     assert coord._reauth_requested is False
     assert fired == [ALERT_AUTH_RECOVERED]
+
+
+@pytest.mark.asyncio
+async def test_a_renewed_token_pge_rejects_again_sends_no_recovery(fired):
+    """Review finding on pull request 227: every refresh works, PGE rejects every token.
+
+    The token a refresh returned is in hand at the next poll's start and has
+    not expired, but PGE never accepted a request with it: no auth_recovered.
+    """
+    mgr = _sms_manager()
+    coord = _sms_coordinator(mgr)
+    coord.client.get_usage = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
+    tokens = (f"renewed-SENTINEL-{n}" for n in itertools.count())
+    login = AsyncMock(side_effect=lambda **_kwargs: _result(token=next(tokens)))
+    with patch(_LOGIN, login):
+        for _ in range(3):
+            data = await _poll(coord)
+            assert data["stale"] is True
+            assert mgr.is_token_expired() is False
+
+    assert login.await_count >= 1
+    assert fired.count(ALERT_AUTH_FAILED) == 1
+    assert ALERT_AUTH_RECOVERED not in fired
+    coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
