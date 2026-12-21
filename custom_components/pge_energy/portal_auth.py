@@ -980,7 +980,14 @@ async def async_submit_sms_code(challenge: SmsMfaRequiredError, code: str) -> Po
         auth_result = payload.get("AuthenticationResult")
         if not isinstance(auth_result, dict):
             raise PGEAuthenticationError("PGE SMS verification returned no AuthenticationResult")
-        return await _complete_password_login(session, auth_result, confirm_device=True)
+        try:
+            return await _complete_password_login(session, auth_result, confirm_device=True)
+        except _NotSentError as exc:
+            # Cognito already used the code and its session. A later request
+            # that never left (token exchange, account discovery) must not
+            # make the form offer that challenge again: only a failure of the
+            # RespondToAuthChallenge request above keeps it.
+            raise PGEConnectionError(str(exc)) from exc
 
 
 async def _refresh_with_cognito_token(

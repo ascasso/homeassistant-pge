@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiohttp
 import pytest
 
+from custom_components.pge_energy import portal_auth
 from custom_components.pge_energy.api_host import ApiHostResolver, graphql_url, token_exchange_url
 from custom_components.pge_energy.const import PGE_API_HOSTS
 from custom_components.pge_energy.exceptions import (
@@ -773,6 +774,33 @@ async def test_device_confirmation_failure_never_replays_an_accepted_sms(respons
     assert session.post.call_count == 2
     assert "private-sentinel" not in caplog.text + str(error.value)
     assert "synthetic-key" not in caplog.text + str(error.value)
+
+
+async def test_an_unsent_code_request_keeps_the_challenge():
+    """Review finding 3 on pull request 227: only the RespondToAuthChallenge request may say "not sent"."""
+    session = _mock_session_post([])
+    session.post.side_effect = aiohttp.ClientConnectorError(MagicMock(), OSError("connection refused"))
+    challenge = SmsMfaRequiredError(username="canonical-user", session="challenge-session")
+    with patch(_CLIENT_SESSION, return_value=session), pytest.raises(portal_auth._NotSentError):
+        await async_submit_sms_code(challenge, "012345")
+    assert session.post.call_count == 1
+
+
+async def test_a_failure_after_the_code_was_accepted_is_not_reported_as_unsent():
+    """Cognito used the code: an exchange or discovery request that never left is a plain connection error."""
+    accepted = {k: v for k, v in _TRACKED_LOGIN.items() if k != "NewDeviceMetadata"}
+    session = _mock_session_post([(200, {"AuthenticationResult": accepted})])
+    challenge = SmsMfaRequiredError(username="canonical-user", session="challenge-session")
+    with (
+        patch(_CLIENT_SESSION, return_value=session),
+        patch.object(
+            portal_auth, "_exchange_and_discover", AsyncMock(side_effect=portal_auth._NotSentError("no host answered"))
+        ),
+        pytest.raises(PGEConnectionError) as raised,
+    ):
+        await async_submit_sms_code(challenge, "012345")
+    assert not isinstance(raised.value, portal_auth._NotSentError)
+    assert session.post.call_count == 1
 
 
 class TestSmsMfa:

@@ -59,7 +59,12 @@ from custom_components.pge_energy.const import (
     PollingIntervalUnit,
 )
 from custom_components.pge_energy.coordinator import PGECoordinator
-from custom_components.pge_energy.exceptions import PGEAuthenticationError, PGEAuthorizationError, PGERateLimitError
+from custom_components.pge_energy.exceptions import (
+    PGEAuthenticationError,
+    PGEAuthorizationError,
+    PGEConnectionError,
+    PGERateLimitError,
+)
 from custom_components.pge_energy.portal_auth import (
     ExpiredSmsCodeError,
     InvalidSmsCodeError,
@@ -903,6 +908,25 @@ async def test_unsent_code_can_be_resubmitted_without_another_text(fake_account_
         assert retry["errors"] == {"base": "cannot_connect"}
         assert (await flow.async_step_sms_code({"code": "012345"}))["type"] == "create_entry"
         login.assert_awaited_once()
+
+
+async def test_connection_error_after_the_code_was_accepted_discards_the_challenge(fake_account_io):
+    """Cognito used the code; a later exchange failure must not offer the same challenge again."""
+    flow, step, _, form_input = _interactive_flow("setup")
+    challenge = SmsMfaRequiredError(username="user", session="pending")
+    with (
+        patch.object(portal_auth, "async_login_or_refresh", side_effect=challenge),
+        patch.object(
+            portal_auth, "async_submit_sms_code", side_effect=PGEConnectionError("PGE account discovery failed")
+        ) as submit,
+    ):
+        await step(form_input)
+        failed = await flow.async_step_sms_code({"code": "012345"})
+        assert failed["step_id"] == "credential"
+        assert failed["errors"] == {"base": "cannot_connect"}
+        replay = await flow.async_step_sms_code({"code": "012345"})
+        assert replay["errors"] == {"base": "sms_code_expired"}
+    submit.assert_awaited_once()
 
 
 @pytest.mark.parametrize("kind", ["setup", "reauth", "options"])
