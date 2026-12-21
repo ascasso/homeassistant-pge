@@ -602,10 +602,12 @@ async def test_upgraded_password_entry_keeps_renewing_with_its_password(
     hass, backend, entry = e2e.hass, e2e.backend, e2e.entry
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
-    # The shape 0.15 saved: password, refresh credential, a bearer, and no
-    # device key or reject flag.
-    legacy = {k: v for k, v in entry.data.items() if k not in (CONF_PASSWORD_REJECTED, CONF_DEVICE_KEY)}
+    # The shape 0.15 saved at setup: password, refresh credential, a bearer,
+    # and no device key, reject flag or MFA flag (only this version writes the last).
+    dropped = (CONF_PASSWORD_REJECTED, CONF_PASSWORD_MFA_REQUIRED, CONF_DEVICE_KEY)
+    legacy = {k: v for k, v in entry.data.items() if k not in dropped}
     hass.config_entries.async_update_entry(entry, data=legacy)
+    assert not set(dropped) & set(entry.data)
     request_count = len(backend.requests)
     # Past the 60-second refresh breaker and the freshness window of the sync's token.
     freezer.tick(timedelta(seconds=62))
@@ -618,6 +620,7 @@ async def test_upgraded_password_entry_keeps_renewing_with_its_password(
     assert backend.sms_sent == 0
     assert entry.data["password"] == PASSWORD
     assert entry.data[CONF_PASSWORD_REJECTED] is False
+    assert entry.data[CONF_PASSWORD_MFA_REQUIRED] is False
     assert CONF_DEVICE_KEY not in entry.data
     assert e2e.coordinator.freshness.last_api_error is None
     assert e2e.state("binary_sensor", "reauth_required").state == "off"
