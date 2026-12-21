@@ -308,6 +308,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # The password-reject warning is logged once per coordinator.
         self._password_reject_reported = False
         self._password_mfa_reported = False
+        # Set at poll start when the bearer was handed out without a login: the
+        # first accepted usage request then ends the auth streak (pull request 227).
+        self._auth_recovery_pending = False
 
         super().__init__(
             hass,
@@ -1329,6 +1332,12 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         self._request_reauth(ALERT_REASON_PASSWORD_REJECTED)
 
+    def _note_auth_accepted(self) -> None:
+        """PGE accepted this poll's login or a request sent with its bearer: end the auth streak."""
+        self._auth_recovery_pending = False
+        self._reauth_requested = False
+        self.alerts.note_auth_recovered()
+
     def _warn_password_mfa_required(self) -> None:
         if self._password_mfa_reported:
             return
@@ -1523,6 +1532,7 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # writes with backfill chunks (never hass.async_block_till_done).
         tracking = self._refresh_job_active
         backfill_running = self._backfill_in_progress or self._backfill_reserved
+        self._auth_recovery_pending = False
         try:
             # Short-lived bearer: an entry with a stored password logs in at the
             # start of each poll unless backfill already holds a live token
@@ -1541,9 +1551,13 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # The same: the token came from the refresh credential, and the
                 # password is not sent while PGE asks for a code.
                 self._note_password_mfa_required()
+            elif self.auth_manager.token_verified:
+                self._note_auth_accepted()
             else:
-                self._reauth_requested = False
-                self.alerts.note_auth_recovered()
+                # A bearer kept from the entry was handed out without a login.
+                # Only a request PGE accepts shows the login works again;
+                # until then a reauth prompt stays and no auth_recovered goes out.
+                self._auth_recovery_pending = True
         except PGEPasswordMfaRequiredError as exc:
             return await self._async_soft_fail_password_mfa_required(exc, tracking=tracking)
         except PGEMfaUnsupportedError as exc:
@@ -1677,6 +1691,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     await self.async_persist_sync_progress()
                 continue
 
+            if self._auth_recovery_pending:
+                # PGE accepted a request sent with the bearer kept from the entry.
+                self._note_auth_accepted()
             clipped = clip_hourly_to_local_day(day, response.intervals)
             ok_complete, reason = validate_hourly_day(day, clipped, clip_boundary=False)
             if is_invalid_closed_day(ok_complete, reason):

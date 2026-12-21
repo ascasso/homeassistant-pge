@@ -57,8 +57,13 @@ Usage poll (``PGECoordinator._async_poll_usage``, slice B):
   at poll start, then the password-rejected soft-fail in the day loop) count
   once. Two polls awaited one after the other in one task count once.
 - ``note_auth_recovered()``: where the poll clears ``_reauth_requested``
-  after a login that needed no refresh fallback. Ends the auth streak; sends
-  ``auth_recovered`` only when ``auth_failed`` was sent for it.
+  (``_note_auth_accepted``) after a login that needed no refresh fallback.
+  When the poll got its bearer without a login (an SMS entry reuses one until
+  it is due, so nothing at poll start proves it works), only after the first
+  usage request PGE accepted (``_auth_recovery_pending``; pull request 227:
+  a bearer kept after a rejected refresh credential sent a false
+  ``auth_recovered``). Ends the auth streak; sends ``auth_recovered`` only
+  when ``auth_failed`` was sent for it.
 - ``async_flush()``: in a ``finally`` of ``_async_update_data``, so it runs
   for every poll outcome, the ``ConfigEntryAuthFailed`` raise included.
 

@@ -282,7 +282,15 @@ class PGEAuthManager:
         self._password = password
         self._refresh_credential = refresh_credential
         self._device_key = device_key if refresh_credential else None
+        # Set once Cognito refused the refresh credential. With no password to
+        # send, nothing can renew until new credentials are saved (a new
+        # manager), so the old bearer is not handed out again either.
         self._refresh_rejected = False
+        # True once PGE accepted the current bearer: it came from a renewal in
+        # this process (the token exchange and account discovery used it), or a
+        # request sent with it was accepted. A bearer loaded from the entry is
+        # not known to work until then.
+        self._token_verified = False
         # Set once PGE definitely rejected the stored password. Renewals then
         # use only the refresh credential until new credentials are saved,
         # which builds a new manager with this False.
@@ -411,6 +419,23 @@ class PGEAuthManager:
 
     def update_token(self, token: str, expires_at: datetime | None = None) -> None:
         self._token = PGEToken(access_token=token, expires_at=expires_at)
+        self._token_verified = False
+
+    @property
+    def token_verified(self) -> bool:
+        """True once PGE accepted the current bearer (see ``__init__``)."""
+        return self._token_verified
+
+    def _usable_password(self) -> str | None:
+        """The password a renewal may send, or None (rejected, MFA challenge, SMS entry)."""
+        if self._password_rejected or self._password_mfa_required or self._device_key:
+            return None
+        return self._password
+
+    def _raise_if_refresh_rejected(self) -> None:
+        """No renewal is possible: refuse to hand out the old bearer (it may look valid locally)."""
+        if self._refresh_rejected and not self._usable_password():
+            raise PGERefreshRejectedError("PGE refresh credential rejected")
 
     def update_identity(
         self,
@@ -551,6 +576,8 @@ class PGEAuthManager:
         """
         if not token:
             return
+        if token == self._token.access_token:
+            self._token_verified = True
         self._login_budget().note_accepted()
 
     def _is_fresh(self, token: str | None) -> bool:
@@ -620,9 +647,13 @@ class PGEAuthManager:
         Otherwise renews when expired or near expiry in credential mode.
         Concurrent callers share one renewal via the lock. While forced
         renewals are paused, a needed login raises ``PGETokenRejectedError``
-        without any network call.
+        without any network call. Once Cognito refused the refresh credential
+        and no password may be sent, it raises ``PGERefreshRejectedError``
+        until new credentials are saved, even while the old bearer still looks
+        valid locally.
         """
         async with self._lock:
+            self._raise_if_refresh_rejected()
             self._raise_if_cognito_rate_limited()
             if not force and not self.is_token_expired():
                 return self._token.access_token
@@ -659,6 +690,7 @@ class PGEAuthManager:
         """
         prior = self._token.access_token if rejected_token is None else rejected_token
         async with self._lock:
+            self._raise_if_refresh_rejected()
             self._raise_if_cognito_rate_limited()
             current = self._token.access_token
             if current != prior and (not self.is_token_expired() or self._is_fresh(current)):
@@ -707,15 +739,11 @@ class PGEAuthManager:
         from . import portal_auth
 
         self._raise_if_cognito_rate_limited()
-
-        if self._refresh_rejected:
-            raise PGERefreshRejectedError("PGE refresh credential rejected")
+        self._raise_if_refresh_rejected()
 
         # A bound credential must be refreshed with its confirmed device. A
         # fresh password login could replace it with an unbound credential.
-        password = (
-            None if self._password_rejected or self._password_mfa_required or self._device_key else self._password
-        )
+        password = self._usable_password()
         if not password and not self._refresh_credential:
             if self._password_mfa_required:
                 raise PGEPasswordMfaRequiredError("PGE asks for a verification code at sign-in; sign in again")
@@ -764,6 +792,8 @@ class PGEAuthManager:
             access_token=result.access_token,
             expires_at=result.expires_at,
         )
+        # The token exchange and account discovery just used it.
+        self._token_verified = True
         if result.encrypted_person_id:
             self._encrypted_person_id = result.encrypted_person_id
         if result.refresh_credential:
