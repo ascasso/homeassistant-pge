@@ -126,6 +126,12 @@ class LoginBudget:
         self.unaccepted_renewals = 0
         # Monotonic deadline; forced renewals raise until then.
         self.renewal_cooldown_until: float | None = None
+        # A background password login of this email met an SMS challenge.
+        # Every entry of the login then stops sending its password, so PGE
+        # texts at most once. Only an interactive sign-in that met no
+        # challenge clears it (``clear_shared_password_mfa_required``); each
+        # entry's own persisted flag still needs that entry's own sign-in.
+        self.password_mfa_required = False
         self._issued: dict[str, _IssuedToken] = {}
 
     def note_issued(self, token: str) -> None:
@@ -191,6 +197,13 @@ def get_login_budget(hass: Any, email: str | None, *, create: bool = True) -> Lo
     budget = LoginBudget()
     bucket[key] = budget
     return budget
+
+
+def clear_shared_password_mfa_required(hass: Any, email: str | None) -> None:
+    """An interactive sign-in of ``email`` met no SMS challenge: its password works without a code again."""
+    budget = get_login_budget(hass, email, create=False)
+    if budget is not None:
+        budget.password_mfa_required = False
 
 
 def get_shared_cognito_rate_limit_until(hass: Any, email: str | None) -> datetime | None:
@@ -417,9 +430,23 @@ class PGEAuthManager:
 
     def _usable_password(self) -> str | None:
         """The password a renewal may send, or None (rejected, MFA challenge, SMS entry)."""
+        self._sync_shared_password_mfa_required()
         if self._password_rejected or self._password_mfa_required or self._device_key:
             return None
         return self._password
+
+    def _sync_shared_password_mfa_required(self) -> None:
+        """Take over an MFA challenge another entry of the same login met.
+
+        Every background password login of that login would text the phone
+        again, so this entry stops sending its password too, saves its own
+        flag and asks for its own sign-in (it has no device key of its own).
+        """
+        if self._password_mfa_required or not self._password or self._device_key:
+            return
+        budget = get_login_budget(self._hass, self._email, create=False)
+        if budget is not None and budget.password_mfa_required:
+            self._remember_password_mfa_required()
 
     def _raise_if_refresh_rejected(self) -> None:
         """No renewal is possible: refuse to hand out the old bearer (it may look valid locally)."""
@@ -468,6 +495,7 @@ class PGEAuthManager:
 
     @property
     def password_mfa_required(self) -> bool:
+        self._sync_shared_password_mfa_required()
         """True while a background password login is known to meet an MFA challenge."""
         return self._password_mfa_required
 
@@ -760,6 +788,10 @@ class PGEAuthManager:
             raise
         except PGEPasswordMfaRequiredError:
             self._remember_password_mfa_required()
+            # Every entry of this login stops sending the password (one text).
+            budget = get_login_budget(self._hass, self._email)
+            if budget is not None:
+                budget.password_mfa_required = True
             raise
         except PGERefreshRejectedError:
             # Concurrent usage and billing requests must not retry the same revoked session.

@@ -30,7 +30,7 @@ from homeassistant.helpers.selector import (
 from . import portal_auth
 from .api import PGEApiClient
 from .api_host import HostOverrideError, parse_host_override
-from .auth import PGEAuthManager, generate_stable_account_key, get_login_budget
+from .auth import PGEAuthManager, clear_shared_password_mfa_required, generate_stable_account_key, get_login_budget
 from .billing_api import PGEBillingApiClient
 from .const import (
     AUTH_MODE_CREDENTIAL,
@@ -460,6 +460,9 @@ async def _async_prepare_credential_update(
     if password is not None:
         # No SMS code was needed: keep the password so renewal stays unattended.
         update_data[CONF_PASSWORD] = password
+        # The login works without a code again. Another entry of the login
+        # keeps its own flag until it is signed in again itself.
+        clear_shared_password_mfa_required(hass, email)
     else:
         # Signed in with an SMS code: never keep a password a background login could send.
         update_data.pop(CONF_PASSWORD, None)
@@ -609,6 +612,7 @@ class PGEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             # No SMS code was needed (an account without MFA): keep the password
             # so the entry renews unattended, as before SMS sign-in existed.
             data[CONF_PASSWORD] = password
+            clear_shared_password_mfa_required(self.hass, email)
         elif result.device_key:
             data[CONF_DEVICE_KEY] = result.device_key
         if result.expires_at is not None:

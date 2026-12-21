@@ -56,7 +56,7 @@ Diagnostics redact these fields (see below), so a diagnostics download does not 
 
 ## Accounts without MFA
 
-The integration logs in with the stored password at the start of each sync, so for such an account the password alone opens the PGE account. Use a long, unique password for it, and see [Credentials at rest](#credentials-at-rest) for how the password is kept. If PGE turns on SMS verification for the account, the next background login stops at the challenge: it sends nothing more, the entry stops using the password (entry data `password_mfa_required`), and Home Assistant asks you to sign in again; polls go on with the refresh token meanwhile.
+The integration logs in with the stored password at the start of each sync, so for such an account the password alone opens the PGE account. Use a long, unique password for it, and see [Credentials at rest](#credentials-at-rest) for how the password is kept. If PGE turns on SMS verification for the account, the next background login stops at the challenge: it sends nothing more, the entry, and every other entry of the same PGE login, stops using the password (entry data `password_mfa_required`), and Home Assistant asks you to sign in again for each; polls go on with the refresh token meanwhile.
 
 ## SMS verification
 

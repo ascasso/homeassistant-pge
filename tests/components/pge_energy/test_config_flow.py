@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import pytest
 
 from custom_components.pge_energy import portal_auth
-from custom_components.pge_energy.auth import PGEAuthManager
+from custom_components.pge_energy.auth import PGEAuthManager, get_login_budget
 from custom_components.pge_energy.config_flow import (
     STEP_USER_DATA_SCHEMA,
     PGEConfigFlow,
@@ -1208,3 +1208,29 @@ async def test_empty_discovery_does_not_allow_updating_an_inaccessible_account(k
     assert fake_account_io.await_args.kwargs["account_id"] == entry.data[CONF_ACCOUNT_ID]
     flow.hass.config_entries.async_update_entry.assert_not_called()
     flow.hass.config_entries.async_reload.assert_not_awaited()
+
+
+@pytest.mark.parametrize("kind", ["setup", "reauth", "options"])
+@pytest.mark.parametrize("sms", [False, True], ids=["no-code", "sms-code"])
+async def test_only_a_sign_in_without_a_code_clears_the_logins_mfa_challenge(kind, sms, fake_account_io):
+    """A background login of this email met an SMS challenge (pull request 227 review).
+
+    Signing in with no code shows the password works alone again; signing in
+    with a code shows PGE still asks for one, so other entries keep refusing
+    to send their password.
+    """
+    flow, step, _, form_input = _interactive_flow(kind)
+    get_login_budget(flow.hass, form_input[CONF_EMAIL]).password_mfa_required = True
+    if sms:
+        challenge = SmsMfaRequiredError(username="user", session="pending")
+        with (
+            patch.object(portal_auth, "async_login_or_refresh", side_effect=challenge),
+            patch.object(portal_auth, "async_submit_sms_code", return_value=_successful_login(device_key="dev")),
+        ):
+            await step(form_input)
+            result = await flow.async_step_sms_code({"code": "012345"})
+    else:
+        with patch.object(portal_auth, "async_login_or_refresh", return_value=_successful_login()):
+            result = await step(form_input)
+    assert result["type"] in ("create_entry", "abort"), result
+    assert get_login_budget(flow.hass, form_input[CONF_EMAIL]).password_mfa_required is sms

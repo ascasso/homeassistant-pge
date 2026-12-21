@@ -13,15 +13,18 @@ import asyncio
 import itertools
 import logging
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from custom_components.pge_energy import alerts as alerts_mod
+from custom_components.pge_energy.auth import PGEAuthManager, clear_shared_password_mfa_required
 from custom_components.pge_energy.const import (
     ALERT_AUTH_FAILED,
     ALERT_AUTH_RECOVERED,
+    AUTH_MODE_CREDENTIAL,
     CONF_PASSWORD,
     CONF_PASSWORD_MFA_REQUIRED,
     CONF_PASSWORD_REJECTED,
@@ -34,6 +37,9 @@ from custom_components.pge_energy.time_util import today_local
 from .test_coordinator import _full_day_intervals
 from .test_password_reject import (
     _LOGIN,
+    ACCOUNT_ID,
+    ACCOUNT_KEY,
+    EMAIL,
     OLD_PASSWORD,
     REFRESH,
     _assert_no_secrets,
@@ -206,3 +212,82 @@ async def test_background_sms_challenge_without_refresh_soft_fails_every_poll_wi
     assert len(_mfa_warnings(caplog)) == 1
     assert "[PGEPasswordMfaRequiredError]" in (coord._last_api_error or "")
     _assert_no_secrets(caplog, coord)
+
+
+# --- one login, two entries (review finding on pull request 227) ----------------
+
+
+def _shared_manager(hass: SimpleNamespace, *, refresh: str | None = REFRESH) -> PGEAuthManager:
+    """A password entry of the same login: the login budget lives in ``hass.data``, per email."""
+    return PGEAuthManager(
+        "old-bearer",
+        "enc-person",
+        ACCOUNT_ID,
+        account_key=ACCOUNT_KEY,
+        email=EMAIL,
+        password=OLD_PASSWORD,
+        refresh_credential=refresh,
+        auth_mode=AUTH_MODE_CREDENTIAL,
+        hass=hass,
+    )
+
+
+def _shared_coordinator(hass: SimpleNamespace, entry_id: str, *, refresh: str | None = REFRESH):
+    data = {**_entry_data(), "correction_window": 2}
+    if refresh is None:
+        data.pop(CONF_REFRESH_CREDENTIAL)
+    coord = _coordinator(_shared_manager(hass, refresh=refresh), data=data)
+    coord.entry.entry_id = entry_id
+    prior = _full_day_intervals(today_local() - timedelta(days=1))
+    coord._recent_intervals = list(prior)
+    coord.data = {"intervals": list(prior), "failed_days": []}
+    return coord
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh", [REFRESH, None], ids=["with-refresh", "without-refresh"])
+async def test_second_entry_of_the_login_sends_no_password_after_the_challenge(caplog, refresh):
+    caplog.set_level(logging.DEBUG)
+    hass = SimpleNamespace(data={})
+    portal = _Portal(password_error=PGEMfaUnsupportedError("PGE account requires an unsupported MFA challenge"))
+    first = _shared_coordinator(hass, "entryAabcdef")
+    second = _shared_coordinator(hass, "entryBabcdef", refresh=refresh)
+
+    with portal.patches():
+        await _poll(first)
+        assert portal.passwords == [OLD_PASSWORD]
+        result = await _poll(second)
+        await _poll(second)
+
+    # One USER_PASSWORD_AUTH, so one text, for the whole login.
+    assert portal.passwords == [OLD_PASSWORD]
+    # The second entry's two polls renew with its refresh credential, when it has one.
+    assert portal.refreshes == ([REFRESH, REFRESH] if refresh else [])
+    assert (result.get("stale") is True) is (refresh is None)
+    for coord in (first, second):
+        # Each entry saves its own flag and asks for its own sign-in, once.
+        assert coord.entry.data[CONF_PASSWORD_MFA_REQUIRED] is True
+        assert coord.entry.data[CONF_PASSWORD] == OLD_PASSWORD
+        coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
+    assert len(_mfa_warnings(caplog)) == 2
+    _assert_no_secrets(caplog, second)
+
+
+@pytest.mark.asyncio
+async def test_a_sign_in_without_a_code_clears_the_login_but_not_another_entry():
+    hass = SimpleNamespace(data={})
+    flagged = _shared_manager(hass)
+    login = AsyncMock(side_effect=[PGEPasswordMfaRequiredError("code required"), _result(), _result()])
+    with patch(_LOGIN, login):
+        with pytest.raises(PGEPasswordMfaRequiredError):
+            await flagged.ensure_valid_token(force=True)
+        # Entry B was signed in again and met no challenge: its new manager may send the password.
+        clear_shared_password_mfa_required(hass, EMAIL)
+        signed_in_again = _shared_manager(hass)
+        await signed_in_again.ensure_valid_token(force=True)
+        # The first entry keeps its own flag until it is signed in itself.
+        await flagged.ensure_valid_token(force=True)
+
+    assert [c.kwargs["password"] for c in login.await_args_list] == [OLD_PASSWORD, OLD_PASSWORD, None]
+    assert signed_in_again.password_mfa_required is False
+    assert flagged.password_mfa_required is True
