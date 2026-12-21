@@ -1094,11 +1094,15 @@ async def async_backfill_range(
             return
 
     remaining = [d for d in days if d.isoformat() not in store.completed_local_dates]
-    # Drop stale failures that were later completed. Days outside this job's range
-    # keep their failure record — it drives the `retry_failed_ranges` service.
+    # Drop the failure records of days this job fetched and completed. A day
+    # that was already complete when the job started was skipped, so it keeps
+    # its record: a later correction fetch of it failed, and the retry (poll or
+    # `retry_failed_ranges`) still has to check it again. Days outside this
+    # job's range keep their record too.
     in_job = {d.isoformat() for d in days}
+    fetched = {d.isoformat() for d in incomplete}
     completed = set(store.completed_local_dates)
-    store.failed_local_dates = [iso for iso in store.failed_local_dates if iso not in in_job or iso not in completed]
+    store.failed_local_dates = [iso for iso in store.failed_local_dates if iso not in fetched or iso not in completed]
     await coordinator.async_save_store()
 
     if not remaining or (len(remaining) == 1 and remaining[0].isoformat() == store.pending_publication):

@@ -34,7 +34,9 @@
 - For sync status, compare the hourly tip and billing activity, not just the last complete usage poll or a bearer expiry.
   `failed_local_dates` is a retry queue, not a user-visible count. Split current failures from historical gaps at
   the same Pacific boundary the poll uses, not the hourly history limit. Keep legacy dates retryable and never clear one
-  simply because its hours are already in recorder. See [the poll contract](docs/DATA_CONTRACT.md#home-assistant-consumption-of-this-contract).
+  simply because its hours are already in recorder. A backfill job drops the failure record only of a day it fetched and
+  completed: a day already complete at the job's start is skipped, and keeps its record when a later correction fetch
+  of it failed. See [the poll contract](docs/DATA_CONTRACT.md#home-assistant-consumption-of-this-contract).
 
 - This repo (`homeassistant-pge`) is a Home Assistant custom integration under `custom_components/pge_energy` (PGE Energy / Portland General Electric), prepped for public HACS distribution.
 - Local live HA for browser UAT is started with `./scripts/start.sh` (via `scripts/dev_ha_live_server.py`) at `http://127.0.0.1:8123`; stop with `./scripts/stop.sh`; run dirs live under `outputs/ha_live/` (gitignored). On bare `./scripts/start.sh` HA (no Supervisor), `homeassistant.restart` from the UI can kill the process without bringing it back—use `./scripts/stop.sh` then `./scripts/start.sh`.
