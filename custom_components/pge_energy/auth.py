@@ -131,7 +131,15 @@ class LoginBudget:
         # texts at most once. Only an interactive sign-in that met no
         # challenge clears it (``clear_shared_password_mfa_required``); each
         # entry's own persisted flag still needs that entry's own sign-in.
+        # Kept in memory only: it survives a reload (``hass.data``) and is
+        # lost at a Home Assistant restart. It is not seeded from an entry's
+        # flag, which would flag another entry already signed in again.
         self.password_mfa_required = False
+        # Held around every background password login of this email, so the
+        # entries of one login polling at the same time send one password,
+        # not one each before the first answer arrives (each can text the
+        # phone). Refresh-only renewals do not take it.
+        self.password_login_lock = asyncio.Lock()
         self._issued: dict[str, _IssuedToken] = {}
 
     def note_issued(self, token: str) -> None:
@@ -306,6 +314,9 @@ class PGEAuthManager:
         # Set once a background password login met an MFA challenge (each one
         # texts the phone). Like the reject, only new credentials clear it.
         self._password_mfa_required = bool(password_mfa_required)
+        # True when the flag came from another entry of the same login (this
+        # entry never sent its password into the challenge).
+        self._password_mfa_taken_over = False
         self._auth_mode = auth_mode
         self._encrypted_account_number = encrypted_account_number
         self._encrypted_premise_id = encrypted_premise_id
@@ -446,6 +457,7 @@ class PGEAuthManager:
             return
         budget = get_login_budget(self._hass, self._email, create=False)
         if budget is not None and budget.password_mfa_required:
+            self._password_mfa_taken_over = True
             self._remember_password_mfa_required()
 
     def _raise_if_refresh_rejected(self) -> None:
@@ -495,9 +507,14 @@ class PGEAuthManager:
 
     @property
     def password_mfa_required(self) -> bool:
-        self._sync_shared_password_mfa_required()
         """True while a background password login is known to meet an MFA challenge."""
+        self._sync_shared_password_mfa_required()
         return self._password_mfa_required
+
+    @property
+    def password_mfa_taken_over(self) -> bool:
+        """True when another entry of the same login met the challenge, not this one."""
+        return self._password_mfa_taken_over
 
     def persistable_auth_data(self) -> dict[str, Any]:
         """Return renewal fields. The current entry owns the password and may have a newer one."""
@@ -751,14 +768,27 @@ class PGEAuthManager:
         password lockout for the owner's account. An entry with a device key
         signed in with an SMS code and never sends a password.
         """
-        from . import portal_auth
-
         self._raise_if_cognito_rate_limited()
         self._raise_if_refresh_rejected()
 
         # A bound credential must be refreshed with its confirmed device. A
         # fresh password login could replace it with an unbound credential.
-        password = self._usable_password()
+        if not self._usable_password():
+            await self._async_login(None)
+            return
+        # Another entry of this login may be sending the password right now.
+        # Wait for it, then decide again: its answer may have been an SMS
+        # challenge (or a throttle), and a second password would text again.
+        # The manager's own lock is already held and is never taken while
+        # this one is held, so the two cannot deadlock.
+        async with self._login_budget().password_login_lock:
+            self._raise_if_cognito_rate_limited()
+            await self._async_login(self._usable_password())
+
+    async def _async_login(self, password: str | None) -> None:
+        """One login or refresh with ``password`` (None: refresh credential only)."""
+        from . import portal_auth
+
         if not password and not self._refresh_credential:
             if self._password_mfa_required:
                 raise PGEPasswordMfaRequiredError("PGE asks for a verification code at sign-in; sign in again")

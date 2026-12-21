@@ -1342,6 +1342,15 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._password_mfa_reported:
             return
         self._password_mfa_reported = True
+        if self.auth_manager.password_mfa_taken_over:
+            _LOGGER.warning(
+                "PGE asked another entry of the same PGE login for a verification code at a background "
+                "login, so entry %s no longer sends its stored password either (no further text is sent); "
+                "polls continue on the refresh credential while it works. Sign in again in the "
+                "reauthentication prompt or in Configure > Update credentials, with the code PGE texts you",
+                str(self.entry.entry_id)[:8],
+            )
+            return
         _LOGGER.warning(
             "PGE asked for a verification code when entry %s logged in with the stored password. "
             "The password is not sent by a background login again, so no further text is sent; "

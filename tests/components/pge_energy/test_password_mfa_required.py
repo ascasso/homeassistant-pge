@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from custom_components.pge_energy import alerts as alerts_mod
-from custom_components.pge_energy.auth import PGEAuthManager, clear_shared_password_mfa_required
+from custom_components.pge_energy.auth import PGEAuthManager, clear_shared_password_mfa_required, get_login_budget
 from custom_components.pge_energy.const import (
     ALERT_AUTH_FAILED,
     ALERT_AUTH_RECOVERED,
@@ -53,6 +53,7 @@ from .test_password_reject import (
 from .test_password_reject import _poll as _poll_in_this_task
 from .test_portal_auth import _mock_session_post
 
+_PASSWORD_STEP = "custom_components.pge_energy.portal_auth._cognito_password_auth"
 _SMS_CHALLENGE = (200, {"ChallengeName": "SMS_MFA", "Session": "sms-SENTINEL-session"})
 
 
@@ -82,7 +83,10 @@ async def _poll(coord) -> dict:
 
 def _mfa_warnings(caplog) -> list[logging.LogRecord]:
     return [
-        r for r in caplog.records if r.levelno == logging.WARNING and "asked for a verification code" in r.getMessage()
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING
+        and ("asked for a verification code" in r.getMessage() or "asked another entry" in r.getMessage())
     ]
 
 
@@ -269,8 +273,98 @@ async def test_second_entry_of_the_login_sends_no_password_after_the_challenge(c
         assert coord.entry.data[CONF_PASSWORD_MFA_REQUIRED] is True
         assert coord.entry.data[CONF_PASSWORD] == OLD_PASSWORD
         coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
-    assert len(_mfa_warnings(caplog)) == 2
+    # One WARNING per entry; the second says it only took the challenge over.
+    warnings = [r.getMessage() for r in _mfa_warnings(caplog)]
+    assert len(warnings) == 2
+    assert "entryAab" in warnings[0] and "logged in with the stored password" in warnings[0]
+    assert "entryBab" in warnings[1] and "asked another entry of the same PGE login" in warnings[1]
     _assert_no_secrets(caplog, second)
+
+
+@pytest.mark.asyncio
+async def test_entries_of_one_login_polling_together_send_one_password(caplog):
+    """Review finding on pull request 227: both first polls after a start run at once.
+
+    Without a lock per login both send the password before the first answer
+    (the SMS challenge) arrives, and PGE texts twice.
+    """
+    caplog.set_level(logging.DEBUG)
+    hass = SimpleNamespace(data={})
+    portal = _Portal(password_error=PGEMfaUnsupportedError("PGE account requires an unsupported MFA challenge"))
+    answer_due = asyncio.Event()
+
+    async def slow_password_step(*args, **kwargs):
+        # The challenge answer arrives only after both polls had their chance to send.
+        await answer_due.wait()
+        return await _Portal.cognito_password(portal, *args, **kwargs)
+
+    first = _shared_coordinator(hass, "entryAabcdef")
+    second = _shared_coordinator(hass, "entryBabcdef")
+    with portal.patches(), patch(_PASSWORD_STEP, slow_password_step):
+        polls = asyncio.gather(_poll(first), _poll(second))
+        # Let both polls reach the login before Cognito answers.
+        for _ in range(50):
+            await asyncio.sleep(0)
+        answer_due.set()
+        await polls
+
+    assert portal.passwords == [OLD_PASSWORD]
+    for coord in (first, second):
+        assert coord.entry.data[CONF_PASSWORD_MFA_REQUIRED] is True
+        coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
+    assert len(_mfa_warnings(caplog)) == 2
+
+
+@pytest.mark.asyncio
+async def test_refresh_only_renewals_and_other_logins_do_not_wait_for_a_password_login():
+    hass = SimpleNamespace(data={})
+    held = _shared_manager(hass)
+    refresh_only = _shared_manager(hass)
+    refresh_only._password = None  # an SMS-style entry of the same login, without a password
+    other_login = PGEAuthManager(
+        "old-bearer",
+        "enc-person",
+        ACCOUNT_ID,
+        account_key=ACCOUNT_KEY,
+        email="someone-else@example.com",
+        password=OLD_PASSWORD,
+        refresh_credential=REFRESH,
+        auth_mode=AUTH_MODE_CREDENTIAL,
+        hass=hass,
+    )
+    login = AsyncMock(return_value=_result())
+    budget = get_login_budget(hass, EMAIL)
+    with patch(_LOGIN, login):
+        async with budget.password_login_lock:
+            # Both finish while this email's password login is held.
+            await asyncio.wait_for(refresh_only.force_renew(), timeout=5)
+            await asyncio.wait_for(other_login.force_renew(), timeout=5)
+            waiting = asyncio.ensure_future(held.force_renew())
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not waiting.done()
+        await waiting
+    assert [c.kwargs["password"] for c in login.await_args_list] == [None, OLD_PASSWORD, OLD_PASSWORD]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_password_login_releases_the_logins_lock():
+    hass = SimpleNamespace(data={})
+    mgr = _shared_manager(hass)
+    started = asyncio.Event()
+
+    async def hang(**_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    with patch(_LOGIN, side_effect=hang):
+        task = asyncio.ensure_future(mgr.force_renew())
+        await started.wait()
+        assert get_login_budget(hass, EMAIL).password_login_lock.locked()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not get_login_budget(hass, EMAIL).password_login_lock.locked()
 
 
 @pytest.mark.asyncio
