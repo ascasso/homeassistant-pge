@@ -43,6 +43,7 @@ from .const import (
     CONF_AUTO_BACKFILL,
     CONF_BEARER_TOKEN,
     CONF_CAPTURE_GRAPHQL_DIAGNOSTICS,
+    CONF_DEVICE_KEY,
     CONF_EMAIL,
     CONF_ENCRYPTED_ACCOUNT_NUMBER,
     CONF_ENCRYPTED_PERSON_ID,
@@ -50,6 +51,7 @@ from .const import (
     CONF_ENCRYPTED_SA_ID,
     CONF_INCLUDE_BILLING,
     CONF_PASSWORD,
+    CONF_PASSWORD_MFA_REQUIRED,
     CONF_PASSWORD_REJECTED,
     CONF_REFRESH_CREDENTIAL,
     CONF_TOKEN_EXPIRES_AT,
@@ -246,8 +248,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
         account_id=account_id,
         account_key=account_key,
         email=entry.data.get(CONF_EMAIL),
+        # Stored only for an account without MFA. An entry that signed in with
+        # an SMS code has none and renews with its device-bound refresh.
         password=entry.data.get(CONF_PASSWORD),
         refresh_credential=entry.data.get(CONF_REFRESH_CREDENTIAL),
+        device_key=entry.data.get(CONF_DEVICE_KEY),
         auth_mode=auth_mode,
         token_expires_at=_parse_expires_at(entry.data.get(CONF_TOKEN_EXPIRES_AT)),
         encrypted_account_number=entry.data.get(CONF_ENCRYPTED_ACCOUNT_NUMBER),
@@ -255,6 +260,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
         encrypted_sa_id=entry.data.get(CONF_ENCRYPTED_SA_ID),
         hass=hass,
         password_rejected=entry.data.get(CONF_PASSWORD_REJECTED) is True,
+        password_mfa_required=entry.data.get(CONF_PASSWORD_MFA_REQUIRED) is True,
     )
 
     # Persist immutable account_key on first run / migration.
@@ -677,7 +683,7 @@ def _async_setup_services(hass: HomeAssistant) -> None:
             raise HomeAssistantError("Config entry not found")
         await coordinator.ptr.async_acknowledge_detection()
 
-    # Admin only: a refresh logs in to PGE with the stored password, and the
+    # Admin only: a refresh logs in to PGE with the stored password or session, and the
     # others start long imports or change retained data. A call with no user in
     # its context (automations, scripts, the panel's own admin session through
     # the websocket) is allowed by Home Assistant.

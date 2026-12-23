@@ -21,6 +21,7 @@ from pytest_homeassistant_custom_component.common import (
 from custom_components.pge_energy import (
     _async_post_setup_body,
     async_migrate_entry,
+    async_setup_entry,
 )
 from custom_components.pge_energy.config_flow import PGEConfigFlow, PGEOptionsFlow
 from custom_components.pge_energy.const import (
@@ -29,10 +30,12 @@ from custom_components.pge_energy.const import (
     CONF_ACCOUNT_KEY,
     CONF_AUTH_MODE,
     CONF_BEARER_TOKEN,
+    CONF_DEVICE_KEY,
     CONF_EMAIL,
     CONF_ENCRYPTED_PERSON_ID,
     CONF_PASSWORD,
     CONF_POLLING_INTERVAL,
+    CONF_REFRESH_CREDENTIAL,
     DOMAIN,
 )
 from custom_components.pge_energy.coordinator import (
@@ -57,10 +60,12 @@ _ENTRY_DATA = {
 }
 
 
-def _add_entry(hass, *, entry_id: str = "entry1", options: dict | None = None, version: int = 2):
+def _add_entry(
+    hass, *, entry_id: str = "entry1", options: dict | None = None, version: int = 2, data: dict | None = None
+):
     entry = MockConfigEntry(
         domain=DOMAIN,
-        data=dict(_ENTRY_DATA),
+        data=dict(_ENTRY_DATA if data is None else data),
         options=options or {CONF_POLLING_INTERVAL: 4},
         title="PGE 1071234567",
         unique_id="1071234567",
@@ -256,6 +261,72 @@ async def test_credentials_reload_once():
             assert reloads == ["entry1", "entry1"]
             assert entry.data[CONF_BEARER_TOKEN] == "new-token"
         await _stop_hass(hass)
+
+
+class _StopAtStoreLoadError(Exception):
+    """End setup before unrelated store and platform work."""
+
+
+async def _coordinator_built_by_setup(hass, entry) -> PGECoordinator:
+    coordinators = []
+
+    async def _capture(coordinator):
+        coordinators.append(coordinator)
+        raise _StopAtStoreLoadError
+
+    with (
+        patch.object(PGECoordinator, "async_load_store", _capture),
+        patch("custom_components.pge_energy.aiohttp_client.async_get_clientsession", return_value=MagicMock()),
+        pytest.raises(_StopAtStoreLoadError),
+    ):
+        await async_setup_entry(hass, entry)
+
+    return coordinators[0]
+
+
+async def test_bound_refresh_rotates_credential_without_losing_device_on_restart():
+    initial_data = {**_ENTRY_DATA, CONF_REFRESH_CREDENTIAL: "initial-refresh", CONF_DEVICE_KEY: "confirmed-device"}
+    account_id = initial_data[CONF_ACCOUNT_ID]
+    login = AsyncMock(
+        side_effect=[
+            PortalAuthResult("rotated-token", "enc-person", [account_id], None, "rotated-refresh"),
+            PortalAuthResult("restarted-token", "enc-person", [account_id], None, None),
+        ]
+    )
+    with patch("custom_components.pge_energy.portal_auth.async_login_or_refresh", login):
+        async with async_test_home_assistant(load_registries=False) as hass:
+            hass.config_entries._async_schedule_save = lambda: None
+            entry = _add_entry(hass, data=initial_data)
+            coordinator = await _coordinator_built_by_setup(hass, entry)
+
+            assert await coordinator.auth_manager.ensure_valid_token() == "rotated-token"
+            coordinator.persist_auth_to_entry()
+            saved = dict(entry.data)
+            assert saved[CONF_BEARER_TOKEN] == "rotated-token"
+            assert saved[CONF_REFRESH_CREDENTIAL] == "rotated-refresh"
+            assert saved[CONF_DEVICE_KEY] == "confirmed-device"
+            # The second HA instance needs this test's event-loop executor too.
+            await hass.async_stop(force=True)
+            await hass.async_block_till_done()
+
+        async with async_test_home_assistant(load_registries=False) as hass:
+            hass.config_entries._async_schedule_save = lambda: None
+            restored = _add_entry(hass, data=saved)
+            coordinator = await _coordinator_built_by_setup(hass, restored)
+            assert await coordinator.auth_manager.ensure_valid_token() == "restarted-token"
+            coordinator.persist_auth_to_entry()
+            assert restored.data[CONF_BEARER_TOKEN] == "restarted-token"
+            assert restored.data[CONF_REFRESH_CREDENTIAL] == "rotated-refresh"
+            assert restored.data[CONF_DEVICE_KEY] == "confirmed-device"
+            await _stop_hass(hass)
+
+    first, restarted = login.await_args_list
+    assert first.kwargs["refresh_credential"] == "initial-refresh"
+    assert restarted.kwargs["refresh_credential"] == "rotated-refresh"
+    for renewal in (first, restarted):
+        assert renewal.kwargs["device_key"] == "confirmed-device"
+        assert renewal.kwargs["password"] is None
+        assert not renewal.kwargs.get("use_srp")
 
 
 def _make_coordinator(entry_id: str = "entry1") -> PGECoordinator:
@@ -585,6 +656,7 @@ def _real_hass_coordinator(hass, entry) -> PGECoordinator:
     auth.account_key = "keykeykeykeykeyk"
     auth.auth_mode = AUTH_MODE_CREDENTIAL
     auth.password_rejected = False
+    auth.password_mfa_required = False
     auth.ensure_valid_token = AsyncMock(return_value="tok")
     auth.persistable_auth_data = MagicMock(return_value={CONF_BEARER_TOKEN: "tok"})
     auth.cognito_rate_limit_remaining_seconds = MagicMock(return_value=0.0)

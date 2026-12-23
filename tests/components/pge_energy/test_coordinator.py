@@ -16,6 +16,7 @@ from custom_components.pge_energy import backfill as backfill_mod
 from custom_components.pge_energy import store as store_mod
 from custom_components.pge_energy.alert_state import AlertState, FailureStreak
 from custom_components.pge_energy.billing_models import BillingFreshness, TodSavingsSummary, TodSummarySnapshot
+from custom_components.pge_energy.const import CONF_BEARER_TOKEN, CONF_DEVICE_KEY, CONF_REFRESH_CREDENTIAL
 from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
 from custom_components.pge_energy.exceptions import (
     PGEAuthenticationError,
@@ -55,7 +56,7 @@ def _full_day_intervals(day: date, account_key: str = "key") -> list[UsageInterv
     return intervals
 
 
-def _make_coordinator(*, auth_mode: str = "credential") -> PGECoordinator:
+def _make_coordinator(*, auth_mode: str = "credential", **entry_data) -> PGECoordinator:
     hass = MagicMock()
     hass.config_entries.async_update_entry = MagicMock()
     # Every poll now flushes the alert state (fork issue 202), so a poll whose
@@ -68,6 +69,7 @@ def _make_coordinator(*, auth_mode: str = "credential") -> PGECoordinator:
         "account_id": "acct",
         "account_key": "keykeykeykeykeyk",
         "correction_window": 2,
+        **entry_data,
     }
     auth = MagicMock()
     auth.account_key = "keykeykeykeykeyk"
@@ -77,11 +79,63 @@ def _make_coordinator(*, auth_mode: str = "credential") -> PGECoordinator:
     auth.persistable_auth_data = MagicMock(return_value={"bearer_token": "tok"})
     auth.cognito_rate_limit_remaining_seconds = MagicMock(return_value=0.0)
     auth.password_rejected = False
+    auth.password_mfa_required = False
     client = MagicMock()
     coord = PGECoordinator(hass, entry, auth, client)
     # The record of parked totals is built: these tests are not about its migration.
     coord._import_store = ImportStoreData(account_key="keykeykeykeykeyk", coarse_provenance_migration_done=True)
     return coord
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("new_refresh", "new_device"),
+    [
+        ("new-refresh", "new-device"),
+        ("initial-refresh", "new-device"),
+        ("new-refresh", "initial-device"),
+        ("new-refresh", None),
+    ],
+    ids=["replacement-pair", "device-only", "refresh-only", "unbound-replacement"],
+)
+async def test_inflight_auth_write_does_not_overwrite_replacement_credentials(new_refresh, new_device):
+    coord = _make_coordinator(**{CONF_REFRESH_CREDENTIAL: "initial-refresh", CONF_DEVICE_KEY: "initial-device"})
+    saved = {**coord.entry.data, CONF_BEARER_TOKEN: "new-bearer", CONF_REFRESH_CREDENTIAL: new_refresh}
+    if new_device is None:
+        del saved[CONF_DEVICE_KEY]
+    else:
+        saved[CONF_DEVICE_KEY] = new_device
+    coord.entry.data = saved.copy()
+    coord.auth_manager.persistable_auth_data.return_value = {
+        CONF_BEARER_TOKEN: "stale-bearer",
+        CONF_REFRESH_CREDENTIAL: "stale-rotation",
+        CONF_DEVICE_KEY: "initial-device",
+    }
+
+    coord.persist_auth_to_entry()
+
+    coord.hass.config_entries.async_update_entry.assert_not_called()
+    assert coord.entry.data == saved
+
+
+@pytest.mark.asyncio
+async def test_auth_write_persists_successive_rotations_for_the_loaded_binding():
+    coord = _make_coordinator(**{CONF_REFRESH_CREDENTIAL: "initial-refresh", CONF_DEVICE_KEY: "device"})
+
+    def update(entry, *, data):
+        entry.data = data
+
+    coord.hass.config_entries.async_update_entry.side_effect = update
+    for generation in range(1, 3):
+        coord.auth_manager.persistable_auth_data.return_value = {
+            CONF_BEARER_TOKEN: f"bearer-{generation}",
+            CONF_REFRESH_CREDENTIAL: f"refresh-{generation}",
+            CONF_DEVICE_KEY: "device",
+        }
+        coord.persist_auth_to_entry()
+        assert coord.entry.data[CONF_BEARER_TOKEN] == f"bearer-{generation}"
+        assert coord.entry.data[CONF_REFRESH_CREDENTIAL] == f"refresh-{generation}"
+        assert coord.entry.data[CONF_DEVICE_KEY] == "device"
 
 
 @pytest.mark.asyncio
@@ -2145,6 +2199,20 @@ async def test_backfill_poll_does_not_force_credential_login():
     coord.auth_manager.force_renew = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
     await coord._async_update_data()
     assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("password_mode", "forced"), [(True, True), (False, False)], ids=["password", "sms"])
+async def test_poll_forces_a_login_only_for_a_password_entry(password_mode, forced):
+    """A password entry logs in at every poll as before; an SMS entry reuses its bearer until due."""
+    coord = _make_coordinator(auth_mode="credential")
+    _retain_usage(coord)
+    _bind_reauth(coord)
+    coord.auth_manager.password_mode = password_mode
+    coord.client.get_usage = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
+    coord.auth_manager.force_renew = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
+    await coord._async_update_data()
+    assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is forced
 
 
 @pytest.mark.asyncio

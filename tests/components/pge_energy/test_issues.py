@@ -83,6 +83,7 @@ def _coordinator(hass, entry, state: AlertState | None = None) -> PGECoordinator
     auth.account_key = "abcd1234abcd1234"
     auth.auth_mode = AUTH_MODE_CREDENTIAL
     auth.password_rejected = False
+    auth.password_mfa_required = False
     coord = PGECoordinator(hass, entry, auth, MagicMock())
     coord._import_store = ImportStoreData(account_key="abcd1234abcd1234")
     if state is not None:

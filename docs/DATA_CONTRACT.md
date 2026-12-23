@@ -392,8 +392,8 @@ Formats: `since`, `last_success` and the stored `last_alert_at` are UTC ISO time
 
 | `alert_type` | `source` | Fields | Sent by |
 | --- | --- | --- | --- |
-| `auth_failed` | `login` | `reason` (`password_rejected`, `auth`, `mfa_unsupported`), `since` | `PGECoordinator._request_reauth` (every reauth request, including each poll while the password stays rejected) and the two MFA branches; once per streak |
-| `auth_recovered` | `login` | `since` | The poll-start login succeeded and `auth_manager.password_rejected` is False, after `auth_failed` |
+| `auth_failed` | `login` | `reason` (`password_rejected`, `auth`, `mfa_unsupported`), `since` | `PGECoordinator._request_reauth` (every reauth request, including each poll while the password stays rejected or PGE asks a background login for an SMS code, `mfa_unsupported`) and the two MFA branches; once per streak |
+| `auth_recovered` | `login` | `since` | The poll got a token at its start (a login, or a kept bearer that is not yet due), PGE then accepted a usage request of that poll (`_auth_recovery_pending`), and `auth_manager.password_rejected` and `password_mfa_required` are still False at that moment, after `auth_failed` |
 | `sync_failed` | `poll` | `reason`, `failed_polls`, `since`, `last_success` (`freshness.last_successful_update`, or null) | `note_poll_failed` at the `SYNC_FAILURE_ALERT_POLLS` (3) failed poll in a row; once per streak |
 | `sync_recovered` | `poll` | `since`, `failed_polls` (the streak's final count) | `note_poll_succeeded` at the final `return` of a poll that ran (partial polls included), after `sync_failed` |
 | `billing_sync_failed` | `billing` | `reason`, `failed_syncs`, `since`, `last_success` (`billing_freshness.last_success`, or null) | The billing sync's `except`, at the `BILLING_FAILURE_ALERT_SYNCS` (3) failed sync in a row |
@@ -423,7 +423,7 @@ Rules (`alert_lifecycle.py`, `alert_manager.py`):
 
 Known limits:
 
-- One poll can send `auth_recovered` and then `auth_failed`: the poll-start login works and a later renewal in the same poll fails.
+- One poll can send `auth_recovered` and then `auth_failed`: PGE accepts a usage request of the poll and a later renewal in the same poll fails.
 - An exception that escapes the poll outside its soft-fail paths counts no usage failure.
 - The Failed days sensor updates at the next listener update, not at the moment a backfill completes a day.
 - A baseline holding only a bill's `period_end`, followed by a new bill with only a `bill_date`, has nothing to compare: the new values are stored without an alert.

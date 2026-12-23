@@ -2,19 +2,22 @@
 
 ## Supported authentication
 
-- **Production:** PGE portal **email + password** plus **account number** per config entry (no MFA).
-- **Unsupported:** MFA, CAPTCHA, device attestation challenges — fail closed.
+- **Production:** PGE portal **email + password** plus **account number** per config entry. The sign-in decides the mode:
+  - **No MFA:** the password is stored and the integration logs in with it unattended.
+  - **SMS verification:** the user enters the texted code in Home Assistant (setup, reauth, Update credentials); the entry keeps a device-bound refresh token and no password, and no background login may trigger an SMS.
+- **Unsupported:** Non-SMS MFA, CAPTCHA and device attestation challenges fail closed.
 - **Removed:** Manual bearer-token paste (alpha path). Legacy `auth_mode=manual_token` entries may still load until reauth upgrades them to credentials.
 
 ## Sensitive fields (never log / never commit)
 
 - Bearer / access tokens
 - Refresh / session secrets
+- Cognito device keys, SRP proofs, salts, verifiers and generated device passwords
 - Encrypted person IDs
 - Full account numbers
 - Email addresses
 - Passwords
-- MFA codes (not supported; still never log if observed)
+- MFA codes and pending verification sessions
 
 ## Where tokens go
 
@@ -28,7 +31,9 @@ Requests to PGE and Cognito never follow redirects (`allow_redirects=False`), so
 
 | Data                                 | Location         | Notes                                                                      |
 | ------------------------------------ | ---------------- | -------------------------------------------------------------------------- |
-| Email, password, refresh token       | HA config entry  | Not encrypted; see [Credentials at rest](#credentials-at-rest)             |
+| Email, refresh token                 | HA config entry  | Not encrypted; see [Credentials at rest](#credentials-at-rest)             |
+| Password (accounts without MFA only) | HA config entry  | Not encrypted; never stored for an SMS account                             |
+| Device key (SMS accounts only)       | HA config entry  | Not encrypted; sent only with Cognito refresh requests                     |
 | Short-lived access token             | HA config entry  | Written back after each renewal; not encrypted                             |
 | Immutable `account_key`              | HA config entry  | Not derived from renewable person IDs                                      |
 | Encrypted account / premise / SA ids | HA config entry  | Opaque portal identifiers for billing/programs; redact in diagnostics/logs |
@@ -37,7 +42,7 @@ Requests to PGE and Cognito never follow redirects (`allow_redirects=False`), so
 
 ## Credentials at rest
 
-The PGE email, password and refresh token are stored in the Home Assistant config entry, in the file `.storage/core.config_entries`. The file is not encrypted. Every Home Assistant integration keeps its config entry data this way. The short-lived access token is stored there too.
+The PGE email, the refresh token and, for an account without MFA, the password are stored in the Home Assistant config entry, in the file `.storage/core.config_entries`. For an account with SMS verification the entry holds the confirmed device key instead, and no password: a sign-in that needed an SMS code removes a password stored earlier. The file is not encrypted. Every Home Assistant integration keeps its config entry data this way. The short-lived access token is stored there too.
 
 The file is in the config folder, and every Home Assistant backup includes the config folder. Anyone who can read the config folder, or a backup of it, can log in to the PGE account.
 
@@ -49,9 +54,20 @@ What to do:
 
 Diagnostics redact these fields (see below), so a diagnostics download does not carry them.
 
-## No MFA
+## Accounts without MFA
 
-The integration cannot answer an MFA or CAPTCHA challenge, so the PGE account must have MFA switched off. The password alone then opens the PGE account. Use a long, unique password for it, and see [Credentials at rest](#credentials-at-rest) for how the password is kept.
+The integration logs in with the stored password at the start of each sync, so for such an account the password alone opens the PGE account. Use a long, unique password for it, and see [Credentials at rest](#credentials-at-rest) for how the password is kept. If PGE turns on SMS verification for the account, the next background login stops at the challenge: it sends nothing more, the entry, and every other entry of the same PGE login, stops using the password (entry data `password_mfa_required`), and Home Assistant asks you to sign in again for each; polls go on with the refresh token meanwhile.
+
+## SMS verification
+
+Keep two-step authentication enabled. For such an account the password and verification codes are used only during interactive
+sign-in, and the password is not stored. The pending challenge stays in memory. If the refresh token is refused, sign in again through HA.
+There is no SMS forwarding, code storage or automatic password fallback.
+
+Home Assistant proves the password using Cognito SRP. When Cognito supplies new device metadata at sign-in,
+HA confirms the device with the Cognito access token and a fresh verifier. HA does not opt in to remembering
+the device for sign-in. The generated device password and verifier are discarded. Only the confirmed device
+key accompanies refresh requests; it is never sent to the PGE usage or billing endpoints.
 
 ## Diagnostics redaction
 
@@ -73,7 +89,7 @@ A bill PDF holds the customer name, service address, account number, usage, and 
 
 - Static HTTP paths `/pge_energy_frontend/` and `/pge_energy_brand/` are unauthenticated (HA static-path default). They serve **only** the panel ES modules, vendored Apache ECharts, and bundled brand images — never Python sources, Store data, or credentials. Two prefixes are used so the integration package root is never exposed.
 - Sidebar panel `/pge` and websocket commands `pge_energy/accounts` / `pge_energy/sync/subscribe` / `pge_energy/bill_pdf/sign` require an **admin** Home Assistant user.
-- Every `pge_energy` service is registered with `async_register_admin_service`, so a signed-in non-admin user, or a stolen non-admin token, cannot call it (Home Assistant answers `Unauthorized`). That covers `refresh` (each refresh logs in to PGE with the stored password), `backfill`, `reset_import_checkpoint`, the bill PDF services, and the Peak Time Rebate services. A call with no user in its context, as an automation or script run by Home Assistant makes it, is allowed.
+- Every `pge_energy` service is registered with `async_register_admin_service`, so a signed-in non-admin user, or a stolen non-admin token, cannot call it (Home Assistant answers `Unauthorized`). That covers `refresh` (each refresh logs in to PGE with the stored password or session), `backfill`, `reset_import_checkpoint`, the bill PDF services, and the Peak Time Rebate services. A call with no user in its context, as an automation or script run by Home Assistant makes it, is allowed.
 - Websocket payloads are credential-free (account_key, entity/statistic ids, sync progress, options). No password, bearer token, refresh secret, or encrypted person/account/premise/SA ids.
 
 ## Credential revocation
@@ -85,8 +101,8 @@ A bill PDF holds the customer name, service address, account number, usage, and 
 ## Options / reauth
 
 - **Sync settings** live in `entry.options` (polling, history, backfill flags, `include_billing` — no passwords).
-- **Update credentials** writes email/password or refresh secret into `entry.data` only (plus best-effort encrypted billing ids); never changes account number, immutable `account_key`, or statistic IDs (account number shown read-only).
-- Reauth uses email/password only (no token paste). Config-entry unique id is account-scoped so the same PGE account cannot be added twice.
+- **Update credentials** writes email/password (account without MFA) or the device-bound session (SMS account) into `entry.data` only (plus best-effort encrypted billing ids), after checking access to the configured account; never changes account number, immutable `account_key`, or statistic IDs (account number shown read-only).
+- Reauth uses email/password plus the SMS code when PGE texts one (no token paste). Config-entry unique id is account-scoped so the same PGE account cannot be added twice.
 - A failed renew/poll must not wipe already-downloaded usage or billing: sensors keep last-known values, recorder statistics stay, and credential reauth is requested without destroying history.
 - Cognito InitiateAuth throttle / password-attempt lockout is treated as a rate limit (shared per-email cooldown): soft-fail without treating it as bad credentials or opening reauth. See [`docs/AUTH_DISCOVERY.md`](docs/AUTH_DISCOVERY.md).
 

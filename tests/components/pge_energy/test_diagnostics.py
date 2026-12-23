@@ -10,6 +10,8 @@ from homeassistant.core import HomeAssistant
 from custom_components.pge_energy.alert_state import AlertState, FailureStreak
 from custom_components.pge_energy.const import (
     CONF_CAPTURE_GRAPHQL_DIAGNOSTICS,
+    CONF_DEVICE_KEY,
+    CONF_REFRESH_CREDENTIAL,
     VERSION,
 )
 from custom_components.pge_energy.diagnostics import async_get_config_entry_diagnostics
@@ -53,7 +55,12 @@ async def test_diagnostics_reports_safe_capture_status_and_current_version():
     )
     entry = MagicMock()
     entry.entry_id = "entry-1"
-    entry.data = {"email": "private@example.com", "bearer_token": "secret"}
+    entry.data = {
+        "email": "private@example.com",
+        "bearer_token": "secret",
+        CONF_REFRESH_CREDENTIAL: "private-refresh",
+        CONF_DEVICE_KEY: "private-device",
+    }
     entry.options = {CONF_CAPTURE_GRAPHQL_DIAGNOSTICS: True}
     # A spec'd mock has only the attributes a real instance has. A bare
     # MagicMock accepted `hass.version`, which does not exist (fork issue 61).
@@ -92,3 +99,6 @@ async def test_diagnostics_reports_safe_capture_status_and_current_version():
     assert "312.34" not in str(alert_block)
     assert result["config_entry_data"]["email"] == "**REDACTED**"
     assert result["config_entry_data"]["bearer_token"] == "**REDACTED**"
+    assert result["config_entry_data"][CONF_REFRESH_CREDENTIAL] == "**REDACTED**"
+    assert result["config_entry_data"][CONF_DEVICE_KEY] == "**REDACTED**"
+    assert "private-device" not in repr(result)

@@ -233,6 +233,56 @@ async def test_cognito_password_login_is_not_redirected(
     assert len(_warnings(caplog)) == 1
 
 
+async def test_srp_proof_is_not_redirected(
+    servers: Any, session: aiohttp.ClientSession, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    redirect, sink = await _redirect_pair(servers)
+
+    def challenge(request: web.Request, body: bytes) -> web.StreamResponse:
+        if request.headers["X-Amz-Target"].endswith(".InitiateAuth"):
+            return web.json_response(
+                {
+                    "ChallengeName": "PASSWORD_VERIFIER",
+                    "Session": "synthetic-session",
+                    "ChallengeParameters": {
+                        "USER_ID_FOR_SRP": "synthetic-user",
+                        "SALT": "ab12",
+                        "SRP_B": "beef",
+                        "SECRET_BLOCK": "c3ludGhldGlj",
+                    },
+                }
+            )
+        return redirect.respond(request, body)
+
+    pge = await servers(challenge)
+    monkeypatch.setattr(portal_auth, "COGNITO_URL", f"{pge.origin}/")
+    with caplog.at_level(logging.DEBUG), pytest.raises(PGERedirectError):
+        await portal_auth._cognito_password_auth(session, email="user@example.test", password=PASSWORD, use_srp=True)
+    assert len(pge.seen) == 2
+    assert pge.carried("PASSWORD_CLAIM_SIGNATURE")
+    assert not pge.carried(PASSWORD)
+    assert "synthetic-session" not in caplog.text
+    _assert_nothing_followed(sink, caplog)
+
+
+async def test_device_confirmation_is_not_redirected(
+    servers: Any, session: aiohttp.ClientSession, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    pge, sink = await _redirect_pair(servers)
+    monkeypatch.setattr(portal_auth, "COGNITO_URL", f"{pge.origin}/")
+    auth = {
+        "AccessToken": "synthetic-device-access",
+        "NewDeviceMetadata": {"DeviceKey": "private-key", "DeviceGroupKey": "private-group"},
+    }
+    with caplog.at_level(logging.DEBUG), pytest.raises(PGERedirectError):
+        await portal_auth._confirm_device(session, auth)
+    assert len(pge.seen) == 1
+    assert pge.carried("synthetic-device-access") and pge.carried("private-key")
+    assert "synthetic-device-access" not in caplog.text
+    assert "private-key" not in caplog.text
+    _assert_nothing_followed(sink, caplog)
+
+
 async def test_cognito_refresh_is_not_redirected(
     servers: Any, session: aiohttp.ClientSession, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -240,9 +290,13 @@ async def test_cognito_refresh_is_not_redirected(
     monkeypatch.setattr(portal_auth, "COGNITO_URL", f"{pge.origin}/")
     with caplog.at_level(logging.DEBUG), pytest.raises(PGERedirectError):
         await portal_auth._refresh_with_cognito_token(
-            session, refresh_credential=REFRESH, host_resolver=_resolver(pge.origin, verified=pge.origin)
+            session,
+            refresh_credential=REFRESH,
+            device_key="private-key",
+            host_resolver=_resolver(pge.origin, verified=pge.origin),
         )
-    assert pge.carried(REFRESH)
+    assert pge.carried(REFRESH) and pge.carried("private-key")
+    assert "private-key" not in caplog.text
     _assert_nothing_followed(sink, caplog)
 
 

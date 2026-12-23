@@ -3,11 +3,11 @@
     "step": {
       "user": {
         "title": "Connect to Portland General Electric",
-        "description": "Sign in with the PGE account email and password. MFA-enabled accounts are not supported."
+        "description": "Sign in with your PGE email and password. If PGE texts you a sign-in code, you can enter it in the next step."
       },
       "credential": {
         "title": "PGE email and password",
-        "description": "Enter the PGE login and the account number for this entry. The same email/password can be used for multiple entries with different account numbers. MFA-enabled accounts are not supported.",
+        "description": "Enter your PGE email, password, and account number. You can use the same login for separate entries with different account numbers. If PGE texts you a sign-in code, you enter it next and the password is not saved; otherwise the password is saved so Home Assistant can sign in again on its own.",
         "data": {
           "email": "Email",
           "password": "Password",
@@ -16,17 +16,31 @@
       },
       "reauth_credential": {
         "title": "Reauthenticate with PGE",
-        "description": "Enter your PGE email and password. MFA accounts are unsupported. Account number stays fixed for this entry.",
+        "description": "Enter your PGE email and password. This entry keeps its account number. If PGE texts you a sign-in code, you enter it next and the password is not saved; otherwise the password is saved.",
         "data": {
           "email": "Email",
           "password": "Password"
+        }
+      },
+      "sms_code": {
+        "title": "Verify your PGE sign-in",
+        "description": "Enter the six-digit code PGE sent by text. To go back without verifying, turn on **Return to sign-in** and submit.",
+        "data": {
+          "code": "Text message code",
+          "use_different_credentials": "Return to sign-in"
         }
       }
     },
     "error": {
       "cannot_connect": "Failed to connect to PGE API",
       "invalid_auth": "Invalid authentication credentials",
-      "mfa_unsupported": "This PGE account requires MFA, which is not supported",
+      "mfa_unsupported": "PGE requested a verification method other than SMS, or did not provide a usable SMS challenge.",
+      "sign_in_pending": "Sign-in is already in progress. Wait for the verification prompt.",
+      "invalid_sms_code_format": "Enter exactly six digits, including any leading zero.",
+      "invalid_sms_code": "PGE did not accept that code. Check the text message and try again.",
+      "sms_code_expired": "The sign-in session has expired. Sign in again to request a new code.",
+      "no_refresh_credential": "PGE did not provide a refresh credential. Home Assistant cannot keep this account connected without it. Try signing in again.",
+      "device_confirmation_failed": "PGE did not confirm this device. Home Assistant cannot keep this account connected. Try signing in again.",
       "captcha_unsupported": "PGE login requires CAPTCHA/device challenge, which is not supported",
       "rate_limited": "Too many sign-in attempts. Wait a few minutes and try again.",
       "no_accounts": "No PGE accounts were discovered for this login",
@@ -131,7 +145,7 @@
       },
       "credentials": {
         "title": "Update PGE credentials",
-        "description": "Account {account_id} stays fixed. Email/password renew auth only; statistic IDs are unchanged. {password_status}",
+        "description": "Account {account_id} and its statistic IDs stay the same. Enter your PGE email and password to sign in again. {password_status}",
         "data": {
           "account_id": "Account number",
           "email": "Email",
@@ -140,12 +154,27 @@
         "data_description": {
           "password": "When a password is already saved, this field is pre-filled (masked). Use the eye icon to reveal it."
         }
+      },
+      "sms_code": {
+        "title": "Verify your PGE sign-in",
+        "description": "Enter the six-digit code PGE sent by text. To go back without verifying, turn on **Return to sign-in** and submit.",
+        "data": {
+          "code": "Text message code",
+          "use_different_credentials": "Return to sign-in"
+        }
       }
     },
     "error": {
       "cannot_connect": "Failed to connect to PGE API",
       "invalid_auth": "Invalid authentication credentials",
-      "mfa_unsupported": "This PGE account requires MFA, which is not supported",
+      "mfa_unsupported": "PGE requested a verification method other than SMS, or did not provide a usable SMS challenge.",
+      "sign_in_pending": "Sign-in is already in progress. Wait for the verification prompt.",
+      "invalid_sms_code_format": "Enter exactly six digits, including any leading zero.",
+      "invalid_sms_code": "PGE did not accept that code. Check the text message and try again.",
+      "sms_code_expired": "The sign-in session has expired. Sign in again to request a new code.",
+      "no_refresh_credential": "PGE did not provide a refresh credential. Home Assistant cannot keep this account connected without it. Try signing in again.",
+      "device_confirmation_failed": "PGE did not confirm this device. Home Assistant cannot keep this account connected. Try signing in again.",
+      "account_not_found": "That account number was not found for this login. Use credentials for the existing account.",
       "captcha_unsupported": "PGE login requires CAPTCHA/device challenge, which is not supported",
       "rate_limited": "Too many sign-in attempts. Wait a few minutes and try again.",
       "history_start_required": "History start date is required when mode is From start date",
