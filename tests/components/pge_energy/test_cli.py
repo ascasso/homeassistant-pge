@@ -73,6 +73,28 @@ def _set_credential_env(monkeypatch, *, account_id: str = "acct0001") -> None:
     monkeypatch.setenv("PGE_ACCOUNT_ID", account_id)
 
 
+async def test_cli_renews_with_bound_credential_returned_by_login(monkeypatch):
+    _set_credential_env(monkeypatch)
+    monkeypatch.delenv("PGE_REFRESH_CREDENTIAL", raising=False)
+    login = AsyncMock(
+        side_effect=[
+            portal_auth.PortalAuthResult("old", "person", ["acct0001"], None, "refresh", device_key="bound-device"),
+            portal_auth.PortalAuthResult("renewed", "person", ["acct0001"], None, None),
+        ]
+    )
+    with patch.object(portal_auth, "async_login_or_refresh", login):
+        auth = await cli._resolve_auth_manager(ask=False)
+        assert await auth.ensure_valid_token() == "renewed"
+
+    initial, renewal = login.await_args_list
+    assert initial.kwargs["password"] == "secret"
+    assert not initial.kwargs.get("use_srp")
+    assert renewal.kwargs["password"] is None
+    assert renewal.kwargs["refresh_credential"] == "refresh"
+    assert renewal.kwargs["device_key"] == "bound-device"
+    assert not renewal.kwargs.get("use_srp")
+
+
 class TestCliValidate:
     def test_missing_env(self, monkeypatch):
         monkeypatch.delenv("PGE_BEARER_TOKEN", raising=False)
@@ -258,6 +280,7 @@ class TestCliLogin:
             account_ids=["0000000000"],
             expires_at=None,
             refresh_credential="refresh",
+            device_key="private-device",
         )
         with patch(
             "custom_components.pge_energy.cli.portal_auth.async_login_or_refresh",
@@ -265,4 +288,6 @@ class TestCliLogin:
         ):
             code = cli.main(["login"])
         assert code == cli.EXIT_OK
-        assert "OK login" in capsys.readouterr().out
+        output = capsys.readouterr().out
+        assert "OK login" in output
+        assert "private-device" not in output

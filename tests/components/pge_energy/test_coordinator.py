@@ -5,7 +5,7 @@ import dataclasses
 import logging
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from homeassistant.helpers.update_coordinator import UpdateFailed
@@ -13,6 +13,7 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 from custom_components.pge_energy import store as store_mod
 from custom_components.pge_energy.alert_state import AlertState, FailureStreak
 from custom_components.pge_energy.billing_models import BillingFreshness, TodSavingsSummary, TodSummarySnapshot
+from custom_components.pge_energy.const import CONF_BEARER_TOKEN, CONF_DEVICE_KEY, CONF_REFRESH_CREDENTIAL
 from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
 from custom_components.pge_energy.exceptions import (
     PGEAuthenticationError,
@@ -51,7 +52,7 @@ def _full_day_intervals(day: date, account_key: str = "key") -> list[UsageInterv
     return intervals
 
 
-def _make_coordinator(*, auth_mode: str = "credential") -> PGECoordinator:
+def _make_coordinator(*, auth_mode: str = "credential", **entry_data) -> PGECoordinator:
     hass = MagicMock()
     hass.config_entries.async_update_entry = MagicMock()
     # Every poll now flushes the alert state (fork issue 202), so a poll whose
@@ -64,6 +65,7 @@ def _make_coordinator(*, auth_mode: str = "credential") -> PGECoordinator:
         "account_id": "acct",
         "account_key": "keykeykeykeykeyk",
         "correction_window": 2,
+        **entry_data,
     }
     auth = MagicMock()
     auth.account_key = "keykeykeykeykeyk"
@@ -78,6 +80,57 @@ def _make_coordinator(*, auth_mode: str = "credential") -> PGECoordinator:
     # The record of parked totals is built: these tests are not about its migration.
     coord._import_store = ImportStoreData(account_key="keykeykeykeykeyk", coarse_provenance_migration_done=True)
     return coord
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("new_refresh", "new_device"),
+    [
+        ("new-refresh", "new-device"),
+        ("initial-refresh", "new-device"),
+        ("new-refresh", "initial-device"),
+        ("new-refresh", None),
+    ],
+    ids=["replacement-pair", "device-only", "refresh-only", "unbound-replacement"],
+)
+async def test_inflight_auth_write_does_not_overwrite_replacement_credentials(new_refresh, new_device):
+    coord = _make_coordinator(**{CONF_REFRESH_CREDENTIAL: "initial-refresh", CONF_DEVICE_KEY: "initial-device"})
+    saved = {**coord.entry.data, CONF_BEARER_TOKEN: "new-bearer", CONF_REFRESH_CREDENTIAL: new_refresh}
+    if new_device is None:
+        del saved[CONF_DEVICE_KEY]
+    else:
+        saved[CONF_DEVICE_KEY] = new_device
+    coord.entry.data = saved.copy()
+    coord.auth_manager.persistable_auth_data.return_value = {
+        CONF_BEARER_TOKEN: "stale-bearer",
+        CONF_REFRESH_CREDENTIAL: "stale-rotation",
+        CONF_DEVICE_KEY: "initial-device",
+    }
+
+    coord.persist_auth_to_entry()
+
+    coord.hass.config_entries.async_update_entry.assert_not_called()
+    assert coord.entry.data == saved
+
+
+@pytest.mark.asyncio
+async def test_auth_write_persists_successive_rotations_for_the_loaded_binding():
+    coord = _make_coordinator(**{CONF_REFRESH_CREDENTIAL: "initial-refresh", CONF_DEVICE_KEY: "device"})
+
+    def update(entry, *, data):
+        entry.data = data
+
+    coord.hass.config_entries.async_update_entry.side_effect = update
+    for generation in range(1, 3):
+        coord.auth_manager.persistable_auth_data.return_value = {
+            CONF_BEARER_TOKEN: f"bearer-{generation}",
+            CONF_REFRESH_CREDENTIAL: f"refresh-{generation}",
+            CONF_DEVICE_KEY: "device",
+        }
+        coord.persist_auth_to_entry()
+        assert coord.entry.data[CONF_BEARER_TOKEN] == f"bearer-{generation}"
+        assert coord.entry.data[CONF_REFRESH_CREDENTIAL] == f"refresh-{generation}"
+        assert coord.entry.data[CONF_DEVICE_KEY] == "device"
 
 
 @pytest.mark.asyncio
@@ -1538,7 +1591,7 @@ async def test_poll_auth_error_reports_reason_and_type(cause, usage_error, renew
     assert "keeping previously downloaded data" in caplog.text
     assert "will retry" in caplog.text
     assert detail in (coord.sync_progress.error or "")
-    assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is True
+    assert coord.auth_manager.ensure_valid_token.await_args_list[0] == call()
     assert len(reauth_starts) == 1
     coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
     if usage_error is not None:
@@ -1778,7 +1831,7 @@ async def test_mfa_during_usage_renewal_raises_config_entry_auth_failed():
     coord.entry.async_start_reauth.assert_not_called()
     assert coord._reauth_requested is False
     assert coord.recent_intervals == prior
-    assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is False
+    assert coord.auth_manager.ensure_valid_token.await_args_list[0] == call()
     coord.auth_manager.force_renew.assert_awaited_once()
 
 
@@ -1875,7 +1928,7 @@ async def test_auth_reauth_debounce_resets_after_success():
         await _poll(coord)
     assert coord._reauth_requested is False
     assert len(reauth_starts) == 1
-    assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is True
+    assert coord.auth_manager.ensure_valid_token.await_args_list[0] == call()
 
     coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=auth_error)
     await _poll(coord)
@@ -1989,7 +2042,7 @@ async def test_backfill_poll_does_not_force_credential_login():
     coord.client.get_usage = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
     coord.auth_manager.force_renew = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
     await coord._async_update_data()
-    assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is False
+    assert coord.auth_manager.ensure_valid_token.await_args_list[0] == call()
 
 
 @pytest.mark.asyncio

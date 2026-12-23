@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from freezegun import freeze_time
 from homeassistant.core import HomeAssistant
 
 import custom_components.pge_energy as pge_integration
@@ -153,7 +154,7 @@ async def test_other_auth_errors_do_not_set_the_reject():
 
 
 @pytest.mark.asyncio
-async def test_reject_round_trips_through_persisted_data():
+async def test_upgrade_stops_reporting_a_legacy_reject_when_refresh_works():
     fresh = _manager()
     assert fresh.persistable_auth_data()[CONF_PASSWORD_REJECTED] is False
 
@@ -164,7 +165,7 @@ async def test_reject_round_trips_through_persisted_data():
     assert persisted[CONF_PASSWORD_REJECTED] is True
 
     restored = await _manager_built_by_setup({**_entry_data(), **persisted})
-    assert restored.password_rejected is True
+    assert restored.password_rejected is False
     login = AsyncMock(return_value=_result())
     with patch(_LOGIN, login):
         await restored.ensure_valid_token(force=True)
@@ -209,15 +210,37 @@ def _entry_data(**extra) -> dict:
     }
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("stored", "expected"),
-    [({CONF_PASSWORD_REJECTED: True}, True), ({CONF_PASSWORD_REJECTED: False}, False), ({}, False)],
-    ids=["stored-true", "stored-false", "absent"],
-)
-async def test_setup_passes_the_stored_reject_to_the_manager(stored, expected):
-    mgr = await _manager_built_by_setup(_entry_data(**stored))
-    assert mgr.password_rejected is expected
+@pytest.mark.parametrize("has_refresh", [True, False])
+async def test_setup_discards_legacy_password_before_polling(has_refresh):
+    entry = MagicMock()
+    entry.data = _entry_data(**{CONF_PASSWORD_REJECTED: True})
+    if not has_refresh:
+        del entry.data[CONF_REFRESH_CREDENTIAL]
+    hass = MagicMock()
+    hass.config_entries.async_update_entry.side_effect = lambda e, *, data: setattr(e, "data", data)
+    with (
+        patch.object(pge_integration, "PGEAuthManager", side_effect=_SetupStoppedError),
+        pytest.raises(_SetupStoppedError),
+    ):
+        await pge_integration.async_setup_entry(hass, entry)
+    assert CONF_PASSWORD not in entry.data
+    assert not entry.data.get(CONF_PASSWORD_REJECTED)
+    assert entry.data[CONF_ACCOUNT_KEY] == ACCOUNT_KEY
+    coord = _coordinator(await _manager_built_by_setup(entry.data), data=entry.data)
+    prior = _full_day_intervals(today_local() - timedelta(days=1))
+    coord._recent_intervals = list(prior)
+    coord.data = {"intervals": list(prior), "failed_days": []}
+    login = AsyncMock(return_value=_result())
+    with patch(_LOGIN, login):
+        response = await _poll(coord)
+    if has_refresh:
+        assert login.await_args.kwargs["password"] is None
+        assert login.await_args.kwargs["refresh_credential"] == REFRESH
+        coord.entry.async_start_reauth.assert_not_called()
+    else:
+        login.assert_not_awaited()
+        coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
+        assert response["stale"] and coord.recent_intervals == prior
 
 
 # --- Saving new credentials clears the reject --------------------------------
@@ -280,17 +303,20 @@ async def test_saving_new_credentials_clears_the_reject(kind):
     assert result["type"] == "abort"
     # The flow validated with the typed password only, never the stored refresh credential.
     assert login.await_args.kwargs["refresh_credential"] is None
+    assert login.await_args.kwargs["use_srp"] is True
     saved = update.call_args.kwargs["data"]
-    assert saved[CONF_PASSWORD] == NEW_PASSWORD
+    assert CONF_PASSWORD not in saved
+    assert saved[CONF_REFRESH_CREDENTIAL] == REFRESH
     assert saved[CONF_PASSWORD_REJECTED] is False
 
-    # The reload builds a manager from the saved data; its next renewal sends the new password.
+    # A later poll must use only the new session, without sending another SMS.
     mgr = await _manager_built_by_setup(saved)
     assert mgr.password_rejected is False
     renew = AsyncMock(return_value=_result())
     with patch(_LOGIN, renew):
         await mgr.ensure_valid_token(force=True)
-    assert renew.await_args.kwargs["password"] == NEW_PASSWORD
+    assert renew.await_args.kwargs["password"] is None
+    assert renew.await_args.kwargs["refresh_credential"] == REFRESH
 
 
 @pytest.mark.asyncio
@@ -316,9 +342,9 @@ async def test_wrong_password_in_a_flow_is_invalid_auth(kind):
             result = await _submit(kind, flow, user_input)
     assert result["type"] == "form"
     assert result["errors"] == {"base": "invalid_auth"}
-    # One password InitiateAuth; the stored refresh credential was not used to log in.
+    # The initial SRP request was refused; the stored refresh credential was not used.
     assert session.post.call_count == 1
-    assert session.post.call_args.kwargs["json"]["AuthFlow"] == "USER_PASSWORD_AUTH"
+    assert session.post.call_args.kwargs["json"]["AuthFlow"] == "USER_SRP_AUTH"
     update.assert_not_called()
 
 
@@ -428,16 +454,19 @@ class _Portal:
         self.passwords: list[str] = []
         self.refreshes: list[str] = []
 
-    async def cognito_password(self, _session, *, email, password):
+    async def cognito_password(self, _session, *, email, password, allow_sms_mfa=False, use_srp=False):
+        assert not use_srp
         self.passwords.append(password)
         if self.password_error is not None:
             raise self.password_error
         return {"IdToken": "id-token"}
 
-    async def complete(self, _session, _auth_result, *, host_resolver=None):
+    async def complete(self, _session, _auth_result, *, host_resolver=None, confirm_device=False):
+        assert not confirm_device
         return _result(token=f"pw-bearer-{len(self.passwords)}")
 
-    async def refresh(self, _session, *, refresh_credential, host_resolver=None):
+    async def refresh(self, _session, *, refresh_credential, device_key=None, host_resolver=None):
+        assert device_key is None
         self.refreshes.append(refresh_credential)
         if self.refresh_error is not None:
             raise self.refresh_error
@@ -481,11 +510,14 @@ async def test_reject_with_working_refresh_prompts_once_and_keeps_data_flowing(c
     caplog.set_level(logging.DEBUG)
     portal = _Portal(password_error=_WRONG_PASSWORD)
     coord = _coordinator(_manager())
-    with portal.patches():
+    with portal.patches(), freeze_time(real_asyncio=True) as clock:
         first = await _poll(coord)
-        later = [await _poll(coord) for _ in range(3)]
+        later = []
+        for _ in range(3):
+            clock.tick(timedelta(hours=2))
+            later.append(await _poll(coord))
 
-    # The rejected password went out once; every poll still got a fresh token.
+    # The rejected password went out once; each expiry was renewed by refresh.
     assert portal.passwords == [OLD_PASSWORD]
     assert portal.refreshes == [REFRESH] * 4
     for data in (first, *later):
@@ -531,9 +563,10 @@ async def test_refresh_failing_later_takes_the_auth_failed_path(caplog):
     caplog.set_level(logging.DEBUG)
     portal = _Portal(password_error=_WRONG_PASSWORD)
     coord = _coordinator(_manager())
-    with portal.patches():
+    with portal.patches(), freeze_time(real_asyncio=True) as clock:
         await _poll(coord)
         portal.refresh_ok = False
+        clock.tick(timedelta(hours=2))
         data = await _poll(coord)
 
     assert portal.passwords == [OLD_PASSWORD]
@@ -554,8 +587,9 @@ async def test_remembered_reject_after_restart_prompts_once_without_sending_pass
         _manager(password_rejected=True),
         data={**_entry_data(**{CONF_PASSWORD_REJECTED: True}), "correction_window": 2},
     )
-    with portal.patches():
+    with portal.patches(), freeze_time(real_asyncio=True) as clock:
         await _poll(coord)
+        clock.tick(timedelta(hours=2))
         await _poll(coord)
     assert portal.passwords == []
     assert portal.refreshes == [REFRESH, REFRESH]
@@ -798,8 +832,10 @@ async def test_refusal_with_working_refresh_keeps_the_password_and_the_data(caus
     portal = _Portal(password_error=PGEAuthenticationError(cause))
     mgr = _manager()
     coord = _coordinator(mgr)
-    with portal.patches():
-        polls = [await _poll(coord), await _poll(coord)]
+    with portal.patches(), freeze_time(real_asyncio=True) as clock:
+        first = await _poll(coord)
+        clock.tick(timedelta(hours=2))
+        polls = [first, await _poll(coord)]
 
     # Tokens come from the refresh credential, and the password is tried again at each renewal.
     assert portal.passwords == [OLD_PASSWORD, OLD_PASSWORD]

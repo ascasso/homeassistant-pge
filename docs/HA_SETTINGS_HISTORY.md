@@ -62,7 +62,8 @@ ETA is a linear extrapolation from completed work units; tier transitions make e
 
 ## Update credentials
 
-Email / password only. Account number is read-only after setup. Statistic IDs and immutable `account_key` do not change.
+Enter your email and password, then the SMS code if requested. Only session credentials are retained.
+Account number is read-only after setup. Statistic IDs and immutable `account_key` do not change.
 
 ## Bill PDFs (v0.7.0; parsing removed in v0.13.0)
 

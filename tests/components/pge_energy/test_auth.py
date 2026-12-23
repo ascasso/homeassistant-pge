@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -11,8 +13,8 @@ from custom_components.pge_energy.auth import (
     generate_stable_account_key,
     set_shared_cognito_rate_limit_until,
 )
-from custom_components.pge_energy.const import LOGIN_BUDGET_DATA_KEY
-from custom_components.pge_energy.exceptions import PGEAuthenticationError, PGERateLimitError
+from custom_components.pge_energy.const import CONF_DEVICE_KEY, CONF_REFRESH_CREDENTIAL, LOGIN_BUDGET_DATA_KEY
+from custom_components.pge_energy.exceptions import PGEAuthenticationError, PGERateLimitError, PGERefreshRejectedError
 
 
 class TestAccountKeyGeneration:
@@ -54,6 +56,33 @@ class TestAccountKeyGeneration:
 
 
 class TestAuthManager:
+    @pytest.mark.parametrize("naive", [False, True])
+    async def test_revoked_refresh_stops_network_renewals_until_reauth(self, caplog, naive):
+        caplog.set_level(logging.DEBUG, logger="custom_components.pge_energy.auth")
+        manager = PGEAuthManager(
+            "private-bearer",
+            "person",
+            "account",
+            email="user@example.com",
+            refresh_credential="private-refresh",
+            device_key="private-device",
+            token_expires_at=datetime.now(None if naive else UTC) + timedelta(minutes=19),
+        )
+        login = AsyncMock(side_effect=PGERefreshRejectedError("Revoked"))
+        with patch("custom_components.pge_energy.portal_auth.async_login_or_refresh", login):
+            with pytest.raises(PGERefreshRejectedError):
+                await manager.ensure_valid_token(force=True)
+            with pytest.raises(PGERefreshRejectedError):
+                await manager.force_renew()
+        login.assert_awaited_once()
+        assert login.await_args.kwargs["password"] is None
+        assert login.await_args.kwargs["refresh_credential"] == "private-refresh"
+        assert login.await_args.kwargs["device_key"] == "private-device"
+        due = "unknown" if naive else "False"
+        assert f"PGE auth trace: renewal forced=True bearer_due={due}" in caplog.text
+        for secret in ("private-bearer", "private-refresh", "private-device", "user@example.com"):
+            assert secret not in caplog.text
+
     def test_init(self):
         mgr = PGEAuthManager("token123", "enc_person", "acct123")
         assert mgr.access_token == "token123"
@@ -81,15 +110,28 @@ class TestAuthManager:
         )
         assert mgr.is_token_expired() is False
 
-    def test_no_expiry_credential_treated_as_expired(self):
-        mgr = PGEAuthManager(
-            "token123",
-            "enc_person",
-            "acct123",
-            auth_mode="credential",
-            password="secret",
+    @pytest.mark.parametrize("expiry", [None, datetime(2099, 1, 1)])
+    async def test_unknown_expiry_renews_stored_bearer_once(self, expiry):
+        from custom_components.pge_energy.portal_auth import PortalAuthResult
+
+        manager = PGEAuthManager(
+            "stored-token",
+            "person",
+            "account",
+            email="user@example.com",
+            refresh_credential="legacy-unbound-refresh",
+            token_expires_at=expiry,
         )
-        assert mgr.is_token_expired() is True
+        login = AsyncMock(return_value=PortalAuthResult("new-token", "person", ["account"], expiry, None))
+        with patch("custom_components.pge_energy.portal_auth.async_login_or_refresh", login):
+            assert await manager.ensure_valid_token() == "new-token"
+            assert manager.is_token_expired() is False
+            assert await manager.ensure_valid_token() == "new-token"
+        login.assert_awaited_once()
+        assert login.await_args.kwargs["refresh_credential"] == "legacy-unbound-refresh"
+        assert login.await_args.kwargs["device_key"] is None
+        assert manager.persistable_auth_data()[CONF_REFRESH_CREDENTIAL] == "legacy-unbound-refresh"
+        assert CONF_DEVICE_KEY not in manager.persistable_auth_data()
 
     def test_with_expiry_future(self):
         future = datetime.now(UTC) + timedelta(hours=1)

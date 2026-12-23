@@ -113,11 +113,11 @@ async def test_cooldown_survives_unload_of_the_last_entry():
     assert DOMAIN not in hass.data
     assert LOGIN_BUDGET_DATA_KEY in hass.data
 
-    # The reload builds a new manager for the same login.
+    # A normal token check after reload respects the cooldown even with a live bearer.
     reloaded = _manager(hass)
     assert reloaded.cognito_rate_limit_remaining_seconds() > 0
     with patch(LOGIN, AsyncMock()) as login, pytest.raises(PGERateLimitError):
-        await reloaded.ensure_valid_token(force=True)
+        await reloaded.ensure_valid_token()
     login.assert_not_awaited()
 
 

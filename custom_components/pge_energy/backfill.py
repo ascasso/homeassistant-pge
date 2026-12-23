@@ -798,9 +798,6 @@ async def _async_backfill_monthly(
     req_end = end_excl - timedelta(milliseconds=1)
 
     try:
-        # Fresh login at tier start; 401 mid-page renews via auth-retry helper.
-        await coordinator.auth_manager.ensure_valid_token(force=coordinator.auth_manager.auth_mode == "credential")
-        coordinator.persist_auth_to_entry()
         response = await coordinator.async_get_monthly_usage_with_auth_retry(req_start, req_end)
     except BACKFILL_STOP_ERRORS:
         raise
@@ -961,9 +958,9 @@ async def async_backfill_range(
     elif coordinator.sync_progress.total <= 0:
         coordinator.update_sync_progress(total=len(incomplete), done=0)
 
-    # Short-lived bearer: login once at job start; per-request helpers renew on 401.
+    # Check for login or cooldown failures before scheduling any work.
     try:
-        await coordinator.auth_manager.ensure_valid_token(force=coordinator.auth_manager.auth_mode == "credential")
+        await coordinator.auth_manager.ensure_valid_token()
         coordinator.persist_auth_to_entry()
     except Exception as exc:
         message = f"Backfill could not start: {_backfill_error_reason(exc)}"
