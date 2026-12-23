@@ -92,6 +92,12 @@ def _concurrency(coordinator: PGECoordinator) -> int:
     )
 
 
+def _force_login_at_job_start(coordinator: PGECoordinator) -> bool:
+    """A password entry logs in at a job or tier start; an SMS entry keeps its bearer until due."""
+    auth = coordinator.auth_manager
+    return auth.auth_mode == "credential" and auth.password_mode
+
+
 def _hourly_days(coordinator: PGECoordinator) -> int:
     return int(
         get_entry_option(
@@ -723,6 +729,9 @@ async def _async_backfill_monthly(
     req_end = end_excl - timedelta(milliseconds=1)
 
     try:
+        # Fresh login at tier start for a password entry; 401 mid-page renews via auth-retry helper.
+        await coordinator.auth_manager.ensure_valid_token(force=_force_login_at_job_start(coordinator))
+        coordinator.persist_auth_to_entry()
         response = await coordinator.async_get_monthly_usage_with_auth_retry(req_start, req_end)
     except BACKFILL_STOP_ERRORS:
         raise
@@ -883,9 +892,9 @@ async def async_backfill_range(
     elif coordinator.sync_progress.total <= 0:
         coordinator.update_sync_progress(total=len(incomplete), done=0)
 
-    # Check for login or cooldown failures before scheduling any work.
+    # Short-lived bearer: login once at job start; per-request helpers renew on 401.
     try:
-        await coordinator.auth_manager.ensure_valid_token()
+        await coordinator.auth_manager.ensure_valid_token(force=_force_login_at_job_start(coordinator))
         coordinator.persist_auth_to_entry()
     except Exception as exc:
         message = f"Backfill could not start: {_backfill_error_reason(exc)}"

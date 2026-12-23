@@ -62,8 +62,7 @@ ETA is a linear extrapolation from completed work units; tier transitions make e
 
 ## Update credentials
 
-Enter your email and password, then the SMS code if requested. Only session credentials are retained.
-Account number is read-only after setup. Statistic IDs and immutable `account_key` do not change.
+Email / password, plus the SMS code when PGE texts one. Without a code the password is stored, as at setup; with a code the entry keeps a device-bound session and no password. Account number is read-only after setup. Statistic IDs and immutable `account_key` do not change.
 
 ## Bill PDFs (v0.7.0; parsing removed in v0.13.0)
 

@@ -34,6 +34,12 @@ CONF_DEVICE_KEY = "cognito_device_key"
 # bool because entry-data merges cannot delete a key; saving new credentials
 # writes False.
 CONF_PASSWORD_REJECTED = "password_rejected"
+# True after a background password login met an MFA challenge (PGE turned on
+# SMS MFA for the account; the challenge itself texts the phone). The password
+# is then never sent by a background login again; a refresh credential still
+# works. Explicit bool like CONF_PASSWORD_REJECTED; saving new credentials
+# writes False.
+CONF_PASSWORD_MFA_REQUIRED = "password_mfa_required"
 CONF_TOKEN_EXPIRES_AT = "token_expires_at"
 CONF_AUTH_MODE = "auth_mode"
 # Apigee bearer tokens are short-lived; renew this far before wall-clock expiry.

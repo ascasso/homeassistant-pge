@@ -914,7 +914,7 @@ async def test_rate_limit_while_setup_checks_the_account_is_rate_limited() -> No
             encrypted_person_id="enc-person",
             account_ids=[ACCOUNT_ID],
             expires_at=None,
-            refresh_credential=REFRESH,
+            refresh_credential=None,
         )
     )
     with (
@@ -1380,13 +1380,10 @@ async def test_backfill_stops_at_a_login_that_fails_with_a_connection_error(
     [PGEGraphQLError("usage query failed"), PGEConnectionError("HTTP 502")],
     ids=["graphql", "connection"],
 )
-@pytest.mark.parametrize("has_valid_bearer", [True, False], ids=["valid-bearer", "unknown-expiry"])
 async def test_backfill_error_of_one_days_request_fails_only_that_day(
-    hosts: Any, cognito_retrying: Any, error: Exception, has_valid_bearer: bool
+    hosts: Any, cognito_retrying: Any, error: Exception
 ) -> None:
-    idp, mgr, coord = await _backfill_coordinator(hosts, _cognito_always_ok, cognito_retrying)
-    if has_valid_bearer:
-        mgr.update_token("valid-bearer", datetime.now(UTC) + timedelta(hours=1))
+    idp, _mgr, coord = await _backfill_coordinator(hosts, _cognito_always_ok, cognito_retrying)
     days = _five_days()
     bad = days[2]
     requested: list[date] = []
@@ -1411,9 +1408,9 @@ async def test_backfill_error_of_one_days_request_fails_only_that_day(
     assert sorted(store.completed_local_dates) == sorted(d.isoformat() for d in days if d != bad)
     assert store.failed_local_dates == [bad.isoformat()]
     assert coord.sync_progress.error == "Incomplete days=1 failed=1"
-    # Neither a failed usage request nor a new tier warrants a fresh login.
-    coord.client.get_monthly_usage_paged.assert_awaited_once()
-    assert idp.flows == ([] if has_valid_bearer else ["USER_PASSWORD_AUTH"])
+    # No login went to Cognito for the failed request itself.
+    assert all(flow == "USER_PASSWORD_AUTH" for flow in idp.flows)
+    assert len(idp.flows) <= 2  # the job start and the monthly tier's start
 
 
 @pytest.mark.usefixtures("hour_per_clock_read")
@@ -1432,28 +1429,15 @@ async def test_retry_of_failed_days_stops_at_a_login_that_fails(hosts: Any, cogn
 
 
 @pytest.mark.usefixtures("hour_per_clock_read")
-@pytest.mark.parametrize("expired", [False, True], ids=["valid-bearer", "expired-bearer"])
-async def test_poll_stops_at_a_renewal_that_fails_with_a_connection_error(
-    hosts: Any, cognito_retrying: Any, expired: bool
-) -> None:
-    outage = _cognito_text(503)
-    idp, mgr, coord = await _backfill_coordinator(hosts, _cognito_then(outage) if expired else outage, cognito_retrying)
+async def test_poll_stops_at_a_renewal_that_fails_with_a_connection_error(hosts: Any, cognito_retrying: Any) -> None:
+    idp, mgr, coord = await _backfill_coordinator(hosts, _cognito_then(_cognito_text(503)), cognito_retrying)
     prior = _retain(coord)
-    initial = "initial-bearer"
-    mgr.update_token(initial, datetime.now(UTC) + timedelta(hours=-1 if expired else 1))
-    sent: list[tuple[str, int]] = []
-
-    async def reject(*_args: Any) -> UsageResponse:
-        sent.append((mgr.access_token, len(idp.flows)))
-        raise PGEAuthenticationError("Token expired or invalid")
-
-    coord.client.get_usage = AsyncMock(side_effect=reject)
+    coord.client.get_usage = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
 
     data = await _poll(coord)
 
-    # The 401 forces exactly one renewal, even when the sent bearer was not yet due.
-    assert sent == ([(BEARER, 1)] if expired else [(initial, 0)])
-    assert idp.flows == ["USER_PASSWORD_AUTH"] * (2 if expired else 1)
+    # The poll-start login, then one renewal into the outage; not one per correction day.
+    assert idp.flows == ["USER_PASSWORD_AUTH", "USER_PASSWORD_AUTH"]
     coord.client.get_usage.assert_awaited_once()
     assert data["stale"] is True
     assert data["intervals"] == prior

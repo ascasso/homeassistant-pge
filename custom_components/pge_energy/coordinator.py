@@ -61,6 +61,7 @@ from .exceptions import (
     PGEGraphQLError,
     PGELoginConnectionError,
     PGEMfaUnsupportedError,
+    PGEPasswordMfaRequiredError,
     PGEPasswordRejectedError,
     PGERateLimitError,
     PGESchemaError,
@@ -306,6 +307,10 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._reauth_requested = False
         # The password-reject warning is logged once per coordinator.
         self._password_reject_reported = False
+        self._password_mfa_reported = False
+        # Set at poll start once a token is in hand: the first usage request
+        # PGE accepts then ends the auth streak (pull request 227).
+        self._auth_recovery_pending = False
 
         super().__init__(
             hass,
@@ -329,6 +334,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # renewal that found it can still fail for another reason, and no
         # other write would follow before a restart.
         auth_manager.on_password_rejected = self.persist_auth_to_entry
+        # The same for an MFA challenge to a background password login: a
+        # restart must not send the password, and so text the phone, again.
+        auth_manager.on_password_mfa_required = self.persist_auth_to_entry
 
     @property
     def has_retained_state(self) -> bool:
@@ -1324,6 +1332,68 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         self._request_reauth(ALERT_REASON_PASSWORD_REJECTED)
 
+    def _note_auth_accepted(self) -> None:
+        """PGE accepted a usage request of this poll: end the auth streak.
+
+        Not while the password is rejected or PGE asks for a code: either can
+        be learned after the poll started (a renewal later in the poll, or
+        another entry of the login meeting the challenge), and the request
+        then went out on the refresh credential, which needs no new sign-in.
+        """
+        self._auth_recovery_pending = False
+        if self.auth_manager.password_rejected or self.auth_manager.password_mfa_required:
+            return
+        self._reauth_requested = False
+        self.alerts.note_auth_recovered()
+
+    def _warn_password_mfa_required(self) -> None:
+        if self._password_mfa_reported:
+            return
+        self._password_mfa_reported = True
+        if self.auth_manager.password_mfa_taken_over:
+            _LOGGER.warning(
+                "PGE asked another entry of the same PGE login for a verification code at a background "
+                "login, so entry %s no longer sends its stored password either (no further text is sent); "
+                "polls continue on the refresh credential while it works. Sign in again in the "
+                "reauthentication prompt or in Configure > Update credentials, with the code PGE texts you",
+                str(self.entry.entry_id)[:8],
+            )
+            return
+        _LOGGER.warning(
+            "PGE asked for a verification code when entry %s logged in with the stored password. "
+            "The password is not sent by a background login again, so no further text is sent; "
+            "polls continue on the refresh credential while it works. Sign in again in the "
+            "reauthentication prompt or in Configure > Update credentials, with the code PGE texts you",
+            str(self.entry.entry_id)[:8],
+        )
+
+    def _note_password_mfa_required(self) -> None:
+        """Tell the user once that PGE turned on MFA for this account; one reauth prompt, not one per poll."""
+        self._warn_password_mfa_required()
+        self._request_reauth(ALERT_REASON_MFA_UNSUPPORTED)
+
+    async def _async_soft_fail_password_mfa_required(
+        self,
+        exc: PGEPasswordMfaRequiredError,
+        *,
+        tracking: bool,
+    ) -> dict[str, Any]:
+        """Soft-fail a poll whose login met an MFA challenge (or has no credential left after one).
+
+        Fail closed: no retry and no other login in this poll, because each
+        password login texts the phone. The auth manager already stopped
+        sending the password and wrote that to the entry; the write is
+        repeated here, as for a password reject. Retained data stays.
+        """
+        self.persist_auth_to_entry()
+        self._warn_password_mfa_required()
+        return await self._async_soft_fail_poll(
+            self._auth_failure_message(exc),
+            tracking=tracking,
+            auth_failed=True,
+            hard_exc=exc,
+        )
+
     def _note_mfa_unsupported(self, exc: PGEMfaUnsupportedError) -> None:
         """Count an MFA block for both alert streaks; the caller then raises.
 
@@ -1478,16 +1548,34 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # oldest days first. Fetch is lock-free; import_lock serializes recorder
         # writes with backfill chunks (never hass.async_block_till_done).
         tracking = self._refresh_job_active
+        backfill_running = self._backfill_in_progress or self._backfill_reserved
+        self._auth_recovery_pending = False
         try:
-            await self.auth_manager.ensure_valid_token()
+            # Short-lived bearer: an entry with a stored password logs in at the
+            # start of each poll unless backfill already holds a live token
+            # (avoid extra Cognito load). An entry that signed in with an SMS
+            # code reuses its bearer until it is due (``password_mode``).
+            force_login = (
+                self.auth_manager.auth_mode == "credential" and self.auth_manager.password_mode and not backfill_running
+            )
+            await self.auth_manager.ensure_valid_token(force=force_login)
             self.persist_auth_to_entry()
             if self.auth_manager.password_rejected:
                 # This token came from the refresh credential. Keep the reauth
                 # latch set, or every poll would open a new prompt.
                 self._note_password_rejected()
+            elif self.auth_manager.password_mfa_required:
+                # The same: the token came from the refresh credential, and the
+                # password is not sent while PGE asks for a code.
+                self._note_password_mfa_required()
             else:
-                self._reauth_requested = False
-                self.alerts.note_auth_recovered()
+                # A token in hand, from a login or kept from before, does not
+                # show that PGE accepts it: a renewed token can be rejected
+                # again. Only a usage request PGE accepts ends the auth streak;
+                # until then a reauth prompt stays and no auth_recovered goes out.
+                self._auth_recovery_pending = True
+        except PGEPasswordMfaRequiredError as exc:
+            return await self._async_soft_fail_password_mfa_required(exc, tracking=tracking)
         except PGEMfaUnsupportedError as exc:
             # MFA is unsupported permanently — surface reauth/setup failure.
             self._note_mfa_unsupported(exc)
@@ -1560,6 +1648,8 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
             iso = day.isoformat()
             try:
                 response = await self.async_get_usage_with_auth_retry(day_start, request_end)
+            except PGEPasswordMfaRequiredError as exc:
+                return await self._async_soft_fail_password_mfa_required(exc, tracking=tracking)
             except PGEMfaUnsupportedError as exc:
                 # A 401 renewal inside this loop never reaches the poll-start
                 # handler. MFA is permanent, so fail the same way it does there
@@ -1617,6 +1707,9 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     await self.async_persist_sync_progress()
                 continue
 
+            if self._auth_recovery_pending:
+                # PGE accepted a request sent with the bearer kept from the entry.
+                self._note_auth_accepted()
             clipped = clip_hourly_to_local_day(day, response.intervals)
             ok_complete, reason = validate_hourly_day(day, clipped, clip_boundary=False)
             if is_invalid_closed_day(ok_complete, reason):

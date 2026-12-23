@@ -41,6 +41,7 @@ from .exceptions import (
     PGECaptchaUnsupportedError,
     PGEConnectionError,
     PGEMfaUnsupportedError,
+    PGEPasswordMfaRequiredError,
     PGEPasswordRejectedError,
     PGERateLimitError,
     PGERefreshRejectedError,
@@ -979,7 +980,14 @@ async def async_submit_sms_code(challenge: SmsMfaRequiredError, code: str) -> Po
         auth_result = payload.get("AuthenticationResult")
         if not isinstance(auth_result, dict):
             raise PGEAuthenticationError("PGE SMS verification returned no AuthenticationResult")
-        return await _complete_password_login(session, auth_result, confirm_device=True)
+        try:
+            return await _complete_password_login(session, auth_result, confirm_device=True)
+        except _NotSentError as exc:
+            # Cognito already used the code and its session. A later request
+            # that never left (token exchange, account discovery) must not
+            # make the form offer that challenge again: only a failure of the
+            # RespondToAuthChallenge request above keeps it.
+            raise PGEConnectionError(str(exc)) from exc
 
 
 async def _refresh_with_cognito_token(
@@ -1021,18 +1029,32 @@ async def async_login_or_refresh(
     on_password_rejected: Callable[[], None] | None = None,
     device_key: str | None = None,
     use_srp: bool = False,
+    allow_sms_mfa: bool = False,
 ) -> PortalAuthResult:
     """Obtain a fresh Apigee bearer token.
 
-    HA uses SRP for interactive sign-in and the confirmed device key for renewal.
-    Noninteractive callers with an explicit password retain the legacy login path:
+    PGE bearer tokens are short-lived. Prefer email/password login whenever a
+    password is available (an account without MFA: the typical path for each
+    sync). An entry that signed in with an SMS code has no password and renews
+    with its refresh credential and confirmed ``device_key``.
+
+    The config flow signs in with ``use_srp=True`` and ``allow_sms_mfa=True``:
+    an SMS challenge then raises ``SmsMfaRequiredError`` so the flow can ask
+    for the code (``async_submit_sms_code``). A password login without SMS
+    does not confirm a device: that entry keeps renewing with its password.
+    Background logins pass neither flag.
+
+    How a failed password login is handled depends on where it failed:
 
     - Cognito definitely rejected the password (``PGEPasswordRejectedError``):
       use the refresh credential, and return ``password_rejected=True`` so the
       caller stops sending that password.
-    - MFA/CAPTCHA and throttle or lockout propagate without a second Cognito call.
-      A password sign-in without a refresh credential may raise ``SmsMfaRequiredError``
-      so an interactive caller can prompt for the code.
+    - MFA/CAPTCHA (fail closed) and throttle or lockout (must not be
+      amplified): propagate without a second Cognito call. With
+      ``allow_sms_mfa`` an SMS challenge raises ``SmsMfaRequiredError``;
+      without it an MFA challenge to the password raises
+      ``PGEPasswordMfaRequiredError`` and the refresh credential is not tried
+      in that call.
     - A Cognito outage (HTTP 5xx, ``InternalErrorException``, a non-JSON
       answer) or an HTTP 403 is a ``PGEConnectionError`` and propagates
       without a refresh; an HTTP 429 is a throttle (fork issue 125).
@@ -1063,7 +1085,7 @@ async def async_login_or_refresh(
         if password:
             try:
                 auth_result = await _cognito_password_auth(
-                    session, email=email, password=password, allow_sms_mfa=refresh_credential is None, use_srp=use_srp
+                    session, email=email, password=password, allow_sms_mfa=allow_sms_mfa, use_srp=use_srp
                 )
             except PGEPasswordRejectedError:
                 if on_password_rejected is not None:
@@ -1072,8 +1094,16 @@ async def async_login_or_refresh(
                     raise
                 password_rejected = True
                 _LOGGER.info("PGE rejected the stored password; falling back to the refresh credential")
-            except (PGEMfaUnsupportedError, PGECaptchaUnsupportedError):
+            except PGECaptchaUnsupportedError:
                 raise
+            except PGEMfaUnsupportedError as exc:
+                if allow_sms_mfa:
+                    raise
+                # A background login: the challenge already texted the phone.
+                # No refresh and no second login here (fail closed).
+                raise PGEPasswordMfaRequiredError(
+                    "PGE asked for a verification code on a background password login; sign in again"
+                ) from exc
             except PGEAuthenticationError as exc:
                 if not refresh_credential:
                     raise
@@ -1081,9 +1111,7 @@ async def async_login_or_refresh(
                 # The message is integration-written, never Cognito's text.
                 _LOGGER.warning("PGE refused the password login (%s); using the refresh credential", exc)
             else:
-                return await _complete_password_login(
-                    session, auth_result, host_resolver=host_resolver, confirm_device=use_srp
-                )
+                return await _complete_password_login(session, auth_result, host_resolver=host_resolver)
 
         if refresh_credential:
             try:

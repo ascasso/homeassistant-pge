@@ -656,6 +656,7 @@ def _real_hass_coordinator(hass, entry) -> PGECoordinator:
     auth.account_key = "keykeykeykeykeyk"
     auth.auth_mode = AUTH_MODE_CREDENTIAL
     auth.password_rejected = False
+    auth.password_mfa_required = False
     auth.ensure_valid_token = AsyncMock(return_value="tok")
     auth.persistable_auth_data = MagicMock(return_value={CONF_BEARER_TOKEN: "tok"})
     auth.cognito_rate_limit_remaining_seconds = MagicMock(return_value=0.0)

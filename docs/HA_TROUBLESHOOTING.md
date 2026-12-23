@@ -2,8 +2,7 @@
 
 ## A refresh fails right after sign-in
 
-If renewal fails after an upgrade, restart Home Assistant and choose **Configure → Update credentials**
-once. An old session cannot acquire a device key by reloading.
+This applies to an account with SMS verification (a device-bound entry). An entry without MFA logs in with its stored password at the start of each sync and has no device key. If renewal of a device-bound entry fails, choose **Configure → Update credentials** once. An old session cannot acquire a device key by reloading.
 The first sync can use the sign-in bearer; check the next scheduled sync after the bearer expires as well.
 
 On the PGE integration page select **Menu → Enable debug logging** before signing in. Use
@@ -14,7 +13,7 @@ diagnostic capture option is not needed.
 - `device_metadata` and `device_key_present` describe the sign-in response, not whether a device
   has been confirmed. No device keys are recorded by this trace.
 - `device confirmed` means Cognito accepted registration. On the next renewal `refresh device_bound=True`
-  means HA supplied the associated key. You should not see a forced renewal just because a poll started.
+  means HA supplied the associated key. A device-bound entry should not show a forced renewal just because a poll started.
 - `category` is a fixed label for a rejected refresh. `invalid_refresh` alone does not establish
   whether a device key is required. An accepted renewal may omit a replacement refresh token.
 

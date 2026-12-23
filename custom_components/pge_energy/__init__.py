@@ -57,6 +57,7 @@ from .const import (
     CONF_INCLUDE_BILLING,
     CONF_INCLUDE_COST,
     CONF_PASSWORD,
+    CONF_PASSWORD_MFA_REQUIRED,
     CONF_PASSWORD_REJECTED,
     CONF_REFRESH_CREDENTIAL,
     CONF_TOKEN_EXPIRES_AT,
@@ -251,19 +252,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
     account_key = entry.data.get(CONF_ACCOUNT_KEY)
     auth_mode = entry.data.get(CONF_AUTH_MODE, AUTH_MODE_CREDENTIAL)
 
-    # Older releases stored a password for background logins. Never trigger an SMS from a scheduled poll.
-    if CONF_PASSWORD in entry.data or entry.data.get(CONF_PASSWORD_REJECTED):
-        data = dict(entry.data)
-        data.pop(CONF_PASSWORD, None)
-        data.pop(CONF_PASSWORD_REJECTED, None)
-        hass.config_entries.async_update_entry(entry, data=data)
-
     auth_manager = PGEAuthManager(
         token=token,
         encrypted_person_id=encrypted_person_id,
         account_id=account_id,
         account_key=account_key,
         email=entry.data.get(CONF_EMAIL),
+        # Stored only for an account without MFA. An entry that signed in with
+        # an SMS code has none and renews with its device-bound refresh.
+        password=entry.data.get(CONF_PASSWORD),
         refresh_credential=entry.data.get(CONF_REFRESH_CREDENTIAL),
         device_key=entry.data.get(CONF_DEVICE_KEY),
         auth_mode=auth_mode,
@@ -272,6 +269,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
         encrypted_premise_id=entry.data.get(CONF_ENCRYPTED_PREMISE_ID),
         encrypted_sa_id=entry.data.get(CONF_ENCRYPTED_SA_ID),
         hass=hass,
+        password_rejected=entry.data.get(CONF_PASSWORD_REJECTED) is True,
+        password_mfa_required=entry.data.get(CONF_PASSWORD_MFA_REQUIRED) is True,
     )
 
     # Persist immutable account_key on first run / migration.
@@ -309,7 +308,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:
         # A parked import-state write is still draining on slow storage: retry
         # setup rather than hydrating stale checkpoint data mid-write.
         raise ConfigEntryNotReady("PGE import state write still draining on slow storage") from exc
-    # A restart inside a Cognito cooldown must not attempt another renewal.
+    # A restart inside a Cognito cooldown must not try another password login.
     coordinator.restore_cognito_rate_limit()
     # Billing import off: drop the alert lifecycle baselines now (fork issue
     # 202). The billing sync's early return does it too, but a poll whose
@@ -687,7 +686,7 @@ def _async_setup_services(hass: HomeAssistant) -> None:
             raise HomeAssistantError("Config entry not found")
         await coordinator.ptr.async_acknowledge_detection()
 
-    # Admin only: a refresh uses the stored PGE session, and the
+    # Admin only: a refresh logs in to PGE with the stored password or session, and the
     # others start long imports or change retained data. A call with no user in
     # its context (automations, scripts, the panel's own admin session through
     # the websocket) is allowed by Home Assistant.

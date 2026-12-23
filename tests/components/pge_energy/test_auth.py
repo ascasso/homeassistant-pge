@@ -110,6 +110,32 @@ class TestAuthManager:
         )
         assert mgr.is_token_expired() is False
 
+    def test_no_expiry_credential_treated_as_expired(self):
+        mgr = PGEAuthManager(
+            "token123",
+            "enc_person",
+            "acct123",
+            auth_mode="credential",
+            password="secret",
+        )
+        assert mgr.is_token_expired() is True
+
+    @pytest.mark.parametrize(
+        ("password", "device_key", "expected"),
+        [("secret", None, True), (None, "device", False), (None, None, False), ("secret", "device", False)],
+        ids=["password-entry", "sms-entry", "refresh-only", "device-wins"],
+    )
+    def test_password_mode_is_an_entry_with_a_stored_password(self, password, device_key, expected):
+        mgr = PGEAuthManager(
+            "token123",
+            "enc_person",
+            "acct123",
+            password=password,
+            refresh_credential="refresh",
+            device_key=device_key,
+        )
+        assert mgr.password_mode is expected
+
     @pytest.mark.parametrize("expiry", [None, datetime(2099, 1, 1)])
     async def test_unknown_expiry_renews_stored_bearer_once(self, expiry):
         from custom_components.pge_energy.portal_auth import PortalAuthResult

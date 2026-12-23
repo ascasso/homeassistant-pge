@@ -631,6 +631,7 @@ def _hourly_day(day: date) -> list[UsageInterval]:
 def _make_poll_coordinator() -> PGECoordinator:
     coord = _make_coordinator()
     coord.auth_manager.password_rejected = False
+    coord.auth_manager.password_mfa_required = False
     coord.auth_manager.cognito_rate_limit_remaining_seconds = MagicMock(return_value=0.0)
     coord.auth_manager.ensure_valid_token = AsyncMock(return_value="tok")
 

@@ -5,7 +5,7 @@ import dataclasses
 import logging
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.helpers.update_coordinator import UpdateFailed
@@ -74,6 +74,7 @@ def _make_coordinator(*, auth_mode: str = "credential", **entry_data) -> PGECoor
     auth.persistable_auth_data = MagicMock(return_value={"bearer_token": "tok"})
     auth.cognito_rate_limit_remaining_seconds = MagicMock(return_value=0.0)
     auth.password_rejected = False
+    auth.password_mfa_required = False
     client = MagicMock()
     coord = PGECoordinator(hass, entry, auth, client)
     # The record of parked totals is built: these tests are not about its migration.
@@ -1363,7 +1364,7 @@ async def test_poll_auth_error_reports_reason_and_type(cause, usage_error, renew
     assert "keeping previously downloaded data" in caplog.text
     assert "will retry" in caplog.text
     assert detail in (coord.sync_progress.error or "")
-    assert coord.auth_manager.ensure_valid_token.await_args_list[0] == call()
+    assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is True
     assert len(reauth_starts) == 1
     coord.entry.async_start_reauth.assert_called_once_with(coord.hass)
     if usage_error is not None:
@@ -1603,7 +1604,7 @@ async def test_mfa_during_usage_renewal_raises_config_entry_auth_failed():
     coord.entry.async_start_reauth.assert_not_called()
     assert coord._reauth_requested is False
     assert coord.recent_intervals == prior
-    assert coord.auth_manager.ensure_valid_token.await_args_list[0] == call()
+    assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is False
     coord.auth_manager.force_renew.assert_awaited_once()
 
 
@@ -1700,7 +1701,7 @@ async def test_auth_reauth_debounce_resets_after_success():
         await _poll(coord)
     assert coord._reauth_requested is False
     assert len(reauth_starts) == 1
-    assert coord.auth_manager.ensure_valid_token.await_args_list[0] == call()
+    assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is True
 
     coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=auth_error)
     await _poll(coord)
@@ -1814,7 +1815,21 @@ async def test_backfill_poll_does_not_force_credential_login():
     coord.client.get_usage = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
     coord.auth_manager.force_renew = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
     await coord._async_update_data()
-    assert coord.auth_manager.ensure_valid_token.await_args_list[0] == call()
+    assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("password_mode", "forced"), [(True, True), (False, False)], ids=["password", "sms"])
+async def test_poll_forces_a_login_only_for_a_password_entry(password_mode, forced):
+    """A password entry logs in at every poll as before; an SMS entry reuses its bearer until due."""
+    coord = _make_coordinator(auth_mode="credential")
+    _retain_usage(coord)
+    _bind_reauth(coord)
+    coord.auth_manager.password_mode = password_mode
+    coord.client.get_usage = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
+    coord.auth_manager.force_renew = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
+    await coord._async_update_data()
+    assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is forced
 
 
 @pytest.mark.asyncio

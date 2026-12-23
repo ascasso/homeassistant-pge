@@ -26,7 +26,7 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/ascasso/homeassistant-pge/issues",
   "requirements": [
-    "pycognito==2024.5.1"
+    "pycognito>=2024.5.1"
   ],
   "version": "0.15.1"
 }
