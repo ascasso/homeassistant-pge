@@ -96,8 +96,7 @@ disable_error_code = [
 [[tool.mypy.overrides]]
 module = "custom_components.pge_energy.config_flow"
 disable_error_code = [
-  "override",  # 2
-  "return-value",  # 14
+  "override",  # 1
 ]
 
 [[tool.mypy.overrides]]
