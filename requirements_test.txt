@@ -1,4 +1,6 @@
 aiohttp==3.14.5
+# habluetooth 10 dropped util.recover_adapter, which the Home Assistant test plugin patches.
+habluetooth==9.0.0
 homeassistant==2026.10.4
 mypy==2.4.1
 pycognito==2024.5.1
