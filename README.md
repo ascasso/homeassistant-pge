@@ -795,6 +795,10 @@ The `not_from` and `not_to` lines skip the state changes of a restart or reload,
 
 Four entities summarize the state for conditions and dashboards; they exist whatever the options, stay available when polls fail, and are listed under [Sensors & statistics](#sensors--statistics): **Alerts**, **Sync problem**, **Reauthentication required** and **Failed days**.
 
+On `/pge`, **Waiting for PGE** means yesterday's hours haven't all arrived. Home Assistant keeps what it has and checks again automatically. **Last checked** records a completed usage check, including partial results, not a failed login or a rate-limited attempt. **Last full success** records a complete correction window. A current failure takes priority and shows **Sync issue**. Older unresolved dates appear separately as **Historical gaps**, not a current outage.
+
+A poll can retry one failed date older than the correction window, rotating through dates still in your hourly history range. A date stays outstanding until the import succeeds. For older history, use `pge_energy.retry_failed_ranges` or a history sync.
+
 Two repairs (Settings, System, Repairs), both warnings:
 
 - **PGE has not synced for three days**: `sync_failed` was sent, the failures began at least 72 hours ago, and the latest reason is not an authentication one (Home Assistant's own reauthentication repair covers those) and not a CAPTCHA. It lists what to check and goes away when a sync succeeds.
@@ -816,7 +820,7 @@ All long-running services require `entry_id`. Every service is **admin only**: a
 | ------------------------------------ | ------------------------------------------------------------------------ |
 | `pge_energy.refresh`                 | Force a poll (optional `entry_id`)                                       |
 | `pge_energy.backfill`                | Tiered hourly → daily → monthly backfill over `start_date`–`end_date`    |
-| `pge_energy.retry_failed_ranges`     | Retry previously failed import ranges                                    |
+| `pge_energy.retry_failed_ranges`     | Retry outstanding dates now, including dates outside automatic retries   |
 | `pge_energy.reset_import_checkpoint` | Forget usage import progress (keeps history, bill PDFs, PTR, billing)    |
 | `pge_energy.download_bill_pdf`       | Download a specific statement PDF (`bill_date`; optional `force`)        |
 | `pge_energy.set_ptr_event`           | Schedule a manual Peak Time Rebate window (`start_date`, `end_date`; optional `label`) |
@@ -866,7 +870,7 @@ Every usage series is available in **both** forms:
 | Alerts (event)                             | The last alert, `event_type` plus its payload as attributes; see [Alerts for automations](#alerts-for-automations) |
 | Sync problem (binary, diagnostic)          | On while `sync_failed`, `billing_sync_failed` or `auth_failed` is open. Attributes: `reasons` (`auth`, `usage_sync`, `billing_sync`), `usage_failed_polls`, `usage_failing_since`, `usage_reason`, `billing_failed_syncs`, `billing_failing_since`, `billing_reason` (the counts grow from the first failure) |
 | Reauthentication required (binary, diagnostic) | On while `auth_failed` is open. Attributes: `reason`, `since`, `consecutive_auth_failures` (at most one per poll), `login_cooldown_until` |
-| Failed days (diagnostic)                   | How many Pacific days are on the failed list. Attributes: `dates` (the newest 31), `oldest`, `newest`. Overnight publication lag puts recent days on it for a while, and a day leaves it when a later download completes it; no statistics |
+| Failed days (diagnostic)                   | Unresolved Pacific dates, excluding yesterday while PGE is still publishing. Attributes: `dates` (the newest 31), `oldest`, `newest`; no statistics |
 | Sync status / Sync progress                | Diagnostic: the state of the current or last sync and its progress |
 | Sync phase / ETA / detail / last error     | Diagnostic, disabled by default                           |
 | Authentication expiration / Last API error | Diagnostic, created when **Include diagnostic sensors** is on, disabled by default |

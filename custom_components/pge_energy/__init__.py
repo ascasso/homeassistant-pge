@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Callable, Iterator
-from datetime import date, datetime
+from datetime import datetime
 from typing import Any
 
 import voluptuous as vol
@@ -22,12 +22,7 @@ from homeassistant.helpers.service import async_register_admin_service
 from .api import PGEApiClient
 from .api_host import apply_configured_host, forget_resolver
 from .auth import PGEAuthManager
-from .backfill import (
-    BACKFILL_STOP_ERRORS,
-    async_backfill_range,
-    async_fetch_hourly_day,
-    async_reopen_fall_back_days,
-)
+from .backfill import async_backfill_range, async_reopen_fall_back_days, async_retry_failed_ranges
 from .bill_pdf import async_migrate_legacy_bill_pdfs
 from .bill_pdf_cleanup import async_remove_bill_pdf_parse_artifacts
 from .bill_pdf_view import async_setup_bill_pdf_view
@@ -55,7 +50,6 @@ from .const import (
     CONF_ENCRYPTED_PREMISE_ID,
     CONF_ENCRYPTED_SA_ID,
     CONF_INCLUDE_BILLING,
-    CONF_INCLUDE_COST,
     CONF_PASSWORD,
     CONF_PASSWORD_MFA_REQUIRED,
     CONF_PASSWORD_REJECTED,
@@ -64,7 +58,6 @@ from .const import (
     DEFAULT_AUTO_BACKFILL,
     DEFAULT_CAPTURE_GRAPHQL_DIAGNOSTICS,
     DEFAULT_INCLUDE_BILLING,
-    DEFAULT_INCLUDE_COST,
     DOMAIN,
     PLATFORMS,
     SYNC_PHASE_HOURLY,
@@ -77,9 +70,7 @@ from .coordinator import (
     loaded_coordinator,
     loaded_coordinators,
 )
-from .day_validation import clip_hourly_to_local_day, is_invalid_closed_day, validate_hourly_day
 from .device_lookup import async_device_for_entry
-from .import_transaction import ImportOutcome, async_import_locked
 from .issues import async_delete_issues
 from .options import (
     get_entry_option,
@@ -93,7 +84,6 @@ from .panel_settings import async_remove_panel_settings
 from .ptr_events import validate_ptr_event_window
 from .statistics import (
     async_clear_entry_statistics,
-    async_import_with_baseline,
     async_migrate_signed_usage_split,
     setup_statistics_sensors,
 )
@@ -599,7 +589,14 @@ def _async_setup_services(hass: HomeAssistant) -> None:
         if coordinator.backfill_in_progress:
             _LOGGER.error("Cannot retry while backfill is running for %s", entry_id)
             return
-        await _async_retry_failed_ranges(hass, coordinator)
+        if not coordinator.import_store.failed_local_dates:
+            _LOGGER.info("No failed ranges to retry")
+            return
+        await async_retry_failed_ranges(hass, coordinator)
+        if not coordinator.retired:
+            await coordinator.async_settle_retry_day_errors()
+            await coordinator.async_save_store(critical=False)
+            coordinator.async_update_listeners()
 
     async def async_reset_checkpoint(call: ServiceCall) -> None:
         entry_id = call.data["entry_id"]
@@ -838,59 +835,6 @@ async def _async_run_backfill(
     finally:
         if not run_unbound:
             coordinator.reset_backfill_run_generation(token)
-
-
-async def _async_retry_failed_ranges(
-    hass: HomeAssistant,
-    coordinator: PGECoordinator,
-) -> None:
-    store = coordinator.import_store
-    failed = list(store.failed_local_dates)
-    if not failed:
-        _LOGGER.info("No failed ranges to retry")
-        return
-
-    include_cost = bool(get_entry_option(coordinator.entry, CONF_INCLUDE_COST, DEFAULT_INCLUDE_COST))
-    for iso in failed:
-        day = date.fromisoformat(iso)
-        try:
-            try:
-                _, intervals = await async_fetch_hourly_day(coordinator, day)
-            except BACKFILL_STOP_ERRORS as exc:
-                # Every later day would hit the same rejection (or the same
-                # failed login) and ask for another login. Stop; the days stay
-                # failed for the next retry.
-                _LOGGER.warning("Retry of failed days stopped at %s: %s", iso, exc)
-                return
-            clipped = clip_hourly_to_local_day(day, intervals or [])
-            ok_complete, reason = validate_hourly_day(day, clipped, clip_boundary=False)
-            if is_invalid_closed_day(ok_complete, reason):
-                _LOGGER.warning("Retry day %s still invalid (%s)", iso, reason)
-                continue
-            if not clipped:
-                continue
-            attempt = await async_import_locked(
-                hass,
-                coordinator.entry.entry_id,
-                coordinator,
-                clipped,
-                include_cost=include_cost,
-                import_statistics=async_import_with_baseline,
-                complete_days=[iso] if ok_complete else (),
-            )
-            if attempt.outcome is ImportOutcome.OK:
-                continue
-            # Every other outcome stops: the day stays failed for a later retry.
-            if attempt.outcome is ImportOutcome.RECOVERY_PENDING:
-                # Another importer's marker: repair it (outside the lock).
-                await coordinator.async_repair_dirty_if_needed()
-            elif attempt.outcome is ImportOutcome.FATAL:
-                _LOGGER.warning("Retry import failed for %s: %s; the day stays failed", iso, attempt.error)
-            else:
-                _LOGGER.warning("Retry of failed days deferred at %s (%s); will retry", iso, attempt.outcome)
-            return
-        except Exception as exc:
-            _LOGGER.warning("Retry failed for %s: %s", iso, exc)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool:

@@ -220,6 +220,27 @@ async def test_background_sms_challenge_without_refresh_soft_fails_every_poll_wi
     _assert_no_secrets(caplog, coord)
 
 
+@pytest.mark.asyncio
+async def test_sms_challenge_from_a_renewal_inside_the_poll_soft_fails(caplog):
+    """A renewal after a 401 in the correction loop is handled as one at poll start, not as unsupported MFA."""
+    portal = _Portal()
+    coord = _coordinator(_manager())
+    prior = _full_day_intervals(today_local() - timedelta(days=1))
+    coord._recent_intervals = list(prior)
+    coord.data = {"intervals": list(prior), "failed_days": []}
+    usage = AsyncMock(side_effect=PGEPasswordMfaRequiredError("code required"))
+
+    with portal.patches(), patch.object(coord, "async_get_usage_with_auth_retry", usage):
+        data = await _poll(coord)
+
+    # The poll got past sign-in, stopped at the first day, and kept what it had.
+    assert usage.await_count == 1
+    assert data["stale"] is True
+    assert coord.recent_intervals == prior
+    assert "[PGEPasswordMfaRequiredError]" in (coord._last_api_error or "")
+    assert len(_mfa_warnings(caplog)) == 1
+
+
 # --- one login, two entries (review finding on pull request 227) ----------------
 
 

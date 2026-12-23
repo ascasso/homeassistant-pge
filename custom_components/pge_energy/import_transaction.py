@@ -226,8 +226,7 @@ def _settle_days(store: ImportStoreData, complete_days: Iterable[str], cost_fail
     """Cost/return/temperature ack failures mark days failed; the rest complete."""
     failed = set(cost_failed_days)
     for iso in sorted(failed):
-        if iso not in store.failed_local_dates:
-            store.failed_local_dates.append(iso)
+        store.record_failure(iso)
         if iso in store.completed_local_dates:
             store.completed_local_dates.remove(iso)
     for iso in complete_days:
@@ -237,3 +236,5 @@ def _settle_days(store: ImportStoreData, complete_days: Iterable[str], cost_fail
             store.completed_local_dates.append(iso)
         if iso in store.failed_local_dates:
             store.failed_local_dates.remove(iso)
+        if store.pending_publication_date == iso:
+            store.pending_publication_date = None
