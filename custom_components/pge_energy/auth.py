@@ -16,10 +16,12 @@ from .const import (
     COGNITO_RATE_LIMIT_MAX_SECONDS,
     CONF_ACCOUNT_ID,
     CONF_BEARER_TOKEN,
+    CONF_DEVICE_KEY,
     CONF_ENCRYPTED_ACCOUNT_NUMBER,
     CONF_ENCRYPTED_PERSON_ID,
     CONF_ENCRYPTED_PREMISE_ID,
     CONF_ENCRYPTED_SA_ID,
+    CONF_PASSWORD_MFA_REQUIRED,
     CONF_PASSWORD_REJECTED,
     CONF_REFRESH_CREDENTIAL,
     CONF_TOKEN_EXPIRES_AT,
@@ -35,8 +37,10 @@ from .exceptions import (
     PGEAuthenticationError,
     PGEConnectionError,
     PGELoginConnectionError,
+    PGEPasswordMfaRequiredError,
     PGEPasswordRejectedError,
     PGERateLimitError,
+    PGERefreshRejectedError,
     PGETokenRejectedError,
 )
 from .models import PGEAccount, PGEIdentity, PGEToken
@@ -122,6 +126,20 @@ class LoginBudget:
         self.unaccepted_renewals = 0
         # Monotonic deadline; forced renewals raise until then.
         self.renewal_cooldown_until: float | None = None
+        # A background password login of this email met an SMS challenge.
+        # Every entry of the login then stops sending its password, so PGE
+        # texts at most once. Only an interactive sign-in that met no
+        # challenge clears it (``clear_shared_password_mfa_required``); each
+        # entry's own persisted flag still needs that entry's own sign-in.
+        # Kept in memory only: it survives a reload (``hass.data``) and is
+        # lost at a Home Assistant restart. It is not seeded from an entry's
+        # flag, which would flag another entry already signed in again.
+        self.password_mfa_required = False
+        # Held around every background password login of this email, so the
+        # entries of one login polling at the same time send one password,
+        # not one each before the first answer arrives (each can text the
+        # phone). Refresh-only renewals do not take it.
+        self.password_login_lock = asyncio.Lock()
         self._issued: dict[str, _IssuedToken] = {}
 
     def note_issued(self, token: str) -> None:
@@ -189,6 +207,13 @@ def get_login_budget(hass: Any, email: str | None, *, create: bool = True) -> Lo
     return budget
 
 
+def clear_shared_password_mfa_required(hass: Any, email: str | None) -> None:
+    """An interactive sign-in of ``email`` met no SMS challenge: its password works without a code again."""
+    budget = get_login_budget(hass, email, create=False)
+    if budget is not None:
+        budget.password_mfa_required = False
+
+
 def get_shared_cognito_rate_limit_until(hass: Any, email: str | None) -> datetime | None:
     """Return the domain-wide Cognito cooldown for a login email, if any."""
     budget = get_login_budget(hass, email, create=False)
@@ -225,7 +250,10 @@ class PGEAuthManager:
     Design assumption: Apigee bearer tokens expire frequently — often within a
     single sync/backfill job. Credential mode therefore:
 
-    1. Prefers email/password login when a password is stored
+    1. Prefers email/password login when a password is stored (an account
+       without MFA). An entry that signed in with an SMS code stores no
+       password and renews only with its device-bound refresh credential, so
+       no background login can send a text
     2. Proactively renews when expiry is near; a token with no known expiry
        is assumed to live ``TOKEN_UNKNOWN_EXPIRY_LIFETIME_SECONDS`` from when
        this process obtained it
@@ -255,6 +283,9 @@ class PGEAuthManager:
         encrypted_sa_id: str | None = None,
         hass: Any | None = None,
         password_rejected: bool = False,
+        *,
+        device_key: str | None = None,
+        password_mfa_required: bool = False,
     ) -> None:
         self._token = PGEToken(access_token=token, expires_at=token_expires_at)
         # Used only without hass or email (CLI, tests); otherwise the budget is
@@ -264,15 +295,28 @@ class PGEAuthManager:
         self.on_cognito_rate_limited: Callable[[datetime], None] | None = None
         # Set by the coordinator to write a password reject to the entry at once.
         self.on_password_rejected: Callable[[], None] | None = None
+        # Set by the coordinator to write an MFA challenge to the entry at once.
+        self.on_password_mfa_required: Callable[[], None] | None = None
         self._encrypted_person_id = encrypted_person_id
         self._account_id = account_id
         self._email = email
         self._password = password
         self._refresh_credential = refresh_credential
+        self._device_key = device_key if refresh_credential else None
+        # Set once Cognito refused the refresh credential. With no password to
+        # send, nothing can renew until new credentials are saved (a new
+        # manager), so the old bearer is not handed out again either.
+        self._refresh_rejected = False
         # Set once PGE definitely rejected the stored password. Renewals then
         # use only the refresh credential until new credentials are saved,
         # which builds a new manager with this False.
         self._password_rejected = bool(password_rejected)
+        # Set once a background password login met an MFA challenge (each one
+        # texts the phone). Like the reject, only new credentials clear it.
+        self._password_mfa_required = bool(password_mfa_required)
+        # True when the flag came from another entry of the same login (this
+        # entry never sent its password into the challenge).
+        self._password_mfa_taken_over = False
         self._auth_mode = auth_mode
         self._encrypted_account_number = encrypted_account_number
         self._encrypted_premise_id = encrypted_premise_id
@@ -366,6 +410,8 @@ class PGEAuthManager:
         if skew_seconds is None:
             skew_seconds = TOKEN_EXPIRY_SKEW_SECONDS
         expires_at = self._token.expires_at
+        if expires_at is not None and expires_at.utcoffset() is None:
+            expires_at = None
         issued = self._login_budget().issued(self._token.access_token)
         if expires_at is not None and issued is not None and expires_at <= issued.obtained_at:
             # An expiry already past when the token arrived (clock difference,
@@ -393,6 +439,32 @@ class PGEAuthManager:
     def update_token(self, token: str, expires_at: datetime | None = None) -> None:
         self._token = PGEToken(access_token=token, expires_at=expires_at)
 
+    def _usable_password(self) -> str | None:
+        """The password a renewal may send, or None (rejected, MFA challenge, SMS entry)."""
+        self._sync_shared_password_mfa_required()
+        if self._password_rejected or self._password_mfa_required or self._device_key:
+            return None
+        return self._password
+
+    def _sync_shared_password_mfa_required(self) -> None:
+        """Take over an MFA challenge another entry of the same login met.
+
+        Every background password login of that login would text the phone
+        again, so this entry stops sending its password too, saves its own
+        flag and asks for its own sign-in (it has no device key of its own).
+        """
+        if self._password_mfa_required or not self._password or self._device_key:
+            return
+        budget = get_login_budget(self._hass, self._email, create=False)
+        if budget is not None and budget.password_mfa_required:
+            self._password_mfa_taken_over = True
+            self._remember_password_mfa_required()
+
+    def _raise_if_refresh_rejected(self) -> None:
+        """No renewal is possible: refuse to hand out the old bearer (it may look valid locally)."""
+        if self._refresh_rejected and not self._usable_password():
+            raise PGERefreshRejectedError("PGE refresh credential rejected")
+
     def update_identity(
         self,
         *,
@@ -418,9 +490,31 @@ class PGEAuthManager:
         return self._refresh_credential
 
     @property
+    def password_mode(self) -> bool:
+        """True for an entry that stores a password (an account without MFA).
+
+        Such an entry logs in again at the start of every sync job, as it
+        always has. An entry that signed in with an SMS code has no stored
+        password: it keeps its bearer until the bearer is due and then renews
+        with the device-bound refresh credential, which never sends a text.
+        """
+        return self._auth_mode == AUTH_MODE_CREDENTIAL and bool(self._password) and not self._device_key
+
+    @property
     def password_rejected(self) -> bool:
         """True while PGE's reject of the stored password is remembered."""
         return self._password_rejected
+
+    @property
+    def password_mfa_required(self) -> bool:
+        """True while a background password login is known to meet an MFA challenge."""
+        self._sync_shared_password_mfa_required()
+        return self._password_mfa_required
+
+    @property
+    def password_mfa_taken_over(self) -> bool:
+        """True when another entry of the same login met the challenge, not this one."""
+        return self._password_mfa_taken_over
 
     def persistable_auth_data(self) -> dict[str, Any]:
         """Return renewal fields. The current entry owns the password and may have a newer one."""
@@ -431,11 +525,14 @@ class PGEAuthManager:
             # Always explicit: the entry merge cannot delete a key, and a restart
             # must not send a password PGE already rejected.
             CONF_PASSWORD_REJECTED: self._password_rejected,
+            CONF_PASSWORD_MFA_REQUIRED: self._password_mfa_required,
         }
         if self._token.expires_at is not None:
             data[CONF_TOKEN_EXPIRES_AT] = self._token.expires_at.isoformat()
         if self._refresh_credential:
             data[CONF_REFRESH_CREDENTIAL] = self._refresh_credential
+            if self._device_key:
+                data[CONF_DEVICE_KEY] = self._device_key
         if self._encrypted_account_number:
             data[CONF_ENCRYPTED_ACCOUNT_NUMBER] = self._encrypted_account_number
         if self._encrypted_premise_id:
@@ -575,15 +672,20 @@ class PGEAuthManager:
     async def ensure_valid_token(self, *, force: bool = False) -> str:
         """Return a usable access token, renewing when needed.
 
-        ``force=True`` re-authenticates (use at the start of a sync job) unless
-        this process obtained the current token less than
-        ``TOKEN_FRESH_WINDOW_SECONDS`` ago; a job that starts right after
-        another reuses that token. Otherwise renews when expired or near
-        expiry in credential mode. Concurrent callers share one renewal via
-        the lock. While forced renewals are paused, a needed login raises
-        ``PGETokenRejectedError`` without any network call.
+        ``force=True`` re-authenticates (use at the start of a sync job for an
+        entry in password mode, ``password_mode``) unless this process
+        obtained the current token less than ``TOKEN_FRESH_WINDOW_SECONDS``
+        ago; a job that starts right after another reuses that token.
+        Otherwise renews when expired or near expiry in credential mode.
+        Concurrent callers share one renewal via the lock. While forced
+        renewals are paused, a needed login raises ``PGETokenRejectedError``
+        without any network call. Once Cognito refused the refresh credential
+        and no password may be sent, it raises ``PGERefreshRejectedError``
+        until new credentials are saved, even while the old bearer still looks
+        valid locally.
         """
         async with self._lock:
+            self._raise_if_refresh_rejected()
             self._raise_if_cognito_rate_limited()
             if not force and not self.is_token_expired():
                 return self._token.access_token
@@ -592,6 +694,11 @@ class PGEAuthManager:
                 if self._is_fresh(self._token.access_token):
                     return self._token.access_token
                 self._raise_if_renewals_paused()
+                if _LOGGER.isEnabledFor(logging.DEBUG):
+                    expiry = self._token.expires_at
+                    # Forced renewal also accepts legacy entries without a comparable expiry.
+                    due = self.is_token_expired() if expiry and expiry.utcoffset() is not None else "unknown"
+                    _LOGGER.debug("PGE auth trace: renewal forced=%s bearer_due=%s", force, due)
                 await self._async_renew_credential()
                 self._note_login(forced_by_rejection=False)
                 return self._token.access_token
@@ -615,6 +722,7 @@ class PGEAuthManager:
         """
         prior = self._token.access_token if rejected_token is None else rejected_token
         async with self._lock:
+            self._raise_if_refresh_rejected()
             self._raise_if_cognito_rate_limited()
             current = self._token.access_token
             if current != prior and (not self.is_token_expired() or self._is_fresh(current)):
@@ -639,19 +747,51 @@ class PGEAuthManager:
         except Exception as exc:  # noqa: BLE001 - saving must never break the login path
             _LOGGER.debug("Could not persist the PGE password reject: %s", type(exc).__name__)
 
+    def _remember_password_mfa_required(self) -> None:
+        """Never send the stored password from a background login again; let the entry's owner save that."""
+        if self._password_mfa_required:
+            return
+        self._password_mfa_required = True
+        callback = self.on_password_mfa_required
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception as exc:  # noqa: BLE001 - saving must never break the login path
+            _LOGGER.debug("Could not persist the PGE MFA challenge: %s", type(exc).__name__)
+
     async def _async_renew_credential(self) -> None:
         """Renew access token using stored email/password (preferred) or refresh.
 
         After a definite password reject the password is not sent again: it
         cannot succeed, and every wrong attempt counts toward Cognito's
-        password lockout for the owner's account.
+        password lockout for the owner's account. An entry with a device key
+        signed in with an SMS code and never sends a password.
         """
+        self._raise_if_cognito_rate_limited()
+        self._raise_if_refresh_rejected()
+
+        # A bound credential must be refreshed with its confirmed device. A
+        # fresh password login could replace it with an unbound credential.
+        if not self._usable_password():
+            await self._async_login(None)
+            return
+        # Another entry of this login may be sending the password right now.
+        # Wait for it, then decide again: its answer may have been an SMS
+        # challenge (or a throttle), and a second password would text again.
+        # The manager's own lock is already held and is never taken while
+        # this one is held, so the two cannot deadlock.
+        async with self._login_budget().password_login_lock:
+            self._raise_if_cognito_rate_limited()
+            await self._async_login(self._usable_password())
+
+    async def _async_login(self, password: str | None) -> None:
+        """One login or refresh with ``password`` (None: refresh credential only)."""
         from . import portal_auth
 
-        self._raise_if_cognito_rate_limited()
-
-        password = None if self._password_rejected else self._password
         if not password and not self._refresh_credential:
+            if self._password_mfa_required:
+                raise PGEPasswordMfaRequiredError("PGE asks for a verification code at sign-in; sign in again")
             if self._password_rejected:
                 raise PGEPasswordRejectedError("PGE rejected the stored password; update PGE credentials")
             raise PGEAuthenticationError("No stored password or refresh credential — update PGE credentials")
@@ -666,6 +806,7 @@ class PGEAuthManager:
                 email=self._email or "",
                 password=password,
                 refresh_credential=self._refresh_credential,
+                device_key=self._device_key,
                 host_resolver=self.host_resolver,
                 # Called before the refresh credential is tried, so the reject
                 # is kept whatever the refresh ends in (connection error,
@@ -674,6 +815,17 @@ class PGEAuthManager:
             )
         except PGERateLimitError as exc:
             self.mark_cognito_rate_limited(exc.retry_after, service=exc.service)
+            raise
+        except PGEPasswordMfaRequiredError:
+            self._remember_password_mfa_required()
+            # Every entry of this login stops sending the password (one text).
+            budget = get_login_budget(self._hass, self._email)
+            if budget is not None:
+                budget.password_mfa_required = True
+            raise
+        except PGERefreshRejectedError:
+            # Concurrent usage and billing requests must not retry the same revoked session.
+            self._refresh_rejected = True
             raise
         except PGEPasswordRejectedError:
             self._remember_password_rejected()
@@ -693,3 +845,5 @@ class PGEAuthManager:
             self._encrypted_person_id = result.encrypted_person_id
         if result.refresh_credential:
             self._refresh_credential = result.refresh_credential
+        if result.device_key and self._refresh_credential:
+            self._device_key = result.device_key

@@ -24,6 +24,7 @@ from custom_components.pge_energy.const import (
 from custom_components.pge_energy.coordinator import PGECoordinator
 from custom_components.pge_energy.models import SyncProgressSnapshot
 from custom_components.pge_energy.websocket import (
+    _sync_payload,
     _tod_enrolled_from_programs,
     _tod_payload,
     async_announce_entry_setup,
@@ -132,6 +133,28 @@ def test_websocket_accounts_payload_has_no_credentials():
     blob = str(payload)
     for secret in ("password", "bearer_token", "encrypted_person_id", "refresh_credential"):
         assert secret not in blob
+
+
+@freeze_time("2026-12-14 08:15:00+00:00")
+def test_panel_separates_the_correction_window_from_older_gaps():
+    coord = _make_coordinator(_spec_hass())
+    coord.correction_window_days = 7
+    coord.import_store.failed_local_dates = ["2022-03-01", "2026-12-06", "2026-12-07"]
+    coord.import_store.record_failure("2026-12-13", awaiting=True)
+    payload = _sync_payload("entry1", coord)
+    assert payload["failed_days"] == 1
+    assert payload["historical_gaps"] == 2
+    assert payload["pending_publication"] == "2026-12-13"
+    assert len(coord.failed_ranges) == 3
+
+    coord.import_store.failed_local_dates.remove("2026-12-07")
+    coord._sync_progress = SyncProgressSnapshot(status="failed", error="Incomplete days=2 failed=2")
+    payload = _sync_payload("entry1", coord)
+    assert payload["failed_days"] == 0
+    assert payload["historical_gaps"] == 2
+    assert payload["history_only"] is True
+    coord.sync_progress.error = "Incomplete days=2 failed=2; daily import deferred"
+    assert _sync_payload("entry1", coord)["history_only"] is False
 
 
 def test_websocket_sync_subscribe_pushes_and_tears_down():

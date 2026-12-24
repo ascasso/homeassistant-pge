@@ -29,7 +29,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from homeassistant.core import HomeAssistant
 
-import custom_components.pge_energy as pge_integration
 from custom_components.pge_energy import backfill, bill_pdf, bill_pdf_sync, portal_auth
 from custom_components.pge_energy.api import PGEApiClient
 from custom_components.pge_energy.api_host import PREFERRED_RECHECK_SECONDS, PROBE_IDP_TOKEN, ApiHostResolver
@@ -68,6 +67,7 @@ from .test_bill_pdf_sync import _retain as _pdf_retain
 from .test_coordinator import _full_day_intervals
 from .test_password_reject import (
     ACCOUNT_ID,
+    ACCOUNT_KEY,
     EMAIL,
     REFRESH,
     _bind_flow_hass,
@@ -663,6 +663,44 @@ def _login_host(discovery: Responder) -> Responder:
         return discovery(request)
 
     return respond
+
+
+@pytest.mark.parametrize("expired", [False, True], ids=["valid-bearer", "expired-bearer"])
+async def test_first_poll_refreshes_only_an_expired_bearer(hosts: Any, cognito: Any, expired: bool) -> None:
+    pge = await hosts(_login_host(_account_info))
+    idp = await cognito(
+        _cognito_always_ok
+        if expired
+        else _json(400, {"__type": "NotAuthorizedException", "message": "Invalid Refresh Token."})
+    )
+    initial = "initial-bearer"
+    mgr = PGEAuthManager(
+        token=initial,
+        encrypted_person_id="enc-person",
+        account_id=ACCOUNT_ID,
+        token_expires_at=datetime.now(UTC) + timedelta(hours=-1 if expired else 1),
+        account_key=ACCOUNT_KEY,
+        email=EMAIL,
+        refresh_credential=REFRESH,
+    )
+    mgr.host_resolver = _resolver(pge.origin)
+    coord = _coordinator(mgr)
+    get_usage = coord.client.get_usage.side_effect
+    sent: list[str] = []
+
+    async def usage(*args: Any) -> UsageResponse:
+        sent.append(mgr.access_token)
+        return await get_usage(*args)
+
+    coord.client.get_usage = AsyncMock(side_effect=usage)
+
+    data = await _poll(coord)
+
+    assert data["intervals"] and data.get("stale") is not True
+    assert set(sent) == {BEARER if expired else initial}
+    assert idp.flows == (["REFRESH_TOKEN_AUTH"] if expired else [])
+    assert pge.seen == ([PGE_API_TOKEN_PATH, PGE_API_GRAPHQL_PATH] if expired else [])
+    coord.entry.async_start_reauth.assert_not_called()
 
 
 async def _complete(session: aiohttp.ClientSession, resolver: ApiHostResolver) -> portal_auth.PortalAuthResult:
@@ -1382,7 +1420,7 @@ async def test_retry_of_failed_days_stops_at_a_login_that_fails(hosts: Any, cogn
     coord.client.get_usage = AsyncMock(side_effect=AssertionError("no token, no request"))
 
     with patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock(return_value=True)):
-        await pge_integration._async_retry_failed_ranges(coord.hass, coord)
+        await backfill.async_retry_failed_ranges(coord.hass, coord)
 
     # The stored token is expired, so the first day logs in, meets the outage, and the retry stops.
     assert idp.flows == ["USER_PASSWORD_AUTH"]

@@ -316,9 +316,10 @@ async def test_wrong_password_in_a_flow_is_invalid_auth(kind):
             result = await _submit(kind, flow, user_input)
     assert result["type"] == "form"
     assert result["errors"] == {"base": "invalid_auth"}
-    # One password InitiateAuth; the stored refresh credential was not used to log in.
+    # The flow signs in with SRP; the initial request was refused and the
+    # stored refresh credential was not used to log in.
     assert session.post.call_count == 1
-    assert session.post.call_args.kwargs["json"]["AuthFlow"] == "USER_PASSWORD_AUTH"
+    assert session.post.call_args.kwargs["json"]["AuthFlow"] == "USER_SRP_AUTH"
     update.assert_not_called()
 
 
@@ -428,16 +429,21 @@ class _Portal:
         self.passwords: list[str] = []
         self.refreshes: list[str] = []
 
-    async def cognito_password(self, _session, *, email, password):
+    async def cognito_password(self, _session, *, email, password, allow_sms_mfa=False, use_srp=False):
+        # A background login of a password entry: never SRP, never an SMS prompt.
+        assert not use_srp
+        assert not allow_sms_mfa
         self.passwords.append(password)
         if self.password_error is not None:
             raise self.password_error
         return {"IdToken": "id-token"}
 
-    async def complete(self, _session, _auth_result, *, host_resolver=None):
+    async def complete(self, _session, _auth_result, *, host_resolver=None, confirm_device=False):
+        assert not confirm_device
         return _result(token=f"pw-bearer-{len(self.passwords)}")
 
-    async def refresh(self, _session, *, refresh_credential, host_resolver=None):
+    async def refresh(self, _session, *, refresh_credential, device_key=None, host_resolver=None):
+        assert device_key is None
         self.refreshes.append(refresh_credential)
         if self.refresh_error is not None:
             raise self.refresh_error

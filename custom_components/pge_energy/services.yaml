@@ -44,7 +44,7 @@ backfill:
 
 retry_failed_ranges:
   name: Retry failed ranges
-  description: Retry failed local calendar days for a single config entry.
+  description: Retry all outstanding local dates for one entry, including older dates outside the automatic retry window.
   fields:
     entry_id:
       name: Config entry ID

@@ -7,7 +7,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -23,6 +23,7 @@ from .const import (
     IMPORT_STATE_SAVE_DEBOUNCE_SECONDS,
     IMPORT_STATE_SAVE_TIMEOUT,
 )
+from .time_util import today_local
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -124,6 +125,7 @@ class ImportStoreData:
     target_end: str | None = None
     completed_local_dates: list[str] = field(default_factory=list)
     failed_local_dates: list[str] = field(default_factory=list)
+    pending_publication_date: str | None = None
     dirty_from: str | None = None
     last_commit: str | None = None
     last_imported_start: str | None = None
@@ -248,6 +250,27 @@ class ImportStoreData:
     # Unload's own final flush is the one exception (``retiring=``).
     retired = False
 
+    def record_failure(self, iso: str, *, awaiting: bool = False) -> None:
+        """Keep a pending day retryable, but never hide a subsequent fetch or recorder failure."""
+        if iso not in self.failed_local_dates:
+            self.failed_local_dates.append(iso)
+        if awaiting:
+            self.pending_publication_date = iso
+        elif self.pending_publication_date == iso:
+            self.pending_publication_date = None
+
+    @property
+    def pending_publication(self) -> str | None:
+        """A completed day or a day that aged past yesterday is no longer waiting."""
+        iso = self.pending_publication_date
+        if iso and iso in self.failed_local_dates and iso == (today_local() - timedelta(days=1)).isoformat():
+            return iso
+        return None
+
+    def unresolved_dates(self) -> set[str]:
+        pending = self.pending_publication
+        return {iso for iso in self.failed_local_dates if isinstance(iso, str) and iso != pending}
+
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["bill_pdf_index"] = {k: v.to_dict() for k, v in self.bill_pdf_index.items()}
@@ -266,6 +289,7 @@ class ImportStoreData:
             target_end=data.get("target_end"),
             completed_local_dates=list(data.get("completed_local_dates") or []),
             failed_local_dates=list(data.get("failed_local_dates") or []),
+            pending_publication_date=data.get("pending_publication_date"),
             dirty_from=data.get("dirty_from"),
             last_commit=data.get("last_commit"),
             last_imported_start=data.get("last_imported_start"),
@@ -360,6 +384,7 @@ IMPORT_PROGRESS_FIELDS: tuple[str, ...] = (
     "target_end",
     "completed_local_dates",
     "failed_local_dates",
+    "pending_publication_date",
     "dirty_from",
     "last_commit",
     "last_imported_start",

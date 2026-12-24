@@ -133,6 +133,7 @@ async def _resolve_auth_manager(*, ask: bool) -> PGEAuthManager:
         email=email,
         password=password,
         refresh_credential=result.refresh_credential,
+        device_key=result.device_key,
         auth_mode="credential",
         token_expires_at=result.expires_at,
     )

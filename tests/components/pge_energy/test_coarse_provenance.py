@@ -631,6 +631,7 @@ def _hourly_day(day: date) -> list[UsageInterval]:
 def _make_poll_coordinator() -> PGECoordinator:
     coord = _make_coordinator()
     coord.auth_manager.password_rejected = False
+    coord.auth_manager.password_mfa_required = False
     coord.auth_manager.cognito_rate_limit_remaining_seconds = MagicMock(return_value=0.0)
     coord.auth_manager.ensure_valid_token = AsyncMock(return_value="tok")
 
@@ -723,8 +724,6 @@ async def test_backfill_batch_defers_until_the_record_is_built(flaky_recorder_re
 
 
 async def test_failed_day_retry_defers_until_the_record_is_built(flaky_recorder_read, monkeypatch, caplog):
-    import custom_components.pge_energy as pge_root
-
     caplog.set_level(logging.WARNING, logger="custom_components.pge_energy")
     day = date(2026, 11, 20)
     coord = _make_coordinator()
@@ -735,12 +734,12 @@ async def test_failed_day_retry_defers_until_the_record_is_built(flaky_recorder_
         return fetch_day, _hourly_day(fetch_day)[:2]
 
     record_import = AsyncMock(return_value=ImportBaselineResult(1))
-    monkeypatch.setattr(pge_root, "async_fetch_hourly_day", _fetch)
-    monkeypatch.setattr(pge_root, "validate_hourly_day", lambda *a, **k: (True, ""))  # noqa: ARG005
-    monkeypatch.setattr(pge_root, "async_import_with_baseline", record_import)
+    monkeypatch.setattr(backfill, "async_fetch_hourly_day", _fetch)
+    monkeypatch.setattr(backfill, "validate_hourly_day", lambda *a, **k: (True, ""))  # noqa: ARG005
+    monkeypatch.setattr(backfill, "async_import_with_baseline", record_import)
     monkeypatch.setattr("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock())
 
-    await pge_root._async_retry_failed_ranges(MagicMock(), coord)
+    await backfill.async_retry_failed_ranges(MagicMock(), coord)
 
     record_import.assert_not_awaited()
     assert store.failed_local_dates == [day.isoformat()]
@@ -749,7 +748,7 @@ async def test_failed_day_retry_defers_until_the_record_is_built(flaky_recorder_
     assert "Retry of failed days deferred" in caplog.text
 
     flaky_recorder_read.ok = True
-    await pge_root._async_retry_failed_ranges(MagicMock(), coord)
+    await backfill.async_retry_failed_ranges(MagicMock(), coord)
 
     record_import.assert_awaited_once()
     assert store.coarse_provenance_migration_done is True

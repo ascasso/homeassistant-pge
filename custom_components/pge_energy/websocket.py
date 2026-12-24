@@ -129,6 +129,7 @@ from .const import (
 from .coordinator import PGECoordinator, loaded_coordinators
 from .device_lookup import async_device_for_entry
 from .options import get_entry_option
+from .sync_progress import failed_only_for_days
 from .tod_pricing import tod_overrides_from_entry
 from .tod_tariff import bundled_basic_rows, bundled_tod_rows, serialize_tariff_catalogs
 
@@ -418,6 +419,8 @@ def _sync_payload(entry_id: str, coordinator: PGECoordinator) -> dict[str, Any]:
     snap = coordinator.sync_progress
     freshness = coordinator.freshness
     auth = coordinator.auth_manager
+    current, historical = coordinator.day_failure_counts()
+    history_only = not current and historical > 0 and failed_only_for_days(snap)
     return {
         "entry_id": entry_id,
         "status": snap.status,
@@ -434,6 +437,11 @@ def _sync_payload(entry_id: str, coordinator: PGECoordinator) -> dict[str, Any]:
         "newest_interval": (freshness.newest_interval.isoformat() if freshness.newest_interval else None),
         "data_age_seconds": freshness.data_age_seconds,
         "last_api_error": freshness.last_api_error,
+        "last_poll_at": coordinator.last_poll_at.isoformat() if coordinator.last_poll_at else None,
+        "pending_publication": coordinator.import_store.pending_publication,
+        "failed_days": current,
+        "historical_gaps": historical,
+        "history_only": history_only,
         "auth_expiration": (auth.token_expires_at.isoformat() if auth.token_expires_at else None),
         "statements_revision": _statements_revision(coordinator),
     }

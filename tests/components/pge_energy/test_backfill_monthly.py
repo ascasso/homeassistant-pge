@@ -263,6 +263,7 @@ async def test_backfill_range_keeps_failures_outside_job_range():
 
     store = ImportStoreData(account_key="key")
     store.failed_local_dates = ["2019-03-04"]  # older failure, outside this job
+    store.completed_local_dates = ["2019-03-04"]  # a later correction failed after a successful import
     coord = _coordinator(store)
     coord.sync_progress.status = "idle"
     coord.begin_sync_job = MagicMock()
@@ -288,6 +289,43 @@ async def test_backfill_range_keeps_failures_outside_job_range():
         )
 
     assert store.failed_local_dates == ["2019-03-04"]
+    coord.complete_sync_job.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_backfill_range_keeps_failures_of_days_it_did_not_fetch():
+    """A day complete before the job but failed by a later correction fetch is skipped, not cleared."""
+    from custom_components.pge_energy.backfill import async_backfill_range
+
+    store = ImportStoreData(account_key="key")
+    # 07-21 was imported whole, then a correction fetch of it failed; 07-22 failed outright.
+    store.completed_local_dates = ["2026-07-21"]
+    store.failed_local_dates = ["2026-07-21", "2026-07-22"]
+    coord = _coordinator(store)
+    coord.sync_progress.status = "idle"
+    coord.begin_sync_job = MagicMock()
+    coord.complete_sync_job = MagicMock()
+    coord.fail_sync_job = MagicMock()
+    fetched: list[tuple[date, date]] = []
+
+    async def hourly(_hass, _entry_id, _coordinator, start, end):
+        fetched.append((start, end))
+        store.completed_local_dates.extend(["2026-07-22", "2026-07-23"])
+
+    with (
+        patch("custom_components.pge_energy.backfill.today_local", return_value=date(2026, 7, 24)),
+        patch("custom_components.pge_energy.backfill._async_backfill_hourly", new=hourly),
+    ):
+        await async_backfill_range(
+            MagicMock(),
+            "entry1",
+            coord,
+            datetime(2026, 7, 21, 7, tzinfo=UTC),
+            datetime(2026, 7, 24, 6, tzinfo=UTC),
+        )
+
+    assert fetched
+    assert store.failed_local_dates == ["2026-07-21"]
     coord.complete_sync_job.assert_called_once()
 
 

@@ -212,7 +212,8 @@ The default-off `capture_graphql_diagnostics` switch remains available for follo
 - **Setup validation:** HOURLY yesterday (not short DAILY).
 - **Poll / correction:** HOURLY one local day per request; clip starts to `[day_start, day_end)`.
   - Scheduled poll (default every **4 hours** from **00:00** America/Los_Angeles) always re-fetches the correction window, including while history backfill is importing older days (`import_lock` serializes writes; do not skip the fetch).
-  - If yesterday’s hourly is still gap/empty (PGE not finished publishing), **still import any hours returned**, demote the day from `completed_local_dates`, and **catch up every 2 hours** until yesterday validates complete — do not leave a stale daily midnight lump until the next grid slot.
+  - A successful response containing no hours or only a contiguous prefix from Pacific midnight for yesterday means **waiting for publication**. Import available hours and keep the date incomplete for two-hour catch-up. Once it is older than yesterday it counts as a failure if still incomplete. Missing interior hours, duplicate starts, request errors and recorder failures are not publication lag.
+  - Outside backfill, a poll with usage and no current correction or billing errors can also retry one failed date before the window, rotating within the configured hourly history. Only a validated full day gets a separate recorder import. These historical hours do not change the retained tip, correction bounds or response totals. A failed import keeps the date eligible for retry.
   - The newest closed day inside `hourly_backfill_days` stays on the hourly tier: DAILY/MONTHLY must neither import nor complete it while hourly has not validated. Older gaps still fall through to DAILY/MONTHLY.
 - **History backfill (tiered):**
   1. HOURLY for newest `hourly_backfill_days` (newest incomplete local day first — do not walk 2019→yesterday while the tip stalls)
@@ -391,8 +392,8 @@ Formats: `since`, `last_success` and the stored `last_alert_at` are UTC ISO time
 
 | `alert_type` | `source` | Fields | Sent by |
 | --- | --- | --- | --- |
-| `auth_failed` | `login` | `reason` (`password_rejected`, `auth`, `mfa_unsupported`), `since` | `PGECoordinator._request_reauth` (every reauth request, including each poll while the password stays rejected) and the two MFA branches; once per streak |
-| `auth_recovered` | `login` | `since` | The poll-start login succeeded and `auth_manager.password_rejected` is False, after `auth_failed` |
+| `auth_failed` | `login` | `reason` (`password_rejected`, `auth`, `mfa_unsupported`), `since` | `PGECoordinator._request_reauth` (every reauth request, including each poll while the password stays rejected or PGE asks a background login for an SMS code, `mfa_unsupported`) and the two MFA branches; once per streak |
+| `auth_recovered` | `login` | `since` | The poll got a token at its start (a login, or a kept bearer that is not yet due), PGE then accepted a usage request of that poll (`_auth_recovery_pending`), and `auth_manager.password_rejected` and `password_mfa_required` are still False at that moment, after `auth_failed` |
 | `sync_failed` | `poll` | `reason`, `failed_polls`, `since`, `last_success` (`freshness.last_successful_update`, or null) | `note_poll_failed` at the `SYNC_FAILURE_ALERT_POLLS` (3) failed poll in a row; once per streak |
 | `sync_recovered` | `poll` | `since`, `failed_polls` (the streak's final count) | `note_poll_succeeded` at the final `return` of a poll that ran (partial polls included), after `sync_failed` |
 | `billing_sync_failed` | `billing` | `reason`, `failed_syncs`, `since`, `last_success` (`billing_freshness.last_success`, or null) | The billing sync's `except`, at the `BILLING_FAILURE_ALERT_SYNCS` (3) failed sync in a row |
@@ -422,7 +423,7 @@ Rules (`alert_lifecycle.py`, `alert_manager.py`):
 
 Known limits:
 
-- One poll can send `auth_recovered` and then `auth_failed`: the poll-start login works and a later renewal in the same poll fails.
+- One poll can send `auth_recovered` and then `auth_failed`: PGE accepts a usage request of the poll and a later renewal in the same poll fails.
 - An exception that escapes the poll outside its soft-fail paths counts no usage failure.
 - The Failed days sensor updates at the next listener update, not at the moment a backfill completes a day.
 - A baseline holding only a bill's `period_end`, followed by a new bill with only a `bill_date`, has nothing to compare: the new values are stored without an alert.
@@ -471,8 +472,10 @@ Admin-only commands used by `frontend/pge-panel.js`. Payloads never include pass
 ### `pge_energy/sync/subscribe`
 
 - **Request:** `{ "type": "pge_energy/sync/subscribe" }`
+- `pending_publication` is yesterday's Pacific date (`YYYY-MM-DD`) or null. Excluding that date, `failed_days` counts unresolved dates in the correction window and `historical_gaps` counts older dates. The Failed days sensor includes both counts. `history_only` identifies a tracked job that failed solely on dates now outside the window. Its details stay available without turning historical gaps into a live incident. A new API error still takes priority.
+- `last_poll_at` is the latest completed usage check since entry setup (ISO timestamp or null), including partial results but not suppressed requests or soft failures that returned retained data. `last_successful_update` advances only on a full usage poll. `status` describes the tracked job.
 - **Result:** empty ack, then **events** `{ "entries": [ … ] }` on subscribe and whenever any coordinator listener fires.
-- Each entry: `status`, `phase`, `done`, `total`, `percent`, `eta_seconds`, `message`, `error`, freshness timestamps, `auth_expiration`, `last_api_error`, `statements_revision`. `statements_revision` is a short digest of the entry's `billing_statements` and `previous_statement_known` as `pge_energy/accounts` would send them; it changes exactly when they change, whatever step changed them, so a poll that keeps failing on one day (same status, same `last_successful_update`, same `last_api_error`) still tells an open panel that its billing sync recorded new statement dates. `pge_energy/accounts` carries the same digest from the same helper (`websocket._statement_fields_with_revision`); the panel compares the message's with the one it holds. The coordinator sends a message after every poll that returns data, failed days included (`always_update` on the coordinator, listener `_push_all`) (fork issue 189).
+- Each entry: `status`, `phase`, `done`, `total`, `percent`, `eta_seconds`, `message`, `error`, freshness timestamps, `auth_expiration`, `last_api_error`, `last_poll_at`, `pending_publication`, `failed_days`, `historical_gaps`, `history_only`, `statements_revision`. `statements_revision` is a short digest of the entry's `billing_statements` and `previous_statement_known` as `pge_energy/accounts` would send them; it changes exactly when they change, whatever step changed them, so a poll that keeps failing on one day (same status, same `last_successful_update`, same `last_api_error`) still tells an open panel that its billing sync recorded new statement dates. `pge_energy/accounts` carries the same digest from the same helper (`websocket._statement_fields_with_revision`); the panel compares the message's with the one it holds. The coordinator sends a message after every poll that returns data, failed days included (`always_update` on the coordinator, listener `_push_all`) (fork issue 189).
 - The subscription follows entry reloads: when an entry is set up again, it moves its listener to the new coordinator and sends a snapshot for that entry (the `entries` list may then hold only that entry; merge by `entry_id`). An unloaded entry is detached and sends nothing.
 - Unsubscribe removes every coordinator listener and the setup/unload signal listeners on connection close.
 
