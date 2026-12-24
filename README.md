@@ -67,16 +67,16 @@ Setup validates connectivity with an hourly request for yesterday, then the firs
 
 A first-party Home Assistant panel at `/pge` — usage, cost, outdoor temperature, billing, programs, Time of Day pricing, and live sync progress for all configured accounts.
 
-![PGE panel At a glance — yesterday and week kWh and cost, statement cycle, since-statement, PGE estimates, amount due (values redacted)](./assets/readme/panel-glance.png)
+![PGE panel At a glance — yesterday, this week, statement, since-statement and account tiles (values redacted)](./assets/readme/panel-glance.png)
 _At a glance — yesterday and week totals, statement and since-statement sums, PGE's own open-cycle estimates, amount due. Click any KPI tile to copy its value._
 
-![PGE panel Usage — hourly kWh bars with cost overlay, range accounting and breakdown tables (values redacted)](./assets/readme/panel-usage.png)
-_Usage — hourly kWh bars with a cost series, grid flow for solar accounts, plus Range accounting and per-hour breakdown tables._
+![PGE panel Usage — daily kWh bars with cost and temperature lines, and range accounting (values redacted)](./assets/readme/panel-usage.png)
+_Usage — kWh bars by hour, day or month with cost and temperature lines, grid flow for solar accounts, plus Range accounting and per-hour breakdown tables._
 
 <p align="center">
-  <img src="./assets/readme/panel-analytics.png" width="49%" alt="PGE panel Analytics — weather vs usage scatter and cost intelligence (values redacted)">
-  <img src="./assets/readme/panel-billing.png" width="49%" alt="PGE panel Billing — balance, statement, lifetime totals, bill PDF link, programs (values redacted)">
-  <br><em>Analytics — weather vs usage and cost intelligence · Billing — balance, statements, billed vs paid, bill PDFs.</em>
+  <img src="./assets/readme/panel-analytics.png" width="49%" alt="PGE panel Analytics — monthly average rate and the daily kWh calendar (values redacted)">
+  <img src="./assets/readme/panel-billing.png" width="49%" alt="PGE panel Billing — balance, current statement, lifetime totals, billed vs paid (values redacted)">
+  <br><em>Analytics — cost intelligence and the kWh calendar · Billing — balance, statement, lifetime totals, billed vs paid.</em>
 </p>
 
 ---
@@ -397,9 +397,9 @@ If the dashboard shows a huge negative kWh spike, the grid source is on the life
 
 ### PGE panel `/pge`
 
-The integration registers `/pge` and (for admin users, by default) a sidebar item **PGE**. Use it for usage, cost, temperature, billing, programs, Time of Day pricing, and live sync progress:
+The integration registers `/pge` and (for admin users, by default) a sidebar item **PGE**. Use it for usage, cost, temperature, billing, programs, Time of Day pricing, and live sync progress. The page opens on a sticky tab row: the account when more than one is configured, six icon tabs (Overview, Usage, Analytics, Billing, Time of Day, Programs), and the sync pill.
 
-- **At a glance** — yesterday and week (Pacific Sunday → yesterday) kWh/cost, statement cycle, usage cycle vs statement, since-statement sums, PGE estimate cards with day of cycle, amount due, and last payment. Click any KPI tile to copy its label, value, and note to the clipboard. Below the tiles, a Usage combo chart shows the last complete published 24 hours (hourly, no range toolbar).
+- **At a glance** (the Overview tab) — tiles in groups (Yesterday, This week, Statement, Since statement, Account): yesterday and week (Pacific Sunday → yesterday) kWh/cost, statement cycle, usage cycle vs statement, since-statement sums, PGE estimate cards with day of cycle, amount due, and last payment. Click any KPI tile to copy its label, value, and note to the clipboard. Below the tiles, a Usage combo chart shows the last complete published 24 hours (hourly, no range toolbar).
 - **Usage** — combined multi-series chart with a **kWh / Dollars** switch. For generating accounts, **grid flow** bars go above zero for import and below zero for export (Opower/HA Energy style); the money line is **import cost**, or **net interval amount** (`cost − compensation`) when export credits are present in the range — an interval estimate, not PGE's statement credit bank. Ranges end at Pacific midnight of the current day. Fast-select: **24h / 3 days / 7 days / Month / This cycle / Last cycle** (default 24h), with **More…** for `6h`/`12h`/`3mo`/`6mo`/`12mo`/YTD; a preset with no data is shown but disabled. The toolbar also has older/newer arrows that move the window by whole days, an **Hour / Day / Month** switch, and a **Custom** range (calendar icon) whose dates are Pacific time in any browser. **This cycle** is the latest statement (statement start to statement end, up to yesterday). **Last cycle** is the statement before it, with its own dates; until the integration has read those dates, it is the current statement's length counted back from its start and is marked "(approximate)". **Range accounting** uses the same signed projection, sums only exact recorder values inside the range, and shows no total when it could not read them. Below the chart, **When you use energy** shows one load-shape chart at a time, picked with its chips.
 - **Analytics** — weather vs usage (daily kWh vs outdoor °F, last 12 months), weather insights, cost intelligence (monthly average rate), the kWh and temperature calendars, and **Explore more** charts.
 - **Billing** — balance and amount due, the current statement, lifetime totals, the billed-vs-paid and billed-kWh charts, and the **Why this bill changed** charts; when bill PDFs are enabled and a file is stored, **View bill PDF** with the statement date.
@@ -407,10 +407,6 @@ The integration registers `/pge` and (for admin users, by default) a sidebar ite
 - **Programs** — each PGE program as Enrolled, Eligible, or Not enrolled, the next Peak Time Rebate event date when PGE reports one, and a Peak Time Rebate window entered with `pge_energy.set_ptr_event` (scheduled or active).
 - **Sync and diagnostics** — the sync pill at the right of the tab row. Hovering it (or tapping it on a touch screen) shows a summary of the last sync; clicking it (or **Open diagnostics** in that summary) opens the **Sync and diagnostics** drawer with import progress, PGE publication gaps, Diagnostics, and **Refresh** and **Backfill** (the last 30 days) buttons.
 - Configure → **Panel** customizes the sidebar link (show/hide, title, icon), the admin gate, and the default landing section (default **At a glance**, the Overview tab; a `#tab` in the URL wins). Hiding the link does **not** unregister `/pge` — it stays reachable by URL. Turning off the admin gate lets non-admins open `/pge`, but the panel's account and sync data stay admin-only, so a non-admin sees no data.
-
-## Panel
-
-`/pge` opens on a sticky tab row: the account when more than one is configured, six icon tabs (Overview, Usage, Analytics, Billing, Time of Day, Programs), and a sync pill that shows a summary of the last sync and opens the Sync and diagnostics drawer. The range bar sits in the Usage chart card. Overview shows the At a glance tiles in groups (Yesterday, This week, Statement, Since statement, Account), then plots the last complete published 24 hours with no range toolbar. Time of Day keeps its own range picker with the same primary chips as Usage, on one row with the calendar and More… controls.
 
 ## Panel charts
 
